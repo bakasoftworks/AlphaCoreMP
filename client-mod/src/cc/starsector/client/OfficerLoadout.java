@@ -1061,6 +1061,30 @@ public final class OfficerLoadout {
         return CARRIER_SET;
     }
 
+    /**
+     * The departed-body release's strip, one member at a time, with the
+     * reclaim census's own conditions and strip ({@code reclaimAndCensus}): a member whose fab is non-null and
+     * that is not a reserves member has its fab set back to null through the pair's carrier setter, and the strip
+     * counts into the fleet contexts' dead-hull reclaim count (under their monitor). WHY: the release removes a
+     * departed body's all-ever entry, and the census finds a dead member's fab only by walking that list, so the
+     * release strips FIRST. The answer tells the release whether the entry may go: true after a strip, for a null
+     * member or fab, or for a reserves member; false = the setter declined (not an engine member), and the entry
+     * stays. {@code reserves} = both sides' reserves members by identity ({@code null} = none).
+     */
+    static synchronized boolean stripDepartedMember(FleetMemberAPI member, java.util.Set<FleetMemberAPI> reserves) {
+        FleetDataAPI fab = member == null ? null : member.getFleetData();
+        if (fab == null || reserves != null && reserves.contains(member)) {
+            return true;
+        }
+        if (!new EngineMemberTouches(member).carrier(null)) {
+            return false;
+        }
+        synchronized (FLEET_CONTEXTS) {
+            FLEET_CONTEXTS.reclaimedFabs++;
+        }
+        return true;
+    }
+
     /** The typed engine touches (its own class, so nothing engine-typed links
      *  until a real install runs). The fab is the engine FleetData the mint built. */
     private static final class EngineMemberTouches implements PairCarrierTouches {

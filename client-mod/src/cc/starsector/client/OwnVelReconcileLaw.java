@@ -26,10 +26,12 @@ package cc.starsector.client;
  * threads the jets-fighting cure and this hole at once.
  *
  * <p><b>Gate calibration (all measured).</b> Engage requires the fresh-frame gap
- * {@code g = |v_local − v_auth|} above {@link #gate} for {@link #ENGAGE_FRESH_FRAMES}
- * consecutive fresh frames. The gate is {@code max(GATE_FLOOR, dTicks × AUTH_STEP_PER_TICK ×
- * GATE_STALENESS_SCALE)}: {@code AUTH_STEP_PER_TICK} 12.5 = the p99 per-tick
- * thruster+jets authority (window median 1.71); {@code dTicks} = the fresh-frame
+ * {@code g = |v_local − v_auth|} above {@link #gate} on consecutive fresh frames worth
+ * {@link #ENGAGE_SIXTIETHS} sixtieths of a second of sim time, each frame counted at most one
+ * sixtieth (3 frames at 60 Hz, whatever the cadence). The gate is {@code max(GATE_FLOOR, dTicks ×
+ * AUTH_STEP_PER_TICK × (60 / tps) × GATE_STALENESS_SCALE)}: {@code AUTH_STEP_PER_TICK} 12.5 = the
+ * p99 thruster+jets authority per sixtieth of a second, measured at 60 Hz (window median 1.71),
+ *so the authority term is 750 u/s² × staleness at any tick rate; {@code dTicks} = the fresh-frame
  * inter-snapshot delta — the staleness the client can MEASURE (cadence + loss/jitter gaps;
  * legit lead ≈ staleness × per-tick authority, so a starved feed raises the gate exactly when
  * legit lead can grow). The one-way transit term is not client-measurable today; the 80 u/s
@@ -39,19 +41,22 @@ package cc.starsector.client;
  *
  * <p><b>Action (the capped-slew write policy).</b> While engaged
  * — INCLUDING the engage frame — each fresh frame the caller writes toward {@code v_auth} by
- * {@link #slewStep}: {@code Δv = min(gap, max(SLEW_STEP_FLOOR_U, SLEW_RATE_PER_S2 × dt))}.
+ * {@link #slewStep}: {@code Δv = min(gap, max(SLEW_STEP_FLOOR_U × min(1, 60 × dt), SLEW_RATE_PER_S2 × dt))}
+ * (the floor is per sixtieth of a second, so a fresh frame every tick pulls 3600 u/s² at any tick rate).
  * This RETIRED the one-shot {@code v_local ← v_auth} rebase and the 56.9/s exponential hold
  * (both authored the felt micro-snaps): every write sits under the 68 u/s accepted
  * felt bound by construction, the worst measured engage (233 u/s) spreads over ~4
  * writes ≈ 200 ms (the design intent), and in-hold
  * tracking is EXACT at fresh frames once the gap is inside one step. Release when the gap
- * stays under {@code gate × }{@link #RELEASE_GATE_FRAC} for {@link #RELEASE_HOLD_TICKS} sim
- * ticks (hysteresis — a contact era re-widening the gap re-arms the hold instead of flapping).
+ * stays under {@code gate × }{@link #RELEASE_GATE_FRAC} for {@link #releaseHoldTicks} sim
+ * ticks = 1.0 s at any tick rate (hysteresis — a contact era re-widening the gap re-arms the hold
+ * instead of flapping).
  *
  * <p><b>Fly-in ARM latch (with a traveldrive
  * hold belt; its v2 is the pose-adopted fly-in hold).</b> The
  * law catches divergence-FROM-convergence, so from construction and after every {@link #reset} a
- * life must witness {@link #ARM_FRESH_FRAMES} CONSECUTIVE fresh frames with {@code gap ≤ gate}
+ * life must witness {@code gap ≤ gate} on CONSECUTIVE fresh frames worth {@link #ARM_SIXTIETHS}
+ * sixtieths of a second (counted like engage: 3 frames at 60 Hz)
  * before engage COUNTING starts — kills the fly-in engage class (traveldrive +600 u/s)
  * and waits out post-adopt divergence eras. The first single-frame witness armed TRIVIALLY
  * at the spawn instant (ARMED simTick=1 gap=0); the bare 3-frame streak
@@ -97,22 +102,28 @@ public final class OwnVelReconcileLaw {
     public static final float AUTH_STEP_PER_TICK = 12.5f;
     /** Staleness multiplier on the authority-scaled term (legit lead ≈ staleness × authority; ×2 = margin). */
     public static final float GATE_STALENESS_SCALE = 2f;
-    /** Consecutive over-gate FRESH frames required to engage (~3 snapshot periods ≈ 150 ms at cadence 3). */
-    public static final int ENGAGE_FRESH_FRAMES = 3;
+    /**
+     * Sixtieths of a second of consecutive over-gate FRESH-frame
+     * sim time required to engage, each frame counted at most one sixtieth: 3 frames at 60 Hz
+     * whatever the cadence (≈ 150 ms at cadence 3), 6 frames = 50 ms at 120 Hz fresh every tick.
+     */
+    public static final int ENGAGE_SIXTIETHS = 3;
     /** Release fraction: disengage arming starts when the gap falls under {@code gate × this}. */
     public static final float RELEASE_GATE_FRAC = 0.25f;
-    /** Sim ticks the gap must stay under the release fraction before disengage (~1 s at the 60 Hz fixed step). */
-    public static final long RELEASE_HOLD_TICKS = 60;
+    /** Sixtieths per second: the unit ENGAGE / ARM count in and the slew floor is defined over. */
+    private static final int SIXTIETHS_PER_S = 60;
     /**
      * Per-write velocity-slew floor (u/s): the perceptual quantity is the per-write velocity
      * discontinuity — 60 sits under the 68 u/s accepted felt bound, so every
      * write is sub-felt-class by construction. Named lever if still felt: 60 → 40.
+     * The floor is per sixtieth of a second: {@link #slewStep} scales it by {@code min(1, 60 × dt)}.
      */
     public static final float SLEW_STEP_FLOOR_U = 60f;
     /**
-     * Velocity-slew rate (u/s per second): consistent with the floor at nominal cadence
-     * (1200 × 0.05 s = 60); the dt term takes over only on starved cadence, where
-     * {@link #gate} is already ≥ 300 and a strong pull is right.
+     * Velocity-slew rate (u/s per second): meets the floor at a 0.05 s fresh-frame gap
+     * (1200 × 0.05 s = 60: cadence 3 at 60 Hz, cadence 6 at 120 Hz); the dt term takes over only
+     * on a feed starved past that, where the staleness-scaled {@link #gate} has risen with it and
+     * a strong pull is right.
      */
     public static final float SLEW_RATE_PER_S2 = 1200f;
     /**
@@ -123,14 +134,16 @@ public final class OwnVelReconcileLaw {
      */
     public static final float POS_SLEW_CAP_SU_S = 240f;
     /**
-     * Consecutive converged FRESH frames required to ARM: the single-frame
-     * witness armed at the spawn instant (gap=0 at simTick=1 PRE-burn) and let the
+     * Sixtieths of a second of consecutive converged FRESH-frame
+     * sim time required to ARM, counted like {@link #ENGAGE_SIXTIETHS} (3 frames at 60 Hz):
+     * the single-frame witness
+     * armed at the spawn instant (gap=0 at simTick=1 PRE-burn) and let the
      * fly-in engage anyway; the streak outlasts that instant but NOT the burn ramp at
      * fresh-per-tick cadence — the {@code travelDriveOn} hold belt in
-     * {@link #advance(float, float, float, float, long, boolean)} is what refuses the burn era
+     * {@link #advance(float, float, float, float, long, boolean, int)} is what refuses the burn era
      * itself (class doc).
      */
-    public static final int ARM_FRESH_FRAMES = 3;
+    public static final int ARM_SIXTIETHS = 3;
     /**
      * Belt v2: the un-armed latch also holds while the AUTH speed exceeds this multiple of
      * the hull's own max-speed stat — the pose-adopted fly-in discriminator (class doc). Both
@@ -141,7 +154,7 @@ public final class OwnVelReconcileLaw {
      */
     public static final float FLYIN_HOLD_AUTH_OVERMAX_FRAC = 2.5f;
 
-    /** Consecutive over-gate fresh frames toward {@link #ENGAGE_FRESH_FRAMES} (disengaged only). */
+    /** Over-gate fresh-frame sim time toward {@link #ENGAGE_SIXTIETHS}, in 1/(60 × tps) s units (disengaged only). */
     private int engageStreak;
     /** True while the hold owns the own-velocity write (exactly-one-owner). */
     private boolean engaged;
@@ -149,16 +162,43 @@ public final class OwnVelReconcileLaw {
     private long releaseTicks;
     /** Engage counting stays refused until this life witnesses convergence. */
     private boolean armed;
-    /** Consecutive converged fresh frames toward {@link #ARM_FRESH_FRAMES} (un-armed only). */
+    /** Converged fresh-frame sim time toward {@link #ARM_SIXTIETHS}, in 1/(60 × tps) s units (un-armed only). */
     private int armStreak;
 
     /**
      * The engage/release gate (u/s) for a fresh frame that arrived {@code dTicks} sim ticks
-     * after the previous one (class doc: the measurable-staleness scaling; {@code dTicks}
-     * floors at 1).
+     * after the previous one at {@code tps} sim ticks per second (class doc: the
+     * measurable-staleness scaling; {@code dTicks} floors at 1).
+     * the authority term rides {@code 60 / tps}, so it is the same 750 u/s² × staleness at any tick
+     * rate; {@code 60f / 60} is exactly 1, so 60 Hz is bit-identical. {@code tps} must lie in the
+     * server tick-rate range [10, 600]; this method does not check it.
      */
-    public static float gate(long dTicks) {
-        return Math.max(GATE_FLOOR, Math.max(1L, dTicks) * AUTH_STEP_PER_TICK * GATE_STALENESS_SCALE);
+    public static float gate(long dTicks, int tps) {
+        return Math.max(GATE_FLOOR, Math.max(1L, dTicks) * AUTH_STEP_PER_TICK
+                * ((float) SIXTIETHS_PER_S / tps) * GATE_STALENESS_SCALE);
+    }
+
+    /**
+     * Sim ticks the gap must stay under the release fraction
+     * before disengage: 1.0 s = {@code tps} ticks (60 at 60 Hz, 120 at 120 Hz); the stale-resume
+     * clamp in {@link #advance(float, float, float, float, long, boolean, int)} is half of it.
+     * {@code tps} must lie in the server tick-rate range [10, 600]; this method does not check it.
+     */
+    public static long releaseHoldTicks(int tps) {
+        return tps;
+    }
+
+    /**
+     * One fresh frame's ENGAGE / ARM credit in 1/(60 × tps) s
+     * units: its sim time {@code dTicks / tps} s (= 60 × dTicks units) capped at one sixtieth
+     * (= tps units), so at 60 Hz every fresh frame adds exactly 60 of the 180 an edge needs.
+     * Domain: any {@code dTicks} (floored at 1, clamped to {@code tps} before the × 60, which
+     * gives the same value and cannot overflow); {@code tps} &gt; 0 (the advance guard). A streak
+     * stays under 4 × tps, exact in int for any tps up to {@code Integer.MAX_VALUE / 4}.
+     */
+    private static int freshSixtieths(long dTicks, int tps) {
+        long d = Math.max(1L, Math.min(dTicks, tps));
+        return (int) Math.min(tps, SIXTIETHS_PER_S * d);
     }
 
     /**
@@ -186,12 +226,13 @@ public final class OwnVelReconcileLaw {
     }
 
     /**
-     * Harness/legacy convenience: {@link #advance(float, float, float, float, long, boolean)}
+     * Harness/legacy convenience: {@link #advance(float, float, float, float, long, boolean, int)}
      * with no fly-in hold — normal-flight rows drive this form; the shipping caller passes
      * the composed {@link #flyInHold} read.
      */
-    public boolean advance(float localVx, float localVy, float authVx, float authVy, long dTicks) {
-        return advance(localVx, localVy, authVx, authVy, dTicks, false);
+    public boolean advance(float localVx, float localVy, float authVx, float authVy, long dTicks,
+            int tps) {
+        return advance(localVx, localVy, authVx, authVy, dTicks, false, tps);
     }
 
     /**
@@ -202,11 +243,14 @@ public final class OwnVelReconcileLaw {
      * unaffected — the belt targets the fly-in ARM class only). Returns {@code true} exactly on
      * the ENGAGE edge — the caller takes the capped-slew write that frame, then holds while
      * {@link #engaged()} stays true. Non-finite inputs fail closed (full reset): a torn pose
-     * must never latch a hold.
+     * must never latch a hold. {@code tps} = the server tick
+     * rate (sim ticks per second, the [10, 600] range); ENGAGE / ARM count fresh-frame sim time in
+     * sixtieths ({@link #ENGAGE_SIXTIETHS}), RELEASE holds {@link #releaseHoldTicks} (1.0 s). A
+     * non-positive {@code tps} fails closed like a non-finite input.
      */
     public boolean advance(float localVx, float localVy, float authVx, float authVy, long dTicks,
-            boolean flyInHold) {
-        if (!Float.isFinite(localVx) || !Float.isFinite(localVy)
+            boolean flyInHold, int tps) {
+        if (tps <= 0 || !Float.isFinite(localVx) || !Float.isFinite(localVy)
                 || !Float.isFinite(authVx) || !Float.isFinite(authVy)) {
             reset();
             return false;
@@ -222,14 +266,15 @@ public final class OwnVelReconcileLaw {
         float gapX = authVx - localVx;
         float gapY = authVy - localVy;
         float gap = (float) Math.sqrt(gapX * gapX + gapY * gapY);
-        float gate = gate(dTicks);
+        float gate = gate(dTicks, tps);
+        int sixtieths = freshSixtieths(dTicks, tps);
         if (!armed) {
             // The fly-in ARM latch: a life must witness convergence on
-            // ARM_FRESH_FRAMES CONSECUTIVE fresh frames before engage counting starts —
+            // ARM_SIXTIETHS sixtieths of CONSECUTIVE fresh frames before engage counting starts —
             // divergence-FROM-convergence only; the spawn-instant gap=0 frame no longer arms.
             if (gap <= gate) {
-                armStreak++;
-                if (armStreak >= ARM_FRESH_FRAMES) {
+                armStreak += sixtieths;
+                if (armStreak >= ARM_SIXTIETHS * tps) {
                     armed = true;
                 }
             } else {
@@ -239,11 +284,11 @@ public final class OwnVelReconcileLaw {
         }
         if (!engaged) {
             if (gap > gate) {
-                engageStreak++;
+                engageStreak += sixtieths;
             } else {
                 engageStreak = 0;
             }
-            if (engageStreak >= ENGAGE_FRESH_FRAMES) {
+            if (engageStreak >= ENGAGE_SIXTIETHS * tps) {
                 engaged = true;
                 engageStreak = 0;
                 releaseTicks = 0L;
@@ -255,8 +300,9 @@ public final class OwnVelReconcileLaw {
             // Stale-resume clamp (the VelocityGlideLaw#escapeTicks idiom): one frame advances
             // at most half the threshold, so a feed-gap tick jump cannot one-shot a release
             // on a condition that was unmeasured while the feed was down.
-            releaseTicks += Math.max(1L, Math.min(dTicks, RELEASE_HOLD_TICKS / 2));
-            if (releaseTicks >= RELEASE_HOLD_TICKS) {
+            long hold = releaseHoldTicks(tps);
+            releaseTicks += Math.max(1L, Math.min(dTicks, hold / 2));
+            if (releaseTicks >= hold) {
                 engaged = false;
                 releaseTicks = 0L;
             }
@@ -279,14 +325,18 @@ public final class OwnVelReconcileLaw {
     /**
      * The engaged per-write velocity step (u/s) toward the authoritative velocity for a fresh
      * frame that arrived {@code dtSeconds} after the previous one: never exceeds the
-     * gap (a write lands EXACTLY on {@code v_auth} once the gap is inside one step), never
-     * under the sub-felt floor. A non-positive/non-finite gap writes nothing (fail-closed).
+     * gap (a write lands EXACTLY on {@code v_auth} once the gap is inside one step).
+     * the {@link #SLEW_STEP_FLOOR_U} floor holds for a write a sixtieth of a second or more after the
+     * last and scales down with dt below it (30 u/s at 1/120 s), so the pull is 3600 u/s² at any
+     * tick rate. A non-positive/non-finite gap writes nothing (fail-closed). {@code dtSeconds}
+     * must be finite and positive (the caller's dTicks ≥ 1 over the tick rate).
      */
     public static float slewStep(float gap, float dtSeconds) {
         if (!(gap > 0f)) {
             return 0f;
         }
-        return Math.min(gap, Math.max(SLEW_STEP_FLOOR_U, SLEW_RATE_PER_S2 * dtSeconds));
+        return Math.min(gap, Math.max(SLEW_STEP_FLOOR_U * Math.min(1f, dtSeconds * SIXTIETHS_PER_S),
+                SLEW_RATE_PER_S2 * dtSeconds));
     }
 
     /**

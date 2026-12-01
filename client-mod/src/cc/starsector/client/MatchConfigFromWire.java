@@ -100,8 +100,9 @@ public final class MatchConfigFromWire {
         // by the tooling lane instead (an armed kit gets CC_WATCH_SIDELOG and never sends none).
         //
         if ((wireFlags & FLAG_CLIENT_DEBUG) != 0) {
-            // The bit lifts the per-shot forensic log cap to whole-flight
-            // capture (the wire-bearing corpus the collimator drill reads); idempotent, and a
+            // The bit lifts the per-shot forensic log cap, and the
+            // STEP-16 velocity-overwrite row cap with it, to whole-flight capture (the wire-bearing corpus
+            // the collimator drill reads); idempotent, and a
             // no-op in rows when the player's logs are off.
             PilotWatchLog.liftForensicCapsForDebugWatch(); // state lives in PilotWatchLog (descriptor verifier compiles this file game-API-free)
         }

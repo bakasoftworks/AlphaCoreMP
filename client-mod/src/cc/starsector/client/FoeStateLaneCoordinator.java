@@ -1996,7 +1996,7 @@ final class FoeStateLaneCoordinator {
                     // The weapon lane's sub-lane 4 rule for the own hull — a fresh hull at the
                     // SAME wire id must not inherit a residual carried mask on the reappear frame
                     // (an engine-mask inherit would mint a spawn flameout; the repair edge stays live).
-                    plugin.ownEngineDisableDeferred++;
+                    plugin.ownEngineLane.ownEngineDisableDeferred++;
                     plugin.weaponLane.log("predict own-engine APPLY disable DEFERRED (settle) engine=" + i
                             + " @tick=" + simTick + " epoch=" + plugin.fireLanes.ownHullEpoch);
                     continue;
@@ -2031,7 +2031,7 @@ final class FoeStateLaneCoordinator {
                 }
                 eng.disable(authPerm);
                 if (own) {
-                    plugin.ownEngineApplyDisables++;
+                    plugin.ownEngineLane.ownEngineApplyDisables++;
                     plugin.weaponLane.log("predict own-engine APPLY disable(perm=" + authPerm
                             + ") engine=" + i + " @tick=" + simTick
                             + engineRiderTokens(ship, ctrl, localMask, wireMask));
@@ -2047,7 +2047,7 @@ final class FoeStateLaneCoordinator {
                     // ITEM C, narrowed: the ramp transiently over-disables past the authoritative
                     // mask; a repair() here churns against it. Defer to the settled/active tick.
                     if (own) {
-                        plugin.ownEngineRepairRampDeferred++;
+                        plugin.ownEngineLane.ownEngineRepairRampDeferred++;
                     } else {
                         plugin.engineStateRepairRampDeferred++;
                     }
@@ -2055,7 +2055,7 @@ final class FoeStateLaneCoordinator {
                 }
                 eng.repair();
                 if (own) {
-                    plugin.ownEngineApplyRepairs++;
+                    plugin.ownEngineLane.ownEngineApplyRepairs++;
                     plugin.weaponLane.log("predict own-engine APPLY repair engine=" + i
                             + " @tick=" + simTick
                             + engineRiderTokens(ship, ctrl, localMask, wireMask));

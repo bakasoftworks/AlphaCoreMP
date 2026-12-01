@@ -13,7 +13,8 @@ import java.util.List;
  * mid-match re-spool after an operator {@code /knob} flip (the owner's A/B
  * ruling: both branches on one seam, flipped mid-flight so both can be felt). Consumers read
  * LIVE per use (one volatile read at most per frame per twin). A schema-2 block always carries
- * the WHOLE {@link WireKnob} census, so an apply is a full re-seed and needs no absent-knob law.
+ * the WHOLE {@link WireKnob} census its server knows, so an apply is a full re-seed; an older server's block
+ * lacks the newer rows, which keep the value they hold (knob 7: ON, {@link #departedBodyRelease}).
  */
 public final class ClientWireKnobs {
 
@@ -175,6 +176,24 @@ public final class ClientWireKnobs {
         snapStrideTicks = ticks;
     }
 
+    /** The in-round departed-body release
+     *  switch ({@code true} = ON, the default). Writers: {@link #applyBlock} (knob 7, every PSTB), the admit reset
+     *  {@link #resetDeliveredCadenceAtAdmit} (back ON) and the game-free setter. Absent = ON: a pre-knob-7 server's
+     *  block carries no knob 7, so the kit releases with no host OFF. */
+    private static volatile boolean departedRelease = true;
+
+    /** The live departed-body release switch: true = the non-viewed fog drain runs every frame and the release
+     *  pass every census window; false = neither runs, and the release's ledgers are emptied at the next window. */
+    public static boolean departedBodyRelease() {
+        return departedRelease;
+    }
+
+    /** {@link #applyBlock}'s knob-7 write and the selftests' game-free seam; {@link #resetDeliveredCadenceAtAdmit}
+     *  writes the field directly. */
+    static void setDepartedBodyRelease(boolean on) {
+        departedRelease = on;
+    }
+
     /**
      * BOTH delivered
      * cadences back to {@code 0} (unknown = raw) at every admission: the AIMP fan and the snapshot stride.
@@ -188,10 +207,15 @@ public final class ClientWireKnobs {
      * run another one. {@code 0} is the cold path for both — the newest sample / terminus applies raw — so the
      * reset adds no delay. A match reset / round wrap / stale-feed resume keeps both (same serve,
      * no admit).
+     *
+     * <p>The same call puts the departed-body release switch ({@link #departedBodyRelease}) back ON, its default:
+     * an OFF the previous serve delivered must not govern a new serve before that serve's own first PSTB. A
+     * match reset / round wrap / stale-feed resume keeps it too.
      */
     public static void resetDeliveredCadenceAtAdmit() {
         aimFanTicks = 0;
         snapStrideTicks = 0;
+        departedRelease = true;
     }
 
     /**
@@ -209,7 +233,7 @@ public final class ClientWireKnobs {
             WireKnob knob = WireKnob.byId(pairs[i]);
             int value = pairs[i + 1];
             if (knob == null) {
-                continue; // the reader already refused unknown ids; belt and braces
+                continue; // the reader skips an unknown id, so none reaches a block; belt and braces
             }
             switch (knob) {
                 case FOE_CLOAK_LEAD:
@@ -236,6 +260,9 @@ public final class ClientWireKnobs {
                     break;
                 case SNAP_STRIDE_TICKS: // The delivered snapshot stride (the beam glide)
                     snapStrideTicks = value;
+                    break;
+                case DEPARTED_BODY_RELEASE: // off | on, the in-round release's switch
+                    setDepartedBodyRelease(value != 0);
                     break;
                 default:
                     break;

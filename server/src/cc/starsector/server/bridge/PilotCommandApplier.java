@@ -411,10 +411,12 @@ final class PilotCommandApplier {
         // ACTUALLY issued this tick — the engine's own playerShip capture/reinject filter set
         // (movement ordinals / VENT / USE_SYSTEM / FIRE+aim; NEVER the shield/cloak toggle,
         // hold-fire, or pull-back-fighters). The shim replays it on
-        // passes 2+ only (isInFastTimeAdvance-gated). No shim installed = no record, zero cost.
+        // passes 2+ only (isInFastTimeAdvance-gated). No shim installed = no record, zero cost. One
+        // exception: a held COOLDOWN tick records a system press pass 1 withheld (applySystemBit's javadoc).
         FastTimeReinjectShim shim = binding.reinjectShimByShip.get(ship);
         if (shim != null) {
-            boolean systemPressed = systemActivated || state.systemCancelPresses > cancelPressesBefore;
+            boolean systemPressed = systemActivated || state.sysShimOnlyPress
+                    || state.systemCancelPresses > cancelPressesBefore;
             boolean ventPressed = (state.ventsIssued + state.ventRePresses) > ventPressesBefore;
             shim.record(movementMask, systemPressed, ventPressed, fireIssued,
                     frame.aimWorldX(), frame.aimWorldY());
@@ -535,9 +537,38 @@ final class PilotCommandApplier {
      * basis and a blind press could cancel a window the client still holds. Cancel presses count in
      * {@code state.systemCancelPresses} (round meter {@code system_cancel_pressed=}), never in the
      * {@code systemActivated} result.
+     *
+     * <p><b>State gate:</b> the activation press is issued only while the system's charge state reads
+     * IDLE. {@code isActive()} alone is not a safe "engaged" basis, because a system class may override it
+     * with a field of its own: Burn Drive's reads its burn phase,
+     * which a ram flameout nulls while the charge state runs ACTIVE for its full
+     * duration. The bit is the client's {@code isOn()} LEVEL, so it stays
+     * high through that window, and a toggle press in IN or ACTIVE folds the system to OUT (or straight to
+     * COOLDOWN with a zero charge-up): the server would end a burn nobody
+     * cancelled. So a readable non-IDLE state presses nothing (IN / ACTIVE / OUT count as an engaged hold; a
+     * COOLDOWN wait does not, so a release there still reads as a dead hold); an unreadable state (no handle,
+     * a non-enum value, a failed read) lets {@code isOn()} stand in (on = engaged, no press; off or unbound =
+     * the {@code canBeActivated} path); IDLE takes that path unchanged, so a rising-edge press lands on the
+     * same tick as before and no wire field, knob or wait is added. A non-toggle system drops a press outside
+     * IDLE anyway, so there the gate removes only presses the engine
+     * ignores; for a toggle it removes the IN / ACTIVE cancel no human asked for, plus an OUT restart the base
+     * {@code isActive()} (which reads OUT as active) never let through either.
+     *
+     * <p><b>Fast-time shim-only press:</b> a hull in fast time (time mult above 1) runs extra advance passes
+     * inside one tick, and the reinject shim replays this tick's recorded presses on those passes only. With
+     * the bit held on a COOLDOWN tick and {@code canBeActivated()} reading true, pass 1 still presses nothing
+     * (the engine ignores a press in COOLDOWN, toggle or not),
+     * but the press is recorded for the shim: when pass 1's advance ends the cooldown, the
+     * pass-2 replay starts the system inside this tick, as the engine's own player-ship reinject does with a
+     * captured use-system command;
+     * without the record a fast-time start slips a whole tick. Such a tick reports no activation, prints no
+     * accept row and leaves the hold un-accepted. IN / ACTIVE / OUT and an unreadable state record nothing:
+     * a replayed toggle press there would fold a live system.
+     *
      */
     private boolean applySystemBit(Object ship, int held, long simTick, long wireId,
             PilotApplyState state) {
+        state.sysShimOnlyPress = false; // every path clears it; only a held readable COOLDOWN sets it
         if (playerShipUseSystem == null || shipGetSystem == null) {
             return false;
         }
@@ -604,6 +635,28 @@ final class PilotCommandApplier {
             }
             return false; // already engaged — let it run; the held bit re-arms after it ends + cooldown
         }
+        String sysState = readSystemStateName(sys);
+        if (sysState != null) {
+            if (!"IDLE".equals(sysState)) {
+                if ("IN".equals(sysState) || "ACTIVE".equals(sysState) || "OUT".equals(sysState)) {
+                    state.sysHoldAccepted = true; // engaged by state though isActive() reads false
+                } else if ("COOLDOWN".equals(sysState)) {
+                    // Fast-time shim only: no pass-1 press, no accept row, still a dead hold (javadoc).
+                    state.sysShimOnlyPress = systemCanBeActivated == null || Boolean.TRUE.equals(
+                            invoke(systemCanBeActivated, sys, "ShipSystemAPI.canBeActivated"));
+                }
+                if (pressEdge) {
+                    sysintRow(state, "edge", simTick, wireId, ship, sys, " canAct=n/a-state");
+                }
+                return false; // outside IDLE a press is a toggle cancel/restart or an engine no-op, never an activation
+            }
+        } else if (systemReadsOn(sys)) {
+            state.sysHoldAccepted = true; // state unreadable: isOn() = IN|ACTIVE stands in as engaged
+            if (pressEdge) {
+                sysintRow(state, "edge", simTick, wireId, ship, sys, " canAct=n/a-on");
+            }
+            return false;
+        }
         boolean canActivate = systemCanBeActivated == null
                 || Boolean.TRUE.equals(invoke(systemCanBeActivated, sys, "ShipSystemAPI.canBeActivated"));
         if (pressEdge) {
@@ -611,7 +664,7 @@ final class PilotCommandApplier {
                     " canAct=" + (systemCanBeActivated == null ? "?" : String.valueOf(canActivate)));
         }
         if (!canActivate) {
-            return false; // engine refuses now (cooldown / precondition) — wait; the bit is still held
+            return false; // own precondition refuses at IDLE (cooldown is never read here) — wait; bit still held
         }
         // "accept" asserts DELIVERY-at-canAct (useSystem issued this tick),
         // NOT verified activation — a latency cd-marginal press can pass canAct yet produce no
@@ -621,6 +674,51 @@ final class PilotCommandApplier {
         invoke(playerShipUseSystem, ship, "ShipAPI.useSystem");
         state.sysHoldAccepted = true;
         return true;
+    }
+
+    /** Set once the state gate's first failed read has been logged (one row per applier, never per tick). */
+    private final java.util.concurrent.atomic.AtomicBoolean sysGateReadFailLogged =
+            new java.util.concurrent.atomic.AtomicBoolean();
+
+    /**
+     * The state gate's charge-state read: the engine enum's name ({@code IDLE} / {@code IN} / {@code ACTIVE} /
+     * {@code OUT} / {@code COOLDOWN}), or null when it cannot be read (no handle, a null or non-enum value, a
+     * failed read). Fail-soft: a throw never leaves the apply path; the first one is logged once.
+     *
+     */
+    private String readSystemStateName(Object sys) {
+        if (systemGetState == null) {
+            return null;
+        }
+        try {
+            return enumName(systemGetState.invoke(sys));
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            noteSysGateReadFailed("state", e);
+            return null;
+        }
+    }
+
+    /**
+     * The state gate's stand-in read when the state is unreadable: {@code isOn()} (= IN|ACTIVE). False when
+     * unbound, non-boolean or the read fails (the {@code canBeActivated} path then decides, as before the gate).
+     *
+     */
+    private boolean systemReadsOn(Object sys) {
+        if (systemIsOn == null) {
+            return false;
+        }
+        try {
+            return Boolean.TRUE.equals(systemIsOn.invoke(sys));
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            noteSysGateReadFailed("isOn", e);
+            return false;
+        }
+    }
+
+    private void noteSysGateReadFailed(String read, Throwable t) {
+        if (sysGateReadFailLogged.compareAndSet(false, true)) {
+            System.out.println("pilot-sysbit gate-read-failed read=" + read + " err=" + t.getClass().getSimpleName());
+        }
     }
 
     /** Cap on pilot-sysint rows per seat-state (≈3 rows per human press + cancels — generous). */

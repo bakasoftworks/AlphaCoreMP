@@ -243,6 +243,7 @@ public final class ServerEntityPose {
     private final float cloakCooldownRemaining;
     private final int cloakAmmo;
     private final long cloakTierTick;
+    private final long crTierTick;
     private final int shieldFacingU8;
     private final float cr;
     private final float crDepSec;
@@ -339,6 +340,7 @@ public final class ServerEntityPose {
         this.cloakCooldownRemaining = b.cloakCooldownRemaining;
         this.cloakAmmo = b.cloakAmmo;
         this.cloakTierTick = b.cloakTierTick;
+        this.crTierTick = b.crTierTick;
         this.shieldFacingU8 = b.shieldFacingU8;
         this.cr = b.cr;
         this.crDepSec = b.crDepSec;
@@ -414,6 +416,7 @@ public final class ServerEntityPose {
         private float cloakCooldownRemaining;
         private int cloakAmmo = -1;
         private long cloakTierTick = UNKNOWN_CLOAK_TIER_TICK;
+        private long crTierTick = UNKNOWN_CLOAK_TIER_TICK;
         private int shieldFacingU8 = UNKNOWN_SHIELD_FACING;
         private float cr = UNKNOWN_CR;
         private float crDepSec;
@@ -582,6 +585,12 @@ public final class ServerEntityPose {
             return this;
         }
 
+        /** The merger's CR-tier assert tick (see {@link #crTierTick()}); {@link #UNKNOWN_CLOAK_TIER_TICK} = never. */
+        public Builder crTierTick(long crTierTick) {
+            this.crTierTick = crTierTick;
+            return this;
+        }
+
         public Builder shieldFacingU8(int shieldFacingU8) {
             this.shieldFacingU8 = shieldFacingU8;
             return this;
@@ -676,6 +685,7 @@ public final class ServerEntityPose {
                 .cloakCooldownRemaining(cloakCooldownRemaining)
                 .cloakAmmo(cloakAmmo)
                 .cloakTierTick(cloakTierTick)
+                .crTierTick(crTierTick)
                 .shieldFacingU8(shieldFacingU8)
                 .cr(cr)
                 .crDepSec(crDepSec)
@@ -1006,6 +1016,16 @@ public final class ServerEntityPose {
      */
     public long cloakTierTick() {
         return cloakTierTick;
+    }
+
+    /**
+     * The simTick at which the merger last ASSERTED this entity's ship-CR tier: the CR
+     * block rides the keyframe only (deltas hold-last; the record-KIND twin law of
+     * {@code ChunkMergerCore.foldAwsd}), so the tick record carries the wire CR's age instead of assuming a
+     * keyframe cadence. {@link #UNKNOWN_CLOAK_TIER_TICK} (the kernel's NEVER_ASSERTED) when never asserted.
+     */
+    public long crTierTick() {
+        return crTierTick;
     }
 
     /**

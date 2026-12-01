@@ -5,6 +5,7 @@ import cc.starsector.server.runtime.WireTextLaw;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.zip.CRC32;
 
 /**
@@ -16,19 +17,29 @@ import java.util.zip.CRC32;
  * {@link MultiplexedServerStreamReader} routes it here by its leading magic. The sending half of
  * the posture pair is {@link PostureEchoWriter}.
  *
- * <p>Mirrors {@code cc.starsector.server.runtime.PostureFrameCodec.decodeBlock} exactly (the
+ * <p>Mirrors {@code cc.starsector.server.runtime.PostureFrameCodec.decodeBlock} exactly but for the
+ * one client-only tolerance below (the
  * mod deliberately does not bundle the codec — its static type-code initializers drag
  * {@code NetworkMessageRegistry} into the game JVM; see {@link SeatNameWriter}). The game-free
  * verifier streams real server codec bytes
  * through this reader and byte-compares the mirrors — any drift breaks it.
  *
- * <p>Fail-closed, mirroring the server decode exactly: wire-type-code/schema mismatch, unknown
- * flag bits, a {@code knobCount} past {@link WireKnob#KNOB_SLOTS}, {@code tagLen} out of range,
- * nonzero padding beyond {@code tagLen} or past the used knob slots, an unknown / unsorted /
- * duplicate knob id or a value outside its choice table ({@link #knobPairsError}, the server
- * law's mirror), a tag that is not valid UTF-8 or violates the single-line-printable law, a
- * flags/tagLen disagreement, or a CRC32 mismatch all throw {@link IOException}. {@code tagLen} 0
- * decodes as the {@code ""} no-tag sentinel; {@code knobCount} 0 = every knob at its default.
+ * <p>Fail-closed, mirroring the server decode: wire-type-code/schema mismatch, unknown flag bits,
+ * a {@code knobCount} past {@link WireKnob#KNOB_SLOTS}, {@code tagLen} out of range, nonzero
+ * padding beyond {@code tagLen} or past the used knob slots, an unsorted / duplicate knob id or
+ * id 0 (the padding byte), a registered knob's value outside its choice table
+ * ({@link #knobPairsError}), a tag that is not valid UTF-8 or violates the single-line-printable
+ * law, a flags/tagLen disagreement, or a CRC32 mismatch all throw {@link IOException}.
+ * {@code tagLen} 0 decodes as the {@code ""} no-tag sentinel; {@code knobCount} 0 = every knob at
+ * its default.
+ *
+ * <p>The one client-only tolerance: a knob id this kit's {@link WireKnob} census does not know is
+ * SKIPPED, not refused. A newer server's knob must not end an older kit's net loop (a decode throw
+ * ends it), so once the whole frame has passed every check, the CRC included, the pair is dropped
+ * from the minted block and counted ({@link #unknownKnobIdsSkipped}); the block holds registered
+ * ids only. The server's own {@code PostureFrameCodec.knobPairsError} stays fail-closed on an
+ * unknown id: the server is always the newer side of its own census and encodes it in ascending id
+ * order.
  * Schema 2 = the foe-cloak lead/wait A/B knob (the census's first row).
  */
 public final class ClientPostureBlockReader {
@@ -80,7 +91,7 @@ public final class ClientPostureBlockReader {
         return decodeFrame(frame);
     }
 
-    /** Decode + validate one full {@code PSTB} frame — mirrors {@code PostureFrameCodec.decodeBlock}. */
+    /** Decode + validate one full {@code PSTB} frame — mirrors {@code PostureFrameCodec.decodeBlock}, unknown knob ids skipped. */
     public static ClientPostureBlock decodeFrame(byte[] frame) throws IOException {
         if (frame == null || frame.length != FRAME_BYTES) {
             throw new IOException("posture block frame must be " + FRAME_BYTES + " bytes, got "
@@ -143,14 +154,19 @@ public final class ClientPostureBlockReader {
         if (actualCrc != expectedCrc) {
             throw new IOException("posture block frame CRC mismatch");
         }
-        return new ClientPostureBlock(tag, pairs);
+        return new ClientPostureBlock(tag, registeredPairs(pairs));
     }
 
     /**
-     * The knob-set law — mirrors {@code PostureFrameCodec.knobPairsError} exactly: even length,
-     * at most {@link WireKnob#KNOB_SLOTS} pairs, every id registered in {@link WireKnob}, ids
-     * strictly ascending, every value inside its knob's choice table. Returns the reason or
-     * {@code null} when legal.
+     * The knob-set law: the server's {@code PostureFrameCodec.knobPairsError} but for the one
+     * client-only tolerance. Even length, at most {@link WireKnob#KNOB_SLOTS} pairs, ids strictly
+     * ascending from 1 (so id 0, the padding byte, and a duplicate or unsorted id, registered or
+     * not, refuse), every registered id's value inside its knob's choice table. An id this kit's
+     * {@link WireKnob} census lacks is legal here with no value check (there is no table to check
+     * it against): a newer server's knob must not end an older kit's net loop, and
+     * {@link #decodeFrame} drops it after the CRC check. The order check runs before the census
+     * lookup, so the skip never swallows it. Returns the reason or {@code null} when legal.
+     *
      */
     public static String knobPairsError(int[] pairs) {
         if (pairs.length % 2 != 0) {
@@ -163,20 +179,60 @@ public final class ClientPostureBlockReader {
         for (int i = 0; i < pairs.length; i += 2) {
             int id = pairs[i];
             int value = pairs[i + 1];
-            WireKnob knob = WireKnob.byId(id);
-            if (knob == null) {
-                return "unknown knob id " + id;
-            }
             if (id <= lastId) {
                 return "knob ids not strictly ascending at id " + id;
+            }
+            lastId = id;
+            WireKnob knob = WireKnob.byId(id);
+            if (knob == null) {
+                continue; // a newer server's knob: dropped by registeredPairs once the CRC holds
             }
             if (value < 0 || value >= knob.choiceCount()) {
                 return "knob " + knob.key() + " value " + value + " outside 0.."
                         + (knob.choiceCount() - 1);
             }
-            lastId = id;
         }
         return null;
+    }
+
+    /**
+     * Knob pairs dropped because this kit's {@link WireKnob} census lacks their id (a newer
+     * server's knob), summed over every block decoded in this JVM: at most
+     * {@link WireKnob#KNOB_SLOTS} a block, and a frame that fails any check, the CRC included,
+     * adds nothing.
+     */
+    private static final AtomicLong UNKNOWN_KNOB_IDS_SKIPPED = new AtomicLong();
+
+    /** The {@link #UNKNOWN_KNOB_IDS_SKIPPED} running total: 0 or more, never reset. */
+    public static long unknownKnobIdsSkipped() {
+        return UNKNOWN_KNOB_IDS_SKIPPED.get();
+    }
+
+    /**
+     * The registered pairs of a frame that passed {@link #knobPairsError} and the CRC check, in
+     * their wire order (still ascending); each pair whose id the census lacks is dropped and added
+     * to {@link #UNKNOWN_KNOB_IDS_SKIPPED}. Returns {@code pairs} itself when nothing is dropped.
+     */
+    private static int[] registeredPairs(int[] pairs) {
+        int keep = 0;
+        for (int i = 0; i < pairs.length; i += 2) {
+            if (WireKnob.byId(pairs[i]) != null) {
+                keep += 2;
+            }
+        }
+        if (keep == pairs.length) {
+            return pairs;
+        }
+        int[] kept = new int[keep];
+        int k = 0;
+        for (int i = 0; i < pairs.length; i += 2) {
+            if (WireKnob.byId(pairs[i]) != null) {
+                kept[k++] = pairs[i];
+                kept[k++] = pairs[i + 1];
+            }
+        }
+        UNKNOWN_KNOB_IDS_SKIPPED.addAndGet((pairs.length - keep) / 2);
+        return kept;
     }
 
     /**

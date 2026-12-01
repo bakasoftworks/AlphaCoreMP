@@ -232,6 +232,7 @@ public final class PilotApplyState {
     // fires on one recorded run with zero per-press rows).
     long sysHoldEdgeTick = -1L; // rising-edge simTick of the current bit-7 hold; -1 = bit low
     boolean sysHoldAccepted; // this hold reached an activation (or found the system already engaged)
+    boolean sysShimOnlyPress; // held COOLDOWN tick, canBeActivated() true: a press for the fast-time shim ONLY; cleared on every applySystemBit entry
     int sysintRows; // pilot-sysint rows emitted (SYSINT_ROW_CAP, then one capped row, then silence)
     boolean sysintDead; // one-shot: a trace read threw — trace off this seat, apply path unaffected
     private final java.util.ArrayDeque<cc.starsector.server.runtime.FireDischargeDeclaration>

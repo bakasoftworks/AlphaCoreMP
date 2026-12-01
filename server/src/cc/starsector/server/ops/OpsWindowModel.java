@@ -605,7 +605,8 @@ public final class OpsWindowModel {
         }
         // THIS press's calm terminal over a dead /
         // missing writer - a Kill's stop reads STOPPED (never red "killed or crashed" GONE), a
-        // pre-life refusal reads REFUSED + the launcher's own sentence (never "no ops file").
+        // pre-life refusal reads REFUSED + the launcher's own sentence (never "no ops file"); and
+        // a restart the supervisor refused after LIVE keeps red GONE with that life's reason.
         String headline = ServerOpsCore.stateHeadline(state);
         OpsSnapshot shown = leftover ? null : snap;
         LaneFollow.TerminalRow term = followedTerminal(state);
@@ -619,6 +620,13 @@ public final class OpsWindowModel {
             headline = "STOPPED";
             detail = LaneFollow.stoppedText(term);
             shown = null;
+        } else if (state == ServerState.GONE && restartRefused(term)) {
+            // The server did end on this press, so the
+            // headline stays red GONE and the snapshot stays shown; only the detail changes, from
+            // the bare "GONE without a final snapshot" to why no next life started. followedTerminal
+            // checked in THIS tick that the pointer still names the pinned flight.
+            detail = restartRefusedDetail(LaneFollow.lifeFailure(lastFollowed.pointer(),
+                    lastFollowed.pressedAtMs()), term);
         }
         if (noteText != null) {
             detail = detail + "  |  " + noteText;
@@ -636,6 +644,35 @@ public final class OpsWindowModel {
                 detail, shown, leftover, matchOver, rows,
                 ServerOpsCore.startEnabled(state) && !ServerOpsLaunch.STAGING.get() && !launcherUp,
                 commandable, live || launcherUp, briefTitle, briefBody, launchFailure));
+    }
+
+    /**
+     * The terminal kinds where the supervisor started no
+     * next life after one exited non-zero - its relaunch disk check, a spent relaunch budget, a
+     * final exit 78. After LIVE both ops GUIs keep the red GONE headline for these and show
+     * {@link #restartRefusedDetail} in place of the bare "GONE without a final snapshot" detail
+     * (the receipt writes that life's {@code life=N exit=C} row before each of these rows).
+     */
+    static boolean restartRefused(LaneFollow.TerminalRow term) {
+        return term != null && (term.kind() == LaneFollow.Terminal.RECORD_DISK_REFUSED
+                || term.kind() == LaneFollow.Terminal.BUDGET_EXHAUSTED
+                || term.kind() == LaneFollow.Terminal.REFUSED_EXIT);
+    }
+
+    /** The ONE detail line both ops GUIs show for a {@link #restartRefused} end (the web's launch
+     * {@code text} is this exact string): the last failed life's line
+     * ({@link LaneFollow.LifeFailure#detailText}) and the start-log pointer the GONE detail gives.
+     * {@code life == null} (the receipt unreadable mid-read) = the terminal row's lives and the
+     * same reason words. {@code term} is non-null and {@link #restartRefused}. */
+    static String restartRefusedDetail(LaneFollow.LifeFailure life, LaneFollow.TerminalRow term) {
+        String reason = life != null ? life.detailText()
+                : "lives " + term.lives() + " - "
+                        + (term.kind() == LaneFollow.Terminal.RECORD_DISK_REFUSED
+                                ? "not started again: too little free disk space to record"
+                                : term.kind() == LaneFollow.Terminal.BUDGET_EXHAUSTED
+                                ? "relaunch budget exhausted"
+                                : "the server REFUSED (exit 78, final)");
+        return reason + " - check " + OpsRoots.get().startLogText();
     }
 
     /** The consumed launch's terminal row while the state is neither live nor a clean final

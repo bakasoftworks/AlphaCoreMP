@@ -73,9 +73,11 @@ final class FoeInterpLane {
     private double jitterEwmaNanos;                // smoothed |dt - arrivalEwma| deviation
 
     // --- render-seam meters ---
-    private long divSamples;                       // buffered-vs-live divergence samples
-    private double divSum;
+    private long divSamples;                       // buffered-vs-live samples: the TOTAL
+    private double divSum;                         // sum + max exclude the off-map edge subset
     private float divMax;
+    private long divEdgeSamples;                   // the subset whose live foe pose is parked off-map
+    private float divEdgeMax;
     private long applyFrames;                      // apply: buffered target substituted
     private long fallbackNullFrames;               // poseAt null -> live-pose fallback (counted, silent)
     private long snapOnlyBypassFrames;             // I8: teleport window bypassed the buffer
@@ -173,9 +175,20 @@ final class FoeInterpLane {
         float dy = ip.locY() - live.locY();
         float dist = (float) Math.sqrt(dx * dx + dy * dy);
         divSamples++;
-        divSum += dist;
-        if (dist > divMax) {
-            divMax = dist;
+        // Split by cause, never drop a sample. A live foe
+        // pose parked off-map (the phase-dive park, about 1e6 su from any buffered on-map pose) is
+        // a known edge: counted into the edge subset and kept out of the mean and max; every other
+        // sample stays in them (OwnReconEdgeLaw). divSamples stays the total.
+        if (OwnReconEdgeLaw.offMap(live.locY())) {
+            divEdgeSamples++;
+            if (dist > divEdgeMax) {
+                divEdgeMax = dist;
+            }
+        } else {
+            divSum += dist;
+            if (dist > divMax) {
+                divMax = dist;
+            }
         }
         if (!apply) {
             return null;
@@ -201,9 +214,12 @@ final class FoeInterpLane {
         roundResets++;
     }
 
-    /** Meter-line tokens (the teleport-meter/beam-meter block idiom in the plugin). */
+    /** Meter-line tokens (the teleport-meter/beam-meter block idiom in the plugin). {@code div_samples}
+     *  is the total; {@code div_mean} and {@code div_max} cover the samples outside the off-map edge
+     *  subset, which {@code div_edge_samples} / {@code div_edge_max} report at the row's end. */
     synchronized String meterTokens() {
-        double mean = divSamples > 0 ? divSum / divSamples : 0d;
+        long divKept = divSamples - divEdgeSamples;
+        double mean = divKept > 0 ? divSum / divKept : 0d;
         return " buffer=" + interp.size()
                 + " delay_eff_ms=" + fmt(delayEffNanos / 1e6d)
                 + " arrival_ewma_ms=" + fmt(arrivalEwmaNanos / 1e6d)
@@ -216,7 +232,9 @@ final class FoeInterpLane {
                 + " apply_frames=" + applyFrames
                 + " fallback_null=" + fallbackNullFrames
                 + " snaponly_bypass=" + snapOnlyBypassFrames
-                + " round_resets=" + roundResets;
+                + " round_resets=" + roundResets
+                + " div_edge_samples=" + divEdgeSamples
+                + " div_edge_max=" + fmt(divEdgeMax);
     }
 
     /** wire-mark: the live arrival-cadence EWMA (ms) for the F9 wire row. */
@@ -260,6 +278,18 @@ final class FoeInterpLane {
 
     long divSamplesForTest() {
         return divSamples;
+    }
+
+    float divMaxForTest() {
+        return divMax;
+    }
+
+    long divEdgeSamplesForTest() {
+        return divEdgeSamples;
+    }
+
+    float divEdgeMaxForTest() {
+        return divEdgeMax;
     }
 
     double jitterEwmaNanosForTest() {

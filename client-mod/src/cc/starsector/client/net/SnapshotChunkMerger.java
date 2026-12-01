@@ -771,6 +771,7 @@ public final class SnapshotChunkMerger {
                 // the foe-cloak lane can tell a FRESH keyframe value from a held one (the v10
                 // cloak block is keyframe-only; NEVER_ASSERTED == UNKNOWN_CLOAK_TIER_TICK).
                 .cloakTierTick(cell.scalarTick(ChunkMergerCore.I_CLOAK))
+                .crTierTick(cell.scalarTick(ChunkMergerCore.I_CR)) // the CR twin: the tick record's carried age
                 .cr(cr == null ? ServerEntityPose.UNKNOWN_CR : cr.cr())
                 .crDepSec(cr == null ? 0f : cr.crDepSec())
                 .crPeakSec(cr == null ? 0f : cr.crPeakSec())

@@ -587,7 +587,10 @@ final class EdgeEventLane {
      * Sample MID-FLIGHT own-window state once per fresh snapshot tick (the step-1
      * MEASURE the Backlog row names; {@link #drainEdgeEvents} sees only edge instants). Per kind:
      * derived server state (latest own edge; null = no edge this round ⇒ counted unknown, never
-     * guessed) vs the local engine's own accepted read. A disagreement opens/extends a skew streak
+     * guessed) vs the local side: VENT = the local engine's own accepted read; SYSTEM = the own-burst
+     * latch's INPUT (that read OR the carry, see the body), so {@code mf_sys_*} measures the latch input
+     * while the edge drain's {@code eventReplayOwnWindow*} counters measure the engine.
+     * A disagreement opens/extends a skew streak
      * on the sim-tick clock; agree (or a direction flip) closes it into the counters + a capped
      * per-streak log line. Local unreadable (bind gap / death frame) skips the sample honestly.
      */
@@ -598,6 +601,17 @@ final class EdgeEventLane {
             Boolean local = localWindowState(k == PredictReconcileCombatPlugin.MF_SYS
                     ? ClientGameplayEdgeEvent.Kind.SYSTEM_WINDOW
                     : ClientGameplayEdgeEvent.Kind.VENT_WINDOW);
+            // The SYSTEM sample is the own-burst latch's own input, the local read OR
+            // the carry of every fed frame since the last fresh one. ORDER: this sampler runs in the plugin's
+            // fresh-snapshot block BEFORE the frame's noteOwnBurstActive / updateOwnBurstLatch pair, which
+            // consumes the carry, so the flag read here is the one that latch call takes: a log's skew rows
+            // replay the windows the plugin armed. The edge drain's read stays the bare isActive().
+            // A frame with no live own row has dropped the carry already (the plugin's endOwnLifeCarries runs
+            // ahead of this sampler), so a death gap samples the bare read, never a dead life's carry.
+            if (k == PredictReconcileCombatPlugin.MF_SYS && local != null && !local.booleanValue()
+                    && plugin.ownBurstActiveSinceFresh) {
+                local = Boolean.TRUE;
+            }
             if (server == null) {
                 plugin.mfUnknownFrames[k]++;
                 continue;

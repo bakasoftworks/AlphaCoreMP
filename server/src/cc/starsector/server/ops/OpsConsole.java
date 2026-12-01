@@ -309,7 +309,8 @@ public final class OpsConsole {
     private final Object startLock = new Object();
     /** This console's last Start ({@code null} = none): the Kill order's known launcher. */
     private final AtomicReference<LaneFollow.LaneLaunch> startLaunch = new AtomicReference<>();
-    /** The Start that went LIVE (identity): consumed, so its object leaves the status JSON. */
+    /** The Start that went LIVE (identity): consumed, so its object leaves the status JSON until its
+     * dead writer's receipt names a refused restart ({@link #postLiveLaunchJsonOrNull}). */
     private final AtomicReference<LaneFollow.LaneLaunch> liveLaunch = new AtomicReference<>();
     /** The Start whose terminal failure {@link #failId} already counted (identity). */
     private final AtomicReference<LaneFollow.LaneLaunch> failedLaunch = new AtomicReference<>();
@@ -1446,12 +1447,16 @@ public final class OpsConsole {
                 + ",\"meters\":" + metersJson(snap) + "}");
     }
 
-    /** This console's last Start as {@link LaneFollow#launchJson}, or {@code null} (none / consumed
-     * by LIVE); a launch that turns terminal FAILED / REFUSED bumps {@link #failId} once. */
+    /** This ops GUI's last Start as {@link LaneFollow#launchJson}, or {@code null} (none); once it
+     * went LIVE, {@link #postLiveLaunchJsonOrNull} (a restart the supervisor refused, else
+     * {@code null}); a launch that turns terminal FAILED / REFUSED bumps {@link #failId} once. */
     private String launchJsonOrNull(OpsSnapshot snap, boolean pidAlive, long now) {
         LaneFollow.LaneLaunch launch = startLaunch.get();
-        if (launch == null || launch == liveLaunch.get()) {
+        if (launch == null) {
             return null;
+        }
+        if (launch == liveLaunch.get()) {
+            return postLiveLaunchJsonOrNull(launch, pidAlive);
         }
         LaneFollow.LaunchPhase phase = LaneFollow.launchPhase(launch, snap, pidAlive, now,
                 launch.exitCodeOrNull(), ServerOpsLaunch.STAGING.get());
@@ -1471,6 +1476,31 @@ public final class OpsConsole {
         }
         return LaneFollow.launchJson(launch, phase, LaneFollow.lifeFailure(launch.flightPointer(),
                 launch.pressedAtMs()), term, now);
+    }
+
+    /**
+     * The status answer's launch member for the Start that
+     * went LIVE. A live writer = {@code null} (no read while the server lives: the page follows the
+     * snapshot). A dead writer whose receipt ends in an {@link OpsWindowModel#restartRefused} row =
+     * {@link LaneFollow#launchJson}'s six members with the red GONE headline and the Swing render's
+     * own detail ({@link OpsWindowModel#restartRefusedDetail}), so the page says why no next life
+     * started; any other end, or none yet = {@code null}. The pre-LIVE pointer read, uncached; no
+     * {@link #failId} bump (the page pops no dialog for a GONE headline).
+     */
+    static String postLiveLaunchJsonOrNull(LaneFollow.LaneLaunch launch, boolean writerAlive) {
+        if (writerAlive) {
+            return null;
+        }
+        LaneFollow.TerminalRow term = LaneFollow.terminalRow(launch.flightPointer(), launch.pressedAtMs());
+        if (!OpsWindowModel.restartRefused(term)) {
+            return null;
+        }
+        String text = OpsWindowModel.restartRefusedDetail(
+                LaneFollow.lifeFailure(launch.flightPointer(), launch.pressedAtMs()), term);
+        return "{\"phase\":\"" + LaneFollow.LaunchPhase.LIVE.name() + "\",\"headline\":\""
+                + OpsConsoleForms.jsonEscape(ServerOpsCore.stateHeadline(ServerState.GONE))
+                + "\",\"stateKey\":\"gone\",\"terminal\":\"" + OpsConsoleForms.jsonEscape(term.rowText())
+                + "\",\"reason\":null,\"text\":\"" + OpsConsoleForms.jsonEscape(text) + "\"}";
     }
 
     /** {@code {"title":…,"body":[rows]}} from the brief file (the Swing window's source and its

@@ -25,7 +25,8 @@ import java.util.List;
  *
  * <p>Render-thread confined (identity map, no locking). Bounded: past {@link #MAX_SHIPS} the map
  * is dropped whole and rebuilt lazily (the engine retains every ever-deployed Ship, so a dead
- * body's entry would otherwise sit until match reset — {@link #reset} clears it there too).
+ * body's entry would otherwise sit until match reset — {@link #reset} clears it there too, and
+ * {@link #forget} drops a body the departed-body release frees in-round).
  */
 final class WeaponListCache {
 
@@ -75,6 +76,12 @@ final class WeaponListCache {
     /** Round wrap: ship identities re-mint — drop every entry (cumulative counters persist). */
     void reset() {
         byShip.clear();
+    }
+
+    /** Drop one released departed body's entry in-round (the release calls
+     *  it for each released body and its child modules; an absent body is a no-op). */
+    void forget(ShipAPI ship) {
+        byShip.remove(ship);
     }
 
     /** Census term: {@code fetches/hits/ships}. */

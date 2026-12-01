@@ -509,10 +509,27 @@ final class BeamPresentationLane {
      *  fire-window snap jump never counts as slew — moved-frames measure pure native autofire. */
     private final java.util.Map<WeaponAPI, Float> beamIdleLastRel = new java.util.WeakHashMap<>();
 
-    /** Installed {@link WireTermAutofireShim}s by weapon (weak keys cover
-     *  despawns; install is once per weapon, idempotent, APPLY-gated). */
-    private final java.util.Map<WeaponAPI, WireTermAutofireShim> beamTermShims =
+    /** Installed {@link WireTermAutofireShim}s by weapon (install is once per
+     *  weapon, idempotent, APPLY-gated). The VALUE is a weak reference:
+     *  the shim's delegate holds its weapon, which IS this map's key, so a strong value kept the
+     *  weak key from ever clearing and pinned every beam ship the client minted for the session
+     *  (62 of 205 retained Ships in the dump). The engine's own live group
+     *  list ({@code WeaponGroupAPI.getAIPlugins()}) holds an installed shim for its ship's life,
+     *  so the reference clears once that list lets go: with the ship itself, or earlier when the
+     *  engine removes a permanently disabled weapon's emptied group (the lane then counts that
+     *  weapon unshimmed, and it cannot fire). A cleared reference reads as absent
+     *  ({@link #termShimOf}) and {@link #ensureTermShim} re-resolves from that list. Read only
+     *  through {@link #termShimOf}. */
+    private final java.util.Map<WeaponAPI, java.lang.ref.WeakReference<WireTermAutofireShim>> beamTermShims =
             new java.util.WeakHashMap<>();
+
+    /** The mapped shim for {@code weapon}, or null when none is mapped or its weak reference
+     *  has cleared (absent, never an error). The one reader of
+     *  {@link #beamTermShims}. */
+    private WireTermAutofireShim termShimOf(WeaponAPI weapon) {
+        java.lang.ref.WeakReference<WireTermAutofireShim> ref = beamTermShims.get(weapon);
+        return ref != null ? ref.get() : null;
+    }
 
     /** Last metered ray0 endpoint per weapon
      *  (weak keys cover despawns). Rays are CREATED at chargeup entry and DESTROYED on entering
@@ -535,7 +552,7 @@ final class BeamPresentationLane {
      *  {@code advanceAuto} discards the group aim). Returns null
      *  (fail-soft, censused as {@code beamTermUnshimmed}) when the seam is missing. */
     private WireTermAutofireShim ensureTermShim(ShipAPI ship, WeaponAPI weapon) {
-        WireTermAutofireShim shim = beamTermShims.get(weapon);
+        WireTermAutofireShim shim = termShimOf(weapon);
         if (shim != null) {
             return shim;
         }
@@ -566,7 +583,7 @@ final class BeamPresentationLane {
                             + " the native converge length cap");
                 }
             }
-            beamTermShims.put(weapon, shim);
+            beamTermShims.put(weapon, new java.lang.ref.WeakReference<>(shim));
             return shim;
         }
         return null;
@@ -601,7 +618,7 @@ final class BeamPresentationLane {
         // Attribution: armed-at-meter-time splits the over classes — the shim armed on
         // the PREVIOUS frame and drains per sim tick, so armed here means the sweep that grew
         // this beam ran with the wire aim live (an over then = the spec ignored the aim).
-        WireTermAutofireShim shim = beamTermShims.get(weapon);
+        WireTermAutofireShim shim = termShimOf(weapon);
         boolean armed = shim != null && shim.isArmed();
         long[] census = termCensusRow(weapon);
         List<BeamAPI> live = weapon.getBeams();
@@ -759,7 +776,7 @@ final class BeamPresentationLane {
                 continue;
             }
             weapon.setSuspendAutomaticTurning(false);
-            WireTermAutofireShim idleShim = beamTermShims.get(weapon); // Idle ⇒ native aim
+            WireTermAutofireShim idleShim = termShimOf(weapon); // Idle ⇒ native aim
             if (idleShim != null) {
                 idleShim.disarmWireAim();
             }

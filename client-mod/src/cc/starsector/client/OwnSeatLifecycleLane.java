@@ -429,7 +429,7 @@ final class OwnSeatLifecycleLane {
 
     /**
      * The member-first mint of the own seat, the replica lane's order
-     * ({@code PredictReconcileCombatPlugin.spawnReplicaMemberFirst}): the factory member (its owner hardcoded
+     * ({@code RemoteSpawnLane.spawnReplicaMemberFirst}): the factory member (its owner hardcoded
      * to 0) takes the seat's side FIRST (the attach that follows in {@link #spawnOwnSeat} resolves the fielded
      * side from it), the prior own body's ship name (a factory member has none; the engine's by-variant mint
      * named it from its name store), the descriptor deploy CR, the crew the replica lane seeds (a factory

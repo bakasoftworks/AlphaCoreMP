@@ -138,6 +138,12 @@ final class ReplicaCompDamageShield {
 
     private final PredictReconcileCombatPlugin.PredictLane engineSink;
     private final PredictReconcileCombatPlugin.PredictLane weaponSink;
+    /**
+     * The local ram roll guards' shared holder (meter counters, the edge log sink, the own hull's guard),
+     * installed beside the engine faces below ({@link LocalRamRollGuard}); the edge rows ride the weapon sink.
+     *
+     */
+    final LocalRamRollGuard.Book ramRoll;
 
     /** Hulls shielded this round, per face (identity keys: a respawn is a fresh instance). */
     private final Set<ShipAPI> engineShielded =
@@ -176,6 +182,7 @@ final class ReplicaCompDamageShield {
             PredictReconcileCombatPlugin.PredictLane weaponSink) {
         this.engineSink = engineSink;
         this.weaponSink = weaponSink;
+        this.ramRoll = new LocalRamRollGuard.Book(weaponSink);
     }
 
     /** K23 relay ({@code FoeStateLaneCoordinator.resetForMatchReset}): round-scoped sets die with the round. */
@@ -188,6 +195,7 @@ final class ReplicaCompDamageShield {
         ownEngineDead.clear();
         ownCritShielded.clear(); //
         ownCritDead.clear();
+        ramRoll.ownHull = null; // round-scoped like the sets; the guard itself stays on its hull
     }
 
     /**
@@ -211,6 +219,11 @@ final class ReplicaCompDamageShield {
         sweepGoneFrom(ownEngineDead, engine);
         sweepGoneFrom(ownCritShielded, engine);
         sweepGoneFrom(ownCritDead, engine);
+        // The own hull pointer leaves with its hull (the guard
+        // itself lives on that hull's own listener list and goes with the hull).
+        if (ramRoll.ownHull != null && !engine.isEntityInPlay(ramRoll.ownHull)) {
+            ramRoll.ownHull = null;
+        }
     }
 
     private static void sweepGoneFrom(Set<ShipAPI> set, CombatEngineAPI engine) {
@@ -225,8 +238,10 @@ final class ReplicaCompDamageShield {
      * (value read: our mult-0 forces {@code getModifiedValue()==0} regardless of other keyed
      * mods, so non-zero ⇔ our key is absent) + counted re-assert. A transient install failure
      * self-heals through the verify path; a hull that throws AGAIN goes to the dead set.
+     * The first call also installs the local ram roll guard on the hull, under this same gate.
      */
     void ensureEngineFace(ShipAPI ship, ServerEntityPose pose, long simTick) {
+        ramRoll.lastCarriedTick = simTick; // the ram roll guard's edge rows read the last carried tick
         if (!PredictKnobConfig.FOE_ENGINE_APPLY
                 || ship == null || engineDead.contains(ship)) {
             return;
@@ -246,6 +261,7 @@ final class ReplicaCompDamageShield {
                 // the shielded set retains the attempt; the verify path below gets ONE retry and
                 // a second throw parks the hull in the dead set
             }
+            LocalRamRollGuard.ensure(ramRoll, ship, pose != null ? pose.entityId() : 0L, false);
             return;
         }
         try {
@@ -309,7 +325,7 @@ final class ReplicaCompDamageShield {
     }
 
     /**
-     * Own-hull ENGINE face — call site: {@code maintainOwnEngineState} (PRCP), carried branch.
+     * Own-hull ENGINE face — call site: {@code OwnEngineStateLane.maintainOwnEngineState}, carried branch.
      * Gated on {@code OWN_ENGINE_APPLY} — with the own apply lane live the wire is
      * the malfunction author of record (server rolls ride the tier as per-engine masks),
      * so suppressing the LOCAL roll leaves vanilla-feel intact.
@@ -318,8 +334,15 @@ final class ReplicaCompDamageShield {
      * the WIRE-SCOPED {@link OwnEngineRegenStall}, installed/released by
      * {@code FoeStateLaneCoordinator.applyEngineState} — see the class javadoc's own-hull bullet
      * and its amendment (the unscoped stall was the regression).
+     * The first call also installs the local ram roll guard on the own hull, under this same gate.
      */
     void ensureOwnEngineFace(ShipAPI ship, ServerEntityPose pose, long simTick) {
+        ramRoll.lastCarriedTick = simTick; // the ram roll guard's edge rows read the last carried tick
+        if (PredictKnobConfig.OWN_ENGINE_APPLY && ship != null) {
+            // every carried frame, not at the first install only: command coming back to a hull that was
+            // already own this round re-points at once
+            ramRoll.ownHull = ship;
+        }
         if (!PredictKnobConfig.OWN_ENGINE_APPLY
                 || ship == null || ownEngineDead.contains(ship)) {
             return;
@@ -338,6 +361,7 @@ final class ReplicaCompDamageShield {
             } catch (Throwable ignore) {
                 ownEngineDead.add(ship); // fail-soft; a throwing hull is never re-probed
             }
+            LocalRamRollGuard.ensure(ramRoll, ship, pose != null ? pose.entityId() : 0L, true);
         }
     }
 

@@ -119,6 +119,10 @@ public class CcClientModPlugin extends BaseModPlugin {
         if (ObserverMode.ON || ObserverMode.frameDumpDir() != null) {
             PilotWatchLog.info("onApplicationLoad: frame dump " + ObserverFrameDump.describe());
         }
+        // The tick-record sink installs itself into TickRecordPort.out HERE:
+        // its daemon thread, pooled blocks, codec and nested classes are first-touched outside the combat
+        // SecurityManager. Nothing is installed under the player's logs-off or the knob's off; silent by default.
+        TickRecordSink.startAtApplicationLoad();
         // The F9 mark-frame ring arms HERE — encoder +
         // poller daemons, in-memory JPEG warm-up, warmup.jpg, every nested class, outside the combat
         // SecurityManager. One OFF row unless -Dcc.markframes.dir names a launcher-created dir.

@@ -57,7 +57,7 @@ import com.fs.starfarer.api.combat.listeners.DamageTakenModifier;
  * ACTUAL pre/post hull delta and {@code outstanding} is bounded to the wire's headroom
  * ({@code prevWire−1}) — the W3-K born-growth over-apply could otherwise pin the 1hp floor),
  * entries retire on the wire hull drop (FIFO
- * amount-consume) or expire after {@link #REPLAY_EXPIRY_FRAMES} local frames (≤2 s
+ * amount-consume) or expire after {@link #REPLAY_EXPIRY_SEC} s of sim time (≤2 s
  * darker-then-heal-up, the foe-lane disclosed artifact). Per-LIFE: an own-ship identity change
  * (respawn remount) clears the ledger and reseeds from wire. The foe lane's stale-feed
  * suspension is deliberately NOT carried — expiry alone bounds a stalled feed's harm to ≤2 s.
@@ -90,8 +90,17 @@ final class OwnDetLane implements DamageTakenModifier, DamageListener {
     static final boolean METER = !"off".equals(MODE);
     static final boolean APPLY = "apply".equals(MODE);
 
-    /** Replay-entry expiry in LOCAL frames (~2 s) — the foe-lane constant, same grounds. */
-    private static final int REPLAY_EXPIRY_FRAMES = 120;
+    /**
+     * replay-entry expiry in LOCAL SIM SECONDS — the foe hull ledger's
+     * {@code HULL_REPLAY_EXPIRY_SEC}, same grounds: pause-immune and frame-rate-immune (a render-frame count
+     * was 4.0 s at 30 fps and 0.22 s at 540 fps). The clock = {@link FoeHullReconcileLane#localSimSec()}.
+     */
+    private static final double REPLAY_EXPIRY_SEC = 2.0;
+    /** Ledger merge buckets per sim second: one entry per sixtieth of a second of sim time, the 60 fps
+     *  frame the 120-entry bound was sized on. */
+    private static final int LEDGER_BUCKETS_PER_SEC = 60;
+    /** The expiry window in sim buckets (120): an entry retires once the current bucket is this many past its own. */
+    private static final long REPLAY_EXPIRY_BUCKETS = Math.round(REPLAY_EXPIRY_SEC * LEDGER_BUCKETS_PER_SEC);
     /** Retire epsilon in hp — the foe-lane constant. */
     private static final float LEDGER_EPS = 0.5f;
     /** Per-det log cap (counters continue past it). */
@@ -205,13 +214,14 @@ final class OwnDetLane implements DamageTakenModifier, DamageListener {
         return null;
     }
 
-    /** One un-acked local det hull hit awaiting wire acknowledgement (FIFO, partial-consumed). */
+    /** One un-acked local det hull hit awaiting wire acknowledgement (FIFO, partial-consumed), stamped
+     *  with the sim bucket it was ledgered in ({@link #simBucket}). */
     private static final class Entry {
-        final long frame;
+        final long bucket;
         float hull;
 
-        Entry(long frame, float hull) {
-            this.frame = frame;
+        Entry(long bucket, float hull) {
+            this.bucket = bucket;
             this.hull = hull;
         }
     }
@@ -219,7 +229,6 @@ final class OwnDetLane implements DamageTakenModifier, DamageListener {
     private final PredictReconcileCombatPlugin plugin;
 
     // === Ledger state (render-thread only; per-LIFE — cleared on own-ship identity change) ===
-    private long localFrame;
     private float prevWire = Float.NaN;
     private float outstanding;
     private final ArrayDeque<Entry> entries = new ArrayDeque<Entry>();
@@ -245,7 +254,7 @@ final class OwnDetLane implements DamageTakenModifier, DamageListener {
     /** Dets whose SOURCE is the own ship — engine-exempt, never applied. */
     private int skippedOwnSource;
     private int pushed;
-    private int coalesced; // hits merged into a same-frame tail entry (appendOrCoalesce)
+    private int coalesced; // hits merged into a same-bucket tail entry (appendOrCoalesce)
     private int retired;
     private int expired;
     private int lifeClears;
@@ -434,8 +443,8 @@ final class OwnDetLane implements DamageTakenModifier, DamageListener {
 
     /**
      * The ledger-aware own-mirror target (the plugin's mirror site, once per render frame while the own
-     * block runs): tick the local clock, consume the wire drop on fresh frames, expire stale
-     * entries, and return {@code wire − outstanding} — {@code mirrorHull}'s [1, max] clamp is the
+     * block runs): track the live own ship, consume the wire drop on fresh frames, expire entries
+     * 2.0 s of sim time old, and return {@code wire − outstanding} — {@code mirrorHull}'s [1, max] clamp is the
      * floor. Off/meter return {@code wire} unchanged (pre-build byte-for-byte).
      */
     float ownMirrorTarget(ShipAPI own, float wireHp, boolean freshSnapshot) {
@@ -443,7 +452,6 @@ final class OwnDetLane implements DamageTakenModifier, DamageListener {
             return wireHp;
         }
         try {
-            localFrame++;
             attachTo(own);
             if (freshSnapshot) {
                 onWire(wireHp);
@@ -503,33 +511,51 @@ final class OwnDetLane implements DamageTakenModifier, DamageListener {
     }
 
     /**
-     * Ledger one applied det hull hit. A hit in the same
-     * {@code localFrame} as the tail entry merges into it, so the ledger holds at most ONE entry per
-     * local frame: with {@link #expire} retiring entries {@link #REPLAY_EXPIRY_FRAMES} frames old,
-     * that bounds it at 120 entries however many dets one frame relays. Merging keeps the FIFO
-     * order and every entry's expiry frame (both hits share it); only the entry counts
-     * ({@code retired}, {@code expired}) read one where two same-frame hits used to read two.
+     * Ledger one applied det hull hit. A
+     * hit in the same sim bucket ({@link #simBucket}, one sixtieth of a second of sim time) as the tail
+     * entry merges into it, so the ledger holds at most ONE entry per bucket: with {@link #expire}
+     * retiring entries {@link #REPLAY_EXPIRY_BUCKETS} buckets old, the live buckets lie in
+     * (now - 120, now], which bounds it at 120 entries at any frame rate however many dets one frame
+     * relays. Merging keeps the FIFO order; a merged hit takes the tail's bucket and expires with it
+     * (up to a sixtieth of a second early); only the entry counts ({@code retired}, {@code expired})
+     * read one where two same-bucket hits would read two unmerged.
      */
     void appendOrCoalesce(float appliedHull) {
+        long bucket = simBucket();
         Entry tail = entries.peekLast();
-        if (tail != null && tail.frame == localFrame) {
+        if (tail != null && tail.bucket == bucket) {
             tail.hull += appliedHull;
             coalesced++;
         } else {
-            entries.addLast(new Entry(localFrame, appliedHull));
+            entries.addLast(new Entry(bucket, appliedHull));
         }
     }
 
-    /** Expire entries older than the window (the ≤2 s darker-then-heal-up bound). */
+    /**
+     * Expire entries {@link #REPLAY_EXPIRY_BUCKETS} sim buckets
+     * old, so an entry lives between 119/60 s and 2.0 s of sim time (the ≤2 s darker-then-heal-up
+     * bound). A frame whose sim delta is zero, NaN or negative leaves the clock unmoved, so it ages nothing.
+     */
     private void expire() {
+        long now = simBucket();
         while (!entries.isEmpty()
-                && localFrame - entries.peekFirst().frame >= REPLAY_EXPIRY_FRAMES) {
+                && now - entries.peekFirst().bucket >= REPLAY_EXPIRY_BUCKETS) {
             outstanding -= entries.pollFirst().hull;
             expired++;
         }
         if (outstanding < 0f) {
             outstanding = 0f;
         }
+    }
+
+    /**
+     * The ledger's merge key and age clock = the current sixtieth of
+     * a second of the hull ledger's local sim clock ({@link FoeHullReconcileLane#localSimSec()}: the sum
+     * of the plugin's positive non-NaN per-frame sim deltas, advanced before the own-mirror site runs and
+     * never reset, so the bucket only grows). Non-negative.
+     */
+    private long simBucket() {
+        return (long) Math.floor(plugin.hullLane.localSimSec() * LEDGER_BUCKETS_PER_SEC);
     }
 
     /** Track the live own ship; an identity change (respawn remount) starts a fresh LIFE:

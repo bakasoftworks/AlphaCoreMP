@@ -41,7 +41,8 @@ import org.lwjgl.util.vector.Vector2f;
  * public {@link WeaponAPI#setKeepBeamTargetWhileChargingDown} (engine default false, never
  * spec-set); the prior value is captured in {@link #priorKeepTarget} so any future
  * uninstall sweep can restore exactly (today none exists — weapon, group list, and shim
- * despawn together under the weak-keyed install map).
+ * despawn together under the weak-keyed install map; the engine drops a permanently disabled
+ * weapon's emptied group, and its shim with it, earlier).
  *
  * <p><b>Aim interpolation.</b> The wire
  * terminus steps at record cadence while the shooter's cursor sweeps per-frame — the visible observer

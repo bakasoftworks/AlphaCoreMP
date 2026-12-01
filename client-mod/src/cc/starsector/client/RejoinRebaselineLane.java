@@ -122,7 +122,12 @@ final class RejoinRebaselineLane {
         try {
             boolean wasOn = own.getTravelDrive() != null && own.getTravelDrive().isOn();
             own.turnOffTravelDrive();
+            // The zero books into the own-state ring's velocity totals
+            // as what it changed (new minus old).
+            float sightX0 = own.getVelocity().x, sightY0 = own.getVelocity().y;
             own.getVelocity().set(0f, 0f);
+            TickRecordPort.bookVelocity(OwnStateRing.LAW_VEL_REJOIN_FIRST_SIGHT,
+                    own.getVelocity().x - sightX0, own.getVelocity().y - sightY0);
             hardCutDriveFx(own);
             if (wasOn) {
                 windowKills++;
@@ -151,7 +156,11 @@ final class RejoinRebaselineLane {
         try {
             if (own.getTravelDrive() != null && own.getTravelDrive().isOn()) {
                 own.turnOffTravelDrive();
+                // The re-kill's zero books like the first sight's.
+                float killX0 = own.getVelocity().x, killY0 = own.getVelocity().y;
                 own.getVelocity().set(0f, 0f);
+                TickRecordPort.bookVelocity(OwnStateRing.LAW_VEL_PRE_ADOPT_BURN_KILL,
+                        own.getVelocity().x - killX0, own.getVelocity().y - killY0);
                 hardCutDriveFx(own);
                 windowKills++;
                 if (windowKills <= 3) {
@@ -457,8 +466,14 @@ final class RejoinRebaselineLane {
             }
             Vector2f vel = ship.getVelocity();
             if (Float.isFinite(pose.velX()) && Float.isFinite(pose.velY())) {
+                // The snap also adopts foe, remote and station bodies;
+                // only a write on the own body books into the own-state ring's velocity totals.
+                float snapX0 = vel.x, snapY0 = vel.y;
                 vel.x = pose.velX();
                 vel.y = pose.velY();
+                if (ship == plugin.ownShip) {
+                    TickRecordPort.bookVelocity(OwnStateRing.LAW_VEL_HARD_SNAP, vel.x - snapX0, vel.y - snapY0);
+                }
             }
             if (Float.isFinite(pose.facing())) {
                 ship.setFacing(pose.facing());
@@ -469,6 +484,9 @@ final class RejoinRebaselineLane {
             }
             if (Float.isFinite(pose.angularVelocity())) {
                 ship.setAngularVelocity(pose.angularVelocity());
+                if (ship == plugin.ownShip) { // lens tickrec-1b C S2-1: only the own body books
+                    TickRecordPort.bookCount(OwnStateRing.LAW_ANGVEL_HARD_SNAP);
+                }
             }
             return true;
         } catch (Throwable ignore) {

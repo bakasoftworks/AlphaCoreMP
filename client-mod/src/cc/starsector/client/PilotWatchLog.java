@@ -280,6 +280,28 @@ public final class PilotWatchLog {
     private static volatile org.apache.log4j.AsyncAppender ASYNC_SIDELOG;
 
     /**
+     * The one pre-close flush {@link #closeSidelog} runs FIRST, so a
+     * recorder's trailing rows reach the ring before the drain writes it; null = none. Installed once at
+     * application load (the last install wins); the flush bounds its own wait.
+     */
+    private static volatile Runnable preCloseFlush;
+
+    static void setPreCloseFlush(Runnable flush) {
+        preCloseFlush = flush;
+    }
+
+    /**
+     * false when the player's log choice is {@code none} (the logger is
+     * OFF, so every row would be refused before it renders) or the logger never initialised; a recorder whose
+     * rows can never land reads this once and builds nothing. The legacy {@code off} merge-back still writes rows
+     * (into the shared game log), so it reads true.
+     */
+    static boolean rowsEnabled() {
+        Logger logger = LOG;
+        return logger != null && logger.isEnabledFor(Level.INFO);
+    }
+
+    /**
      * The tail flush: detach + close the async sidelog wrapper (drains the
      * ring into the file appender, then closes it). Called as the LAST act of the cc-quit-bye
      * shutdown hook — after every bye row. Detach-first so any post-close row is dropped
@@ -290,8 +312,20 @@ public final class PilotWatchLog {
      * last row, once a boot and even when all three are 0: {@code log-gate summary global_refused=<n>
      * ring_dropped=<n> ring_dropped_priority=<n>}. PRIORITY and exempt from the bucket (a drained bucket
      * must never hide its own evidence); emitted before the detach so the drain writes it.
+     *
+     * <p>The pre-close flush ({@link #setPreCloseFlush}) runs before all of
+     * that, even with no live sidelog (the {@code off} merge-back still takes rows); a flush that throws prints
+     * one PRIORITY row.
      */
     public static void closeSidelog() {
+        Runnable flush = preCloseFlush;
+        if (flush != null) {
+            try {
+                flush.run();
+            } catch (Throwable t) {
+                emit(LOG, Level.INFO, "sidelog pre-close flush FAILED " + t.getClass().getSimpleName(), null, true);
+            }
+        }
         try {
             org.apache.log4j.AsyncAppender async = ASYNC_SIDELOG;
             if (async == null) {
@@ -310,12 +344,14 @@ public final class PilotWatchLog {
 
     /**
      * A DEBUG watch (WELCOME {@code FLAG_CLIENT_DEBUG}) lifts the two per-shot
-     * forensic log families (the B3 eventReplay intake line + AuthoritativePresenter's rows) to
-     * whole-flight capture — the shipped 80-row cap left ZERO stream-weapon wire-bearing rows in the
+     * forensic log families (the B3 eventReplay intake line + AuthoritativePresenter's rows) and,
+     * since the STEP-16 meter repair, the plugin's two STEP-16 velocity-overwrite row families (shipped
+     * cap 50) to whole-flight capture — the shipped 80-row cap left ZERO stream-weapon wire-bearing rows in the
      * 165357 corpus, so the collimator drill had nothing per-discharge to read. Lives HERE
      * (logging policy, game-API-free — the descriptor verifier compiles MatchConfigFromWire standalone);
      * server-settable through the wire bit, never kit-baked; bit off ⇒ shipped caps byte-identical.
-     * Bounded: ~250 B/row ⇒ ≤ ~50 MB at the lift.
+     * Bounded: ~250 B/row ⇒ ≤ ~50 MB at the lift for each per-shot family (the STEP-16 rows ride the
+     * same row cap; their row length is not measured here).
      */
     static final int DEBUG_WATCH_SHOT_LOG_MAX = 200_000;
     /** Net-thread written once (the lift), render-thread read per event — volatile suffices. */

@@ -683,14 +683,18 @@ final class MineBombEndFxLane {
 
     // ---- door expectation + held witness ----
 
-    /** The held walk bounds. The
-     *  witness window = the frame the body left play + 3 more render frames (a DamagingExplosion
-     *  lives its explosionSpec duration 0.12 s, ~7 frames at 60 fps, so it is still listed). The
-     *  backstop runs on the SIM TICK clock ({@code plugin.lastSnapshotSimTick}, the clock the
-     *  door already arms on): 120 t = {@code HELD_MAX_SIM_SEC} 2.0 s at the server's 60 Hz loop. */
+    /** The held walk
+     *  bounds. The witness window = the gone frame + 3 more render frames AND {@link #HELD_SIGHT_MIN_SEC} (3.5/60 s)
+     *  of frame time, whichever ends later (a DamagingExplosion lives its explosionSpec duration 0.12 s, ~7 frames
+     *  at 60 fps, so it is still listed; four frames alone are 7 ms at 540 fps). The backstop runs on the SIM TICK
+     *  clock ({@code plugin.lastSnapshotSimTick}, the clock the door already arms on): {@link #heldMaxTicks} =
+     *  {@code HELD_MAX_SIM_SEC} 2.0 s at the server's tick rate (120 t at 60 Hz, 240 t at 120 Hz). */
     static final int HELD_SIGHT_FRAMES = 4;
+    /** The window's time half: half a frame short of {@link #HELD_SIGHT_FRAMES} frames of a 60 fps client
+     *  (3.5/60 s). NOT 4/60: four float 1/60 deltas, or ms-rounded frames summing to 66 ms, sit a hair under 4/60
+     *  and pushed SILENT one frame late at 60 fps. */
+    static final double HELD_SIGHT_MIN_SEC = (HELD_SIGHT_FRAMES - 0.5) / 60.0;
     static final double HELD_MAX_SIM_SEC = 2.0;
-    static final long HELD_MAX_TICKS = 120L;
     static final int HELD_CAP = 32;
     /** Sighting radius (su) between the door's det pose and the engine's DamagingExplosion. */
     static final float HELD_SIGHT_SU = 64f;
@@ -710,6 +714,8 @@ final class MineBombEndFxLane {
         final float detY;
         final long armTick;
         int goneFrames = -1;
+        /** Engine frame time summed over the gone frames, the first included (0 while in play). */
+        double goneSec;
 
         HeldDet(long wireId, com.fs.starfarer.api.combat.MissileAPI missile, Object source,
                 float detX, float detY, long armTick) {
@@ -725,16 +731,19 @@ final class MineBombEndFxLane {
     private final java.util.ArrayList<HeldDet> held = new java.util.ArrayList<HeldDet>();
 
     /**
-     * The held entry's step,
-     * pure. In play: KEEP until the body is older than {@link #HELD_MAX_TICKS} on the sim clock
-     * (EXPIRED = the backstop; a tick of {@code Long.MIN_VALUE} = no clock, never expires). Left
-     * play: WITNESSED when the engine's det was sighted, SILENT once {@link #HELD_SIGHT_FRAMES}
-     * gone frames saw none, else KEEP. {@code goneFrames} is 0 on the first gone frame.
+     * The held
+     * entry's step, pure. In play: KEEP until the body is older than {@link #heldMaxTicks} of {@code tps} on the
+     * sim clock (EXPIRED = the backstop; a tick of {@code Long.MIN_VALUE} = no clock, never expires). Left play:
+     * WITNESSED when the engine's det was sighted, SILENT once the window passed with none
+     * ({@code goneFrames >= HELD_SIGHT_FRAMES - 1} AND {@code goneSec >= HELD_SIGHT_MIN_SEC}), else KEEP.
+     * {@code goneFrames} is 0 on the first gone frame; {@code goneSec} sums the gone frames' frame time, the first
+     * included, so 60 fps goes SILENT on goneFrames 3 (four frames), 540 fps after about 0.067 s.
      */
-    static int heldVerdict(boolean inPlay, int goneFrames, boolean detSighted, long armTick, long nowTick) {
+    static int heldVerdict(boolean inPlay, int goneFrames, double goneSec, boolean detSighted, long armTick,
+            long nowTick, int tps) {
         if (inPlay) {
             if (armTick != Long.MIN_VALUE && nowTick != Long.MIN_VALUE
-                    && nowTick - armTick > HELD_MAX_TICKS) {
+                    && nowTick - armTick > heldMaxTicks(tps)) {
                 return HELD_EXPIRED;
             }
             return HELD_KEEP;
@@ -742,7 +751,13 @@ final class MineBombEndFxLane {
         if (detSighted) {
             return HELD_WITNESSED;
         }
-        return goneFrames >= HELD_SIGHT_FRAMES - 1 ? HELD_SILENT : HELD_KEEP;
+        return goneFrames >= HELD_SIGHT_FRAMES - 1 && goneSec >= HELD_SIGHT_MIN_SEC ? HELD_SILENT : HELD_KEEP;
+    }
+
+    /** The backstop in sim ticks at {@code tps} =
+     *  round({@link #HELD_MAX_SIM_SEC} x tps): 120 at 60 Hz, 240 at 120 Hz; a {@code tps <= 0} reads 60. */
+    static long heldMaxTicks(int tps) {
+        return Math.round(HELD_MAX_SIM_SEC * (tps > 0 ? tps : 60));
     }
 
     /** The sighting test, pure: the
@@ -830,13 +845,14 @@ final class MineBombEndFxLane {
     }
 
     /**
-     * The per-render-frame
-     * held walk (called once per frame from {@code MissilePoseLane.maintain}, before its fresh-frame
+     * The
+     * per-render-frame held walk (called once per frame from {@code MissilePoseLane.maintain}, before its fresh-frame
      * gate). Read-only sighting: a body that left play is WITNESSED when a
      * {@code DamagingExplosion} of the same source lies within {@link #HELD_SIGHT_SU} of the det
      * pose (a simple-name STRING compare — no engine-internal class reference, the B-deny law),
-     * else SILENT after {@link #HELD_SIGHT_FRAMES} frames (the reported "just disappeared" class,
-     * made visible). A body still in play past {@link #HELD_MAX_TICKS} is removed (the F5 backstop:
+     * else SILENT after the window ({@link #HELD_SIGHT_FRAMES} frames AND {@link #HELD_SIGHT_MIN_SEC} of frame time;
+     * the reported "just disappeared" class, made visible). A body still in play past
+     * {@link #heldMaxTicks} of the server's tick rate is removed (the F5 backstop:
      * a fuse that never fired; UNVERIFIED). No latency, no painted FX.
      */
     void advanceHeld(long tick) {
@@ -848,6 +864,11 @@ final class MineBombEndFxLane {
             if (engine == null) {
                 return;
             }
+            // The tick rate and this frame's engine delta, read once per walk (a NaN or non-positive delta
+            // adds no gone time; a throw lands in the catch below, counted).
+            int tps = ServerTickRate.ticksPerSecond();
+            float frame = engine.getElapsedInLastFrame();
+            double frameSec = frame > 0f && frame < Float.POSITIVE_INFINITY ? frame : 0d;
             java.util.List<com.fs.starfarer.api.combat.DamagingProjectileAPI> projs = null;
             for (java.util.Iterator<HeldDet> it = held.iterator(); it.hasNext();) {
                 HeldDet h = it.next();
@@ -855,12 +876,13 @@ final class MineBombEndFxLane {
                 boolean sighted = false;
                 if (!inPlay) {
                     h.goneFrames++;
+                    h.goneSec += frameSec;
                     if (projs == null) {
                         projs = engine.getProjectiles();
                     }
                     sighted = sightDet(projs, h);
                 }
-                int v = heldVerdict(inPlay, h.goneFrames, sighted, h.armTick, tick);
+                int v = heldVerdict(inPlay, h.goneFrames, h.goneSec, sighted, h.armTick, tick, tps);
                 if (v == HELD_WITNESSED) {
                     proxDoorDetWitnessed++;
                     it.remove();
@@ -870,14 +892,14 @@ final class MineBombEndFxLane {
                     mpl.mineLane.log("predict v16 prox-door SILENT: id=" + h.wireId
                             + " det=" + (int) h.detX + "," + (int) h.detY + " armTick=" + h.armTick
                             + " tick=" + tick + " (body left play, no engine det sighted in "
-                            + HELD_SIGHT_FRAMES + " frames)");
+                            + (h.goneFrames + 1) + " frames) goneMs=" + Math.round(h.goneSec * 1000d));
                 } else if (v == HELD_EXPIRED) {
                     it.remove();
                     engine.removeEntity(h.missile);
                     proxDoorHeldExpired++;
                     mpl.mineLane.log("predict v16 prox-door HELD-EXPIRED: id=" + h.wireId
                             + " armTick=" + h.armTick + " tick=" + tick
-                            + " (still in play past " + HELD_MAX_TICKS + "t -> removed; fuse never fired)");
+                            + " (still in play past " + heldMaxTicks(tps) + "t -> removed; fuse never fired)");
                 }
             }
         } catch (Throwable e) {

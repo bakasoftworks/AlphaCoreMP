@@ -14,7 +14,7 @@ package cc.starsector.client;
  * {@link FoeVentWindowLaw} ("seen in window" memory, the local tail never restarted).
  *
  * <p>The law: if the wire's differing state is one the LOCAL cloak HELD at some point inside the
- * last {@link #LAG_WINDOW_TICKS}, the wire is merely behind the local engine — SKIP (counted; the
+ * last {@link #lagWindowTicks()}, the wire is merely behind the local engine — SKIP (counted; the
  * foe-cloak disagree meter is untouched, so the divergence stays visible). If the local never
  * held it recently the divergence is real (local started late / the server cancelled) — repair on
  * that first keyframe, exactly as before (no latency: a skip is lag detection, never a wait).
@@ -30,12 +30,15 @@ package cc.starsector.client;
 final class CloakRepairLaw {
 
     /**
-     * The RTT tolerance cap, in server sim ticks — the same 1 s bound the fire lanes pair across
-     * ({@code FireLaneCoordinator.dischargeMatchTolTicks()} = round(1.0 * ticksPerSecond) = 60 at
-     * the default rate). A keyframe older than this vs the local
-     * transition is no longer "the wire is behind", it is a divergence.
+     * The RTT tolerance cap, in server sim ticks = one second of
+     * ticks, the same 1 s bound the fire lanes pair across ({@link DischargeReconcileLaw#matchTolTicks()}
+     * = round(1.0 * ticksPerSecond)): 60 at the 60 Hz default, 120 at 120 Hz. A per-call read, so a
+     * WELCOME-seeded rate that lands after class load is honored. A keyframe older than this vs the
+     * local transition is no longer "the wire is behind", it is a divergence.
      */
-    static final long LAG_WINDOW_TICKS = 60L;
+    static long lagWindowTicks() {
+        return DischargeReconcileLaw.matchTolTicks();
+    }
 
     /** Transition ring capacity; a cloak cycle is IDLE→IN→ACTIVE→OUT→COOLDOWN→IDLE (5), 8 covers one plus slack. */
     static final int RING_CAP = 8;
@@ -54,18 +57,19 @@ final class CloakRepairLaw {
 
     /**
      * True when the local cloak HELD {@code wireState} at some tick in
-     * {@code [nowTick - LAG_WINDOW_TICKS, nowTick]}. {@code states}/{@code ticks} are the first
+     * {@code [nowTick - lagWindowTicks(), nowTick]}. {@code states}/{@code ticks} are the first
      * {@code n} entries of the chronological ring (oldest first); entry i was held until
      * {@code ticks[i+1]}, the newest until {@code nowTick}.
      *
      */
     static boolean seenInWindow(int[] states, long[] ticks, int n, int wireState, long nowTick) {
+        long window = lagWindowTicks();
         for (int i = 0; i < n; i++) {
             if (states[i] != wireState) {
                 continue;
             }
             long exit = i + 1 < n ? ticks[i + 1] : nowTick;
-            if (nowTick - exit <= LAG_WINDOW_TICKS) {
+            if (nowTick - exit <= window) {
                 return true;
             }
         }

@@ -614,6 +614,32 @@ public interface PredictSession extends AutoCloseable {
         return 0L;
     }
 
+    /** The tick recorder's core generation, from 1, moving with
+     *  every core the session admits (a re-admit restarts the UP seq at 1, so nothing pairs across
+     *  it); 0 on a transport without the datagram core. Any thread. */
+    default long tickRecordGeneration() {
+        return 0L;
+    }
+
+    /** The round id this session delivers snapshots under, [0, 255] (the SNAP datagram's round byte, which
+     *  the net reader stamps into the tick ring): the render thread pairs a delivered tick under it.
+     *  0 on a transport without the datagram core. Any thread. */
+    default int tickRecordRound() {
+        return 0;
+    }
+
+    /** The UP seq last sent, in [0, 0xFFFFFFFF] (0 = none yet, or no datagram core): written by the
+     *  UP sender, read by the render thread's frame sample. */
+    default long lastUpSeq() {
+        return 0L;
+    }
+
+    /** The UP frame hand-off: {@code frameIndex} (from 1; 0 = none) is the render frame whose input
+     *  values the NEXT {@code sendIntent} on the calling thread carries. The sender reads it BEFORE
+     *  those values, so it is a lower bound (+1 frame tolerance). A no-op without the datagram core. */
+    default void handOffUpFrame(long frameIndex) {
+    }
+
     /** Attach announces (SNAM/PSTE/VSUB) re-sent after admitted
      *  re-HELLOs — a takeover's fresh server session starts with none of them. 0 on lanes
      *  without a re-admit path. */

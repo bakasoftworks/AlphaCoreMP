@@ -34,6 +34,7 @@ static-method	com/fs/starfarer/loading/OoOO	Ò00000	(Ljava/lang/String;)V	new
 static-method	com/fs/starfarer/loading/specs/dosuper	super	(Lorg/json/JSONObject;)Lcom/fs/starfarer/loading/specs/dosuper;	o00000
 method	com/fs/starfarer/combat/oOOO	Ó00000	()Ljava/util/List;	Object
 touched	cc/starsector/client/BootVariantRegistry
+touched	cc/starsector/client/DepartedBodyReleaseLane$EngineReach
 touched	cc/starsector/client/FighterWingHudLane$EngineReach
 touched	cc/starsector/client/MatchOverLane
 touched	cc/starsector/client/MissileSplitLane

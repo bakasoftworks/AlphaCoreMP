@@ -36,7 +36,7 @@ import java.util.List;
  * member's commander chain ({@code getFleetCommanderForStats} → {@code getFleetData().getCommander()}
  * → {@code manager.getDefaultCommander()}) {@code applyAllFightersToStats} (ALL_FIGHTERS_IN_FLEET,
  * ids {@code <skill>_all_fighters_<idx>}). A bay-born fighter reaches the client as a RAPP v2 row
- * minted as a SHIP through {@code spawnFleetMember} ({@code PredictReconcileCombatPlugin
+ * minted as a SHIP through {@code spawnFleetMember} ({@code RemoteSpawnLane
  * .spawnReplicaMemberFirst}), which bakes the ALL_SHIPS writers and never runs (i)–(iv) — the
  * census: client fighter {@code bwd/ewd/mwd} 1.10 vs server 1.25 =
  * {@code fighter_uplink_all_fighters_1:15.0} missing (44 DIFFER + 4 MIXED, one root cause).

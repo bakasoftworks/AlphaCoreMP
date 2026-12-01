@@ -142,6 +142,12 @@ final class ClockServoLane {
         return law.wallAccumSec() >= ClockServoLaw.SERVO_MIN_WINDOW_SEC;
     }
 
+    /** The server's announced sim speed S as the servo law holds it (1 = none announced): the tick recorder's
+     *  wall tick period is dt / S. */
+    float simSpeed() {
+        return law.simSpeed();
+    }
+
     /** Reset the servo TRACE state for the no-feed→fed re-anchor
      *  ({@code resetClockMeter}). DELIBERATELY NOT reset: the {@link ClockServoLaw} state
      *  (window + mult) — the plant (fps cap + scheduler) is the same machine across the
@@ -456,6 +462,36 @@ final class ClockServoLane {
             return "warmup";
         }
         return "x" + fmt2(law.mult());
+    }
+
+    /** {@link #nextStepScale}'s own once-read copy of the {@code combatSpeedMult} scalar (the I.9 latch keeps its first-emission warning). */
+    private float stepScaleCombatSpeedMult = Float.NaN;
+
+    /**
+     * The scale the engine applies to the NEXT frame's clamped raw step:
+     *
+     * the engine time mult as it stands NOW times the settings scalar. Called after
+     * {@link #advanceClockServo}'s apply in the same plugin pass, it is the mult the next engine step
+     * reads (the servo is the stat's one client writer: the D-M2-5 scrub). NaN when unreadable: the
+     * reader falls back to its rails. Reader = the own carrier's band lift
+     * ({@code EngagedCarrierBandLaw.postStepMaxDt}). One stat read a frame.
+     */
+    float nextStepScale() {
+        try {
+            if (plugin.engine == null) {
+                return Float.NaN;
+            }
+            MutableStat timeMult = plugin.engine.getTimeMult();
+            if (timeMult == null) {
+                return Float.NaN;
+            }
+            if (Float.isNaN(stepScaleCombatSpeedMult)) {
+                stepScaleCombatSpeedMult = readCombatSpeedMult();
+            }
+            return timeMult.getModifiedValue() * stepScaleCombatSpeedMult;
+        } catch (Throwable unreadable) {
+            return Float.NaN;
+        }
     }
 
     /** I.9: the {@code combatSpeedMult} settings scalar, read via the public settings API; {@code 1} on any

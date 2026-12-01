@@ -56,6 +56,18 @@ final class TeleportCursorLane {
 
     private boolean armed;
     private int sent;
+    /**
+     * The last cursor-teleport send ({@code System.nanoTime},
+     * signed; {@code Long.MIN_VALUE} = none yet). Static because the instance is
+     * {@code ChatLane}'s own, so the plugin's own-recon meter reads the send edge here. The stamp
+     * leads the server's teleport by about one round trip, so the meter reads it as a latch
+     * ({@link OwnReconEdgeLaw#teleportLatched}), never as a same-frame key.
+     */
+    private static volatile long lastSendNanos = Long.MIN_VALUE;
+
+    static long lastSendNanos() {
+        return lastSendNanos;
+    }
     /** The debug-watch pre-arm has fired (one-shot; a later disarm sticks). */
     private boolean debugPreArmed;
 
@@ -128,6 +140,7 @@ final class TeleportCursorLane {
             }
             String pose = String.format(java.util.Locale.ROOT, "@%.1f,%.1f", world.x, world.y);
             sent++;
+            lastSendNanos = System.nanoTime();
             PilotWatchLog.info("predict teleport #" + sent + " cursor " + source + " screen="
                     + (int) mx + "," + (int) my + " pose=" + pose);
             return pose;

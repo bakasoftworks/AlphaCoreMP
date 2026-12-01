@@ -53,7 +53,7 @@ final class PhaseDivePresentLane {
     /** {@code phase-dive guard:} sample rows per dive (a dive's playout is ~1-2 s of fresh own poses). */
     private static final int GUARD_ROWS_MAX = 48;
     /** The vanilla off-map park y; pose writes hold a parked body. */
-    private static final float PARK_Y = -1000000f;
+    private static final float PARK_Y = OwnReconEdgeLaw.PARK_Y;
     /**
      * The {@code engine.getCustomData()}
      * key publishing {@link #divingShips} — {@code CloakWallClockCombatPlugin}'s dive read with no
@@ -89,6 +89,8 @@ final class PhaseDivePresentLane {
         int guardSamples;
         int guardStreak;
         int guardStreakMax;
+        /** {@code System.nanoTime()} of the would-be streak's first sample (read only while {@code guardStreak >= 1}). */
+        long guardSinceNanos;
         int guardOverPatience;
         int guardRows;
 
@@ -309,26 +311,37 @@ final class PhaseDivePresentLane {
      * law WOULD hold keeps counting: {@code streakBeforeReset} = the plugin's streak at this sample,
      * before the caller zeroes it (pre-dive run + 1 on the first guarded sample, 1 on each later one);
      * an agreeing sample zeroes it ({@link #ownCloakAgreed}). {@code forceArmed} = the force law's other
-     * clauses ({@code OWN_CLOAK_APPLY} and the phased-bit backing); an armed sample at or past
-     * {@code patience} is one force the unguarded law would have made — counted, and the would-be streak
-     * restarts as that law's does. One {@code phase-dive guard:} row per
+     * clauses ({@code OWN_CLOAK_APPLY} and the phased-bit backing); an armed sample the
+     * patience law finds due is one force the unguarded law would have made — counted, and the would-be streak
+     * restarts as that law's does. The would-be force IS the unguarded law's,
+     * {@link OwnCloakPatienceLaw#forceDue} over the would-be streak's own start stamp
+     * ({@code streakSinceNanos} = the caller's streak start, taken when the would-be streak begins),
+     * {@code nowNanos} and the caller's round trip {@code rttMillis}. ACROSS A LINK STALL the two part:
+     * the caller's start restarts past a stall
+     * ({@link OwnCloakPatienceLaw.Streak}) while {@code streakBeforeReset} does not, and a stall inside the
+     * dive never restarts this stamp, so {@code over_patience} can count a force the shipped law would not
+     * have made: a meter's over-count, never a force. One {@code phase-dive guard:} row per
      * sample (capped per dive) and three tokens on the park row. Reader = the park bar's INFO text;
      * delete trigger = the park row's.
      * Returns false (nothing recorded) for a body that is not mid playout.
      */
     boolean guardOwnCloakDisagree(ShipAPI ship, int streakBeforeReset, boolean authOn, boolean forceArmed,
-            int patience, long simTick) {
+            long streakSinceNanos, long nowNanos, double rttMillis, long simTick) {
         Diving d = divingFor(ship);
         if (d == null || d.parked) {
             return false;
         }
         d.guardSamples++;
+        if (d.guardStreak == 0) {
+            d.guardSinceNanos = streakSinceNanos; // the would-be streak starts where the caller's did
+        }
         d.guardStreak += streakBeforeReset;
         if (d.guardStreak > d.guardStreakMax) {
             d.guardStreakMax = d.guardStreak;
         }
         int streak = d.guardStreak;
-        boolean over = forceArmed && streak >= patience;
+        boolean over = forceArmed
+                && OwnCloakPatienceLaw.forceDue(nowNanos - d.guardSinceNanos, streak, rttMillis);
         if (over) {
             d.guardOverPatience++;
             d.guardStreak = 0; // the unguarded law forces here and restarts its streak

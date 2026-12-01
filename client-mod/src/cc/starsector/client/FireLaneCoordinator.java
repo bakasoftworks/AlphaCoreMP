@@ -623,6 +623,8 @@ final class FireLaneCoordinator {
                         if (!Float.isNaN(ownlockFluxOut[1])) {
                             ft.setHardFlux(ownlockFluxOut[1]);
                         }
+                        // under apply only: the counter also counts meter-mode decisions; here it equals the writes
+                        TickRecordPort.loadCount(OwnStateRing.LAW_FIRE_LANE_FLUX_PIN, ownlockFluxPins);
                         if (PredictReconcileCombatPlugin.settleBoostClockAfterFluxPin(own, ft, ownlockFluxOut[0])) {
                             ownlockBoostClockZeros++;
                         }

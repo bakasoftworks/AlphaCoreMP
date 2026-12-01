@@ -106,6 +106,9 @@ public final class PostureRegistry {
             // The asteroid-field population (WireKnob.ASTEROIDS) — boot value of
             // the wire-delivered knob; /knob asteroids flips it live (the keeper re-targets next tick).
             new Knob("cc.match.asteroids", "CC_MATCH_ASTEROIDS", "match.asteroids", KnobClass.BEHAVIOR),
+            // The departed-body release (WireKnob.DEPARTED_BODY_RELEASE) —
+            // the boot value of the wire-delivered client knob (WireKnobState); /knob bodyrelease flips it live.
+            new Knob("cc.predict.departedBodyRelease", "CC_PREDICT_DEPARTED_BODY_RELEASE", "predict.departedBodyRelease", KnobClass.BEHAVIOR),
             // The asteroid keeper's replay seed (per-round Random =
             // seed ^ round*golden) + the at-rest round-robin REFRESH cadence (ticks; 0 = OFF, default 6).
             new Knob("cc.server.asteroidSeed", "CC_SERVER_ASTEROID_SEED", "server.asteroidSeed", KnobClass.BEHAVIOR),

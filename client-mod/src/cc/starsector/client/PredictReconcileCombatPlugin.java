@@ -31,7 +31,6 @@ import com.fs.starfarer.api.combat.ShipCommand;
 import com.fs.starfarer.api.combat.ShipEngineControllerAPI;
 import com.fs.starfarer.api.combat.ShipSystemAPI;
 import com.fs.starfarer.api.combat.ShipSystemSpecAPI;
-import com.fs.starfarer.api.combat.ShipVariantAPI;
 import com.fs.starfarer.api.combat.ViewportAPI;
 import com.fs.starfarer.api.combat.WeaponAPI;
 import com.fs.starfarer.api.combat.WeaponGroupAPI;
@@ -39,7 +38,6 @@ import com.fs.starfarer.api.combat.listeners.ApplyDamageResultAPI;
 import com.fs.starfarer.api.combat.listeners.DamageListener;
 import com.fs.starfarer.api.combat.listeners.DamageTakenModifier;
 import com.fs.starfarer.api.fleet.FleetMemberAPI;
-import com.fs.starfarer.api.fleet.FleetMemberType;
 import com.fs.starfarer.api.impl.combat.threat.VoltaicDischargeOnFireEffect;
 import com.fs.starfarer.api.input.InputEventAPI;
 import com.fs.starfarer.api.loading.ProjectileWeaponSpecAPI;
@@ -146,6 +144,12 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
     private float ownHaulWindowSu;
     private float ownHaulWindowSec;
     private float ownHaulMaxSuPerHalfS;
+    // The known-edge subset of the meters above (OwnReconEdgeLaw).
+    private int ownReconEdgeFrames;
+    private int ownReconEdgeSnaps;
+    private int ownReconEdgeLocalParkFrames; // edge frames with the local body parked and the wire ON-map (OwnReconEdgeLaw.localParkOnly)
+    private float ownReconEdgeResidMax;
+    private long ownReconTeleportConsumedNanos = Long.MIN_VALUE;
     /** Forces PredictKnobConfig's class init inside this plugin's own, at the slot the table held: a bad knob still fails at class load, never lazily in a frame-loop catch. */
     static { PredictKnobConfig.load(); }
     /**
@@ -451,7 +455,7 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
      * own ship lived, owner 100 at the first own-death instant. Logs on capture (once per session
      * by the {@code ownSideAtBind < 0} gate) so a live run PROVES the side anchor in one grep.
      */
-    private void captureOwnSide(String where) {
+    void captureOwnSide(String where) {
         if (ownSideAtBind < 0 && ownShip != null
                 && (ownShip.getOwner() == 0 || ownShip.getOwner() == 1)) { // LINT-ALLOW corpse-side: capture guard
             ownSideAtBind = ownShip.getOwner(); // LINT-ALLOW corpse-side: THE bind-time capture; see field doc
@@ -862,6 +866,8 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
 
     /** The human's own ship (the flagship) — flown by the engine's native player control, reconciled to truth. */
     ShipAPI ownShip;
+    /** The own carrier's zero-flux band lift (one per window; its count rides the own-flux meter row). */
+    private final OwnCarrierBandLift ownCarrierBandLift = new OwnCarrierBandLift();
     /** The foe — dead-reckoned + reconciled, server owns its damage/death. */
     ShipAPI foeShip;
     /**
@@ -876,7 +882,7 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
     /** One-shot: sideAuthority's pre-capture fallback read a non-combatant side. */
     private boolean sideFallbackPoisonLogged;
     /** bindShips entries — drives the sparse bind diagnostic while the foe stays unbound. */
-    private int bindAttempts;
+    int bindAttempts;
     /** Guard so the server-authoritative foe death runs exactly once on the alive->dead edge. */
     boolean foeKilled;
     /** Sim tick of the server-decided foe kill (set by {@code killFoe}; MIN = none).
@@ -1005,7 +1011,7 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
     /** one-shot for the announce-less refit-fork confession ({@link OwnHullForkLaw}). */
     private boolean ownRefitForkConfessed;
     /** Killed registry entries reset UNBOUND on id-reappears-alive ({@link #respawnRemote}). */
-    private int remoteRespawns;
+    int remoteRespawns;
     /** One-shot: a respawn edge fired on the 1v1 single-foe lane, which has NO mid-round re-field (recorded residual). */
     private boolean foeRespawnUnsupportedLogged;
     /** EDSP despawn frames CONSUMED off the demuxed stream (net thread writes, render reads). */
@@ -1252,6 +1258,8 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
      *  collaborator; knob {@code cc.predict.phaseDive}). Enroll relay = {@link FoeStateLaneCoordinator#drainPhaseDives};
      *  departure takes = {@link FoeStateLaneCoordinator#killRemote}/{@link OwnSeatLifecycleLane#killOwn}. */
     final PhaseDivePresentLane phaseDive = new PhaseDivePresentLane();
+    /** The tick recorder's render-thread wiring (bind, frame sample). */
+    final OwnStateSampler tickSampler = new OwnStateSampler(this);
     /** The Threat fabrication-reveal presentation lane (NEW-LANE LAW collaborator;
      *  knob {@code cc.predict.constructionFx}). Enroll relay = the growth bind after
      *  {@link #neutralizeRemoteBody} in {@code spawnRemoteEntities}; END = wire truth (carrier despawn). */
@@ -1272,13 +1280,17 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
      *  row; registry sides + bound bodies re-sided in ONE frame) — the lane's javadoc is the WHY. */
     final TeamChangeLane teamChange = new TeamChangeLane(this);
     /** Diagnostic: one-shot latch for the formerly-silent getPlayerShip()==null early-return. */
-    private boolean remoteNoAnchorLogged;
-    private boolean remoteCensusLogged;
+    boolean remoteNoAnchorLogged;
+    /** The spawn-on-sight walk and its member-first mints; the ctor stores this plugin and reads nothing (init-safe anywhere). */
+    final RemoteSpawnLane remoteSpawn = new RemoteSpawnLane(this);
+    /** The fly-in burn knobs, the replica burn law and the remote fly-in respawn; the ctor stores this plugin and reads nothing (init-safe anywhere). */
+    final RemoteFlyinLane remoteFlyin = new RemoteFlyinLane(this);
+    boolean remoteCensusLogged;
     // Census fix: frames stepped after the feed ended (running=false) — the render loop keeps
     // stepping headless (doNotEndCombat), so the settled census is emitted a few frames AFTER stream
     // end, once the tail snapshots (final kills) have been consumed.
     private int postFeedFrames;
-    private boolean postFeedCensusLogged;
+    boolean postFeedCensusLogged;
     private static final int POST_FEED_CENSUS_FRAMES = 10;
 
     /** One wire entity the registry presents locally: bound ship + per-entity death/cap state. */
@@ -1409,7 +1421,7 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
         final long appendCarrierWireId;
         final int appendBayIndex;
         /** RAPP v3: the captain the SERVER attached to this hull (null = bare) —
-         *  {@link #spawnReplicaMemberFirst} attaches exactly this spec ahead of the variant-keyed
+         *  {@link RemoteSpawnLane#spawnReplicaMemberFirst} attaches exactly this spec ahead of the variant-keyed
          *  table lookup, so the twin's damage-taken stats match the server's. */
         final cc.starsector.server.match.OfficerRosterCodec.OfficerSpec appendOfficer;
         /** RAPP v5 flags bit0: the SERVER twin was placed
@@ -1417,10 +1429,10 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
          *  the {@link #replicaFlyinBurn} parity burn is the ANTI-parity here: a client-only drive
          *  that outruns the server body and refuses {@code USE_SYSTEM} (the recorded
          *  jets-refused class). Consumed only on the appended, non-remounted mint
-         *  ({@link #flyinBurnFor}); false on descriptor / station-module rows. */
+         *  ({@link RemoteFlyinLane#flyinBurnFor}); false on descriptor / station-module rows. */
         final boolean appendAtRest;
         /** RAPP v5 flags bit1: the captain the SERVER restored on
-         *  this hull IS its all-skills seat mint (a vacated transfer source), so {@link #spawnReplicaMemberFirst}
+         *  this hull IS its all-skills seat mint (a vacated transfer source), so {@link RemoteSpawnLane#spawnReplicaMemberFirst}
          *  mints the seat-shaped all-skills captain when this kit's all-skills match flag is ON too, and the
          *  bare captain plus one loud line when it is OFF ({@link #appendedCaptainArm}). Never set with
          *  {@link #appendOfficer} (the row refuses that pair); false on descriptor / station-module rows. */
@@ -1621,17 +1633,31 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
     // Own-BURST instrument (report-only): the
     // under-fire latch is blind to un-shot system bursts, so this sibling latches on the OWN ship
     // system being locally active (plasmajets on the aurora seat; system-ID-generic per DD2) and
-    // holds BurstWindowLaw.TAIL_TICKS past the last active sample — jets isActive() spans IN+ACTIVE+OUT
+    // holds BurstWindowLaw.tailTicks() (2.0 s at any tick rate) past the last active sample — jets isActive() spans IN+ACTIVE+OUT
     // and the post-ACTIVE overspeed decays into cooldown, so the tail covers the decay window.
     // Latch advances on fresh frames BEFORE maintainStepRebase (so rebase counting sees the same
     // frame's window); gap = |local − auth| velocity VECTOR magnitude sampled like the under-fire
     // twin; STEP-16 rebases landing inside a live window are counted separately. No writes.
     // PROMOTION: the latch is no longer report-only — it is the burst-window
     // exemption's window authority (BURST_EXEMPT_ENABLED). Arithmetic lives in BurstWindowLaw
-    // (pure, offline-replayable); the tail constant moved there unchanged (120 ≈ 2 s).
+    // (pure, offline-replayable); the tail lives there, 2.0 s at any tick rate (120 ticks at 60 Hz).
     long burstUntilTick = Long.MIN_VALUE;           // latch expiry on the sim-tick clock
-    private boolean burstLatchWasLive;                      // off→on edge = a new burst window
-    private int burstWindows;
+    /**
+     * The carried own-burst input: true once the local own system read {@code isActive()} on any fed
+     * frame since the last fresh one. Set on every fed frame BEFORE the fresh-frame latch advance and
+     * consumed (cleared) by it, so a one-frame activation on a frame that brings no new snapshot still
+     * arms the window (arithmetic in {@link BurstCarryLaw}). Writers: this initialiser,
+     * {@code noteOwnBurstActive} (set), {@code updateOwnBurstLatch} (consume),
+     * {@code endOwnLifeCarries} (a frame with no live own row drops it unconsumed) and
+     * {@code finishMatchReset}. LIFETIME = one own life: {@link #burstUntilTick} is bounded in TIME
+     * (one tail past the last active read, plus the backwards-clock self-heal in
+     * {@link BurstWindowLaw#advance}) and needs no reset writer; a boolean has no such bound, and
+     * left set through a death gap it armed a full window on the respawned hull.
+     * The lifetime = main's
+     */
+    boolean ownBurstActiveSinceFresh;
+    int ownBurstArmCarried;                                  // latch arms whose only source was the carry
+    int burstWindows;
     float burstVelGapMax;
     private int burstStepRebaseEvents;
     private int burstStep16Suppressed;                      // in-window overwrites suppressed
@@ -2121,28 +2147,8 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
     Boolean foeSysServerOpen;
     /** The primary foe's window KEY (last applied ON simTick; -1 = none). */
     long foeSysOpenTick = FoeSystemWindowLaw.NO_WINDOW;
-    // The own-ENGINE meter rider — later UPGRADED to a full meter/apply lane
-    // (see OWN_ENGINE_STATE_MODE): a recorded run met the meter-first shipping condition (548/5050
-    // fresh frames disagreeing across a server-side flameout the replica never mirrored).
-    private int ownEngineFramesCarried;
-    private int ownEngineFramesMissing;
-    private int ownEngineAgree;
-    private int ownEngineDisagree;
-    int ownEngineApplyDisables;
-    int ownEngineApplyRepairs;
-    /** Own apply-DISABLE edges deferred by the spawn-settle guard (counted, never silent). */
-    int ownEngineDisableDeferred;
-    /** WQ (96): own repair edges deferred by the flameout-ramp gate (counted, never silent). */
-    int ownEngineRepairRampDeferred;
-    // windows-shaped accounting (the mf_* streak idiom, simplified): 180241
-    // read 87 disagree FRAMES = 4 transition windows — a frame-count meter on a boundary process
-    // scales with damage taken, not desync, so the bar re-laws to windows n / maxTicks and the
-    // raw frame count demotes to INFO. A streak = a contiguous disagree run in sim ticks, closed
-    // by the first agreeing carried frame (or the round reset, honestly).
-    private long ownEngineStreakStartTick = Long.MIN_VALUE;
-    private long ownEngineStreakLastTick = Long.MIN_VALUE;
-    private int ownEngineStreaks;
-    private long ownEngineMaxStreakTicks;
+    /** {@link OwnEngineStateLane}: the own engine-state meter and apply, flameout START mirror, charge resume and burst latch, with their state and counters. */
+    final OwnEngineStateLane ownEngineLane = new OwnEngineStateLane(this);
 
     // === The state-1 SOURCE FIX: replay-driven ships
     // (the InertShipAI bodies — 1v1 foe / bots-shape remotes) must fire ONLY via replayed authoritative
@@ -2309,7 +2315,7 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
     final MatchOverLane.ContentCatalogCap contentCatalogCap = new MatchOverLane.ContentCatalogCap();
     /** The once-per-tenure replica-loadout FORK check at the
      *  bind; server weapon ids resolve through {@link #contentCatalog}. */
-    private final ReplicaLoadoutCheck replicaLoadout = new ReplicaLoadoutCheck(contentCatalog);
+    final ReplicaLoadoutCheck replicaLoadout = new ReplicaLoadoutCheck(contentCatalog);
     // own-ship CR/PPT clock census (frozen- vs slow-clock discriminator).
     private final CrClockCensus crCensus = new CrClockCensus();
     // per-Merlon armor census — the at-load chew discriminator.
@@ -2828,6 +2834,7 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
         }
         this.session = s;
         rapp.seedFromSession(s); // The lane's retired epoch = the session's (it outlives a mission)
+        tickSampler.bind(); // the tick recorder: on or off for this admit, from the sink's live read
         voiceHud.onSessionBound(s); // Settings file -> voice BEFORE the net loop can admit
         // Engage the remote-entity registry for a loaded
         // bots-shape descriptor (D-0 canonicalizes bots:0:N -> bots:N, so startsWith covers both) AND
@@ -3096,7 +3103,7 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
      * stamp (volatile publish; the list is freshly allocated per publish, never mutated after). The
      * consumer tick-checks {@code simTick} against its snapshot — a mismatched (torn) read is a
      * benign no-age walk tick (fail-soft instrument; absent age = unmeasured in the differ). */
-    private record AgeStamp(long simTick,
+    record AgeStamp(long simTick,
             java.util.List<cc.starsector.client.net.SnapshotChunkMerger.TierTicks> ticks) {
         cc.starsector.client.net.SnapshotChunkMerger.TierTicks byId(long entityId) {
             for (cc.starsector.client.net.SnapshotChunkMerger.TierTicks t : ticks) {
@@ -3108,7 +3115,7 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
         }
     }
 
-    private volatile AgeStamp latestAges;
+    volatile AgeStamp latestAges;
 
     /** Last re-admission generation consumed by the net loop (net thread only) —
      * when the session's {@code reAdmits()} advances past this, the blocked take just returned
@@ -3288,6 +3295,7 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
                     if (INTENT_SOURCE != null) {
                         applyIntentSourceFrame(); // Recorded values into the four fields; the send below is UNCHANGED
                     }
+                    session.handOffUpFrame(OwnStateSampler.upFrame()); // read FIRST, before the values below
                     long droppedBefore = session.sendsDropped(); //
                     session.sendIntent(aimDeg, ownFacingDeg, heldControls | abilityLocalBits, fireHeld,
                             aimWorldX, aimWorldY, liveSelectedGroup, liveAutofireMask, liveTargetWireId, fireEdgeSeq,
@@ -3495,6 +3503,7 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
                 if (s == null) {
                     break; // teardown released the session between wakes
                 }
+                s.handOffUpFrame(OwnStateSampler.upFrame()); // read FIRST, before the values below
                 if (INTENT_SOURCE != null && fresh) {
                     // Under duplex: one recorded frame per FRESH deposit (≈ render
                     // cadence); a heartbeat re-sends the held values without advancing the cursor.
@@ -3845,11 +3854,13 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
                         + " teardown meters flushed at the BYE seam (presentation window stays up)");
                 // A kicked latch landing after the per-frame poll above must drive before teardown nulls session
                 kickedNoticeLane.advance(session != null ? session.kickedNoticeReason() : -1);
+                fighterHud.sweepLeaderlessBeforeBayUnlock("streamEnd"); // BEFORE the bay kill switch comes off: its javadoc (the match-end Fatal)
                 teardownActive();
                 cc.starsector.client.luna.LunaSyncState.drainOnGameThread(); // game thread: the served LunaLib values go back now
             }
         }
         if (engine.isCombatOver()) {
+            fighterHud.sweepLeaderlessBeforeBayUnlock("combatOver"); // once; the same law as the stream-end seam above
             teardownActive();
             cc.starsector.client.luna.LunaSyncState.drainOnGameThread(); // game thread: the served LunaLib values go back now
             return;
@@ -3896,6 +3907,11 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
         fighterHud.advance(); // wings registered + rate label overridden AFTER vanilla's widgetPanel.advance
         voiceHud.advance(amount); // own-body/camera/anchor positions published for the audio thread (D8)
         observerCam.advance(amount); // Observer free camera — above the no-feed return, a camera needs no feed
+        // The tick recorder's frame sample, after every mailbox value
+        // of this frame and BEFORE its reconcile; it hands the frame index off LAST (off = this one test).
+        if (TickRecordPort.ring != null) {
+            tickSampler.frame(amount, heldControls | abilityLocalBits);
+        }
         if (DUPLEX) {
             // pt 10 deposit: this frame's input set is now coherent (aim/fire from the input phase
             // + the movement mask above, all in the volatile fields = the latest-wins mailbox) —
@@ -3971,6 +3987,11 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
         boolean freshSnapshot = snapshot.simTick() != lastSnapshotSimTick;
         if (freshSnapshot) {
             lastSnapshotSimTick = snapshot.simTick();
+            // The tick record of this delivered snapshot (main's join): on the render
+            // thread, after the deposit's frame sample and BEFORE this frame's reconcile (off = this one test).
+            if (TickRecordPort.ring != null) {
+                tickSampler.record(snapshot);
+            }
             if (settleRebasePending) { // The round-start epoch bump
                 fireLanes.ownHullEpochBumpTick = lastSnapshotSimTick;
                 fireLanes.lastLifecycleEdgeTick = lastSnapshotSimTick;
@@ -4354,6 +4375,10 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
                     + " (entities=" + snapshot.entityCount() + ")");
         }
 
+        // A frame with no live own row ends the own life's carries, AHEAD of the
+        // midflight sampler below (it ORs the burst carry) so a death gap never samples a dead life's flag.
+        ownEngineLane.endOwnLifeCarries(ownPose);
+
         // The CLIENT half of the parity-audit instrument — walk the
         // LOCAL predicted state at the authoritative tick, BEFORE the reconcile below pulls it toward
         // truth (predicted-vs-authority is the pre-registered comparison; in-window motion + latency
@@ -4420,6 +4445,7 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
         // still up — drop it BEFORE the gate so this fresh session hard-resnaps like a late joiner.
         if (session != null && session.reAdmits() != reAdmitsAdoptSeen) {
             reAdmitsAdoptSeen = session.reAdmits();
+            tickSampler.bind(); // the re-admit re-seeded the match config: the tick recorder re-reads on/off
             // Sidelog tell: the fresh session's re-announces went out.
             PilotWatchLog.info("predict reconnect: re-admit #" + reAdmitsAdoptSeen
                     + " adopted; attach frames replayed so far=" + session.attachFramesReplayed()
@@ -4617,6 +4643,7 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
         // The else-branch is the authoritative OWN-death edge — own id absent after an
         // established mapping (roster ABSENCE is the wire death contract), or an authoritative hull<=0
         // (never carried today; kept symmetric with the foe block below).
+        ownEngineLane.endOwnLifeCarries(ownPose); // again AT the gate: a rebind since the sampler cannot skip the drop
         if (ownShip != null && ownPose != null && ownPose.hitpoints() > 0f) {
             // Transit patience — while the own teleport-class system runs its jump
             // window the hatch + step-rebase would fight the engine's own displacement; suspend
@@ -4630,8 +4657,10 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
             // Advance the burst latch FIRST (fresh frames only, as before) so THIS frame's
             // window state gates the tether and the rebase alike — "latch before rebase counting"
             // stays true, and the tether no longer lags the window by one frame.
+            // The local system read is carried on EVERY fed frame, ahead of that fresh-frame advance.
+            ownEngineLane.noteOwnBurstActive(ownShip);
             if (freshSnapshot) {
-                updateOwnBurstLatch(ownShip, snapshot.simTick());
+                ownEngineLane.updateOwnBurstLatch(ownShip, snapshot.simTick());
             }
             boolean burstLive = BURST_EXEMPT_ENABLED
                     && BurstWindowLaw.live(snapshot.simTick(), burstUntilTick);
@@ -4682,6 +4711,7 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
                 // stratified by along-facing velocity. Fail-soft, measure-only (the
                 // glide cap below reads the sample EVERY frame; -1 = none this frame).
                 float ownGlideResid = -1f;
+                boolean ownReconEdge = false;
                 try {
                     Vector2f orLoc = ownShip.getLocation();
                     Vector2f orVel = ownShip.getVelocity();
@@ -4691,25 +4721,52 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
                         float orResid = (float) Math.sqrt(ordx * ordx + ordy * ordy);
                         ownGlideResid = orResid;
                         ownReconFrames++;
-                        ownReconResidSu += orResid;
-                        if (orResid > ownReconResidMax) {
-                            ownReconResidMax = orResid;
+                        // Split by cause, never drop a sample
+                        // (OwnReconEdgeLaw). Past the gate, a known edge (the dive playout or park, a
+                        // latched cursor-teleport send) leaves the sums and maxes for the edge tokens;
+                        // frames, back frames and snaps stay totals. An ordinary frame pays the gate's
+                        // two compares only; the dive lookup, the volatile read and the clock run past it.
+                        if (OwnReconEdgeLaw.gate(orResid, ownPose.locY(), PredictKnobConfig.SNAP_DISTANCE)) {
+                            long tpSend = TeleportCursorLane.lastSendNanos();
+                            boolean tpLatched = OwnReconEdgeLaw.teleportLatched(tpSend,
+                                    ownReconTeleportConsumedNanos, System.nanoTime());
+                            ownReconEdge = OwnReconEdgeLaw.known(ownPose.locY(), orLoc.y,
+                                    phaseDive.isDiving(ownShip), tpLatched);
+                            if (ownReconEdge && tpLatched) {
+                                ownReconTeleportConsumedNanos = tpSend; // one send classifies one edge
+                            }
                         }
-                        // The meter hole — resid_max
-                        // is fly-in-polluted (one run's 2953.66 masks everything under it).
-                        // Hold-OFF stratification keeps a settled max the grade bars can read
-                        // (the composed read — pose-adopted glides polluted the drive-only
-                        // cut — settled==max on both aurora initial lives).
-                        if (!ownFlyInHold && orResid > ownReconResidMaxSettled) {
-                            ownReconResidMaxSettled = orResid;
+                        if (ownReconEdge) {
+                            ownReconEdgeFrames++;
+                            if (OwnReconEdgeLaw.localParkOnly(ownPose.locY(), orLoc.y)) {
+                                ownReconEdgeLocalParkFrames++; // a client-only park shows here, never hidden in the edge subset
+                            }
+                            if (orResid > ownReconEdgeResidMax) {
+                                ownReconEdgeResidMax = orResid;
+                            }
+                        } else {
+                            ownReconResidSu += orResid;
+                            if (orResid > ownReconResidMax) {
+                                ownReconResidMax = orResid;
+                            }
+                            // The meter hole — resid_max
+                            // is fly-in-polluted (one run's 2953.66 masks everything under it).
+                            // Hold-OFF stratification keeps a settled max the grade bars can read
+                            // (the composed read — pose-adopted glides polluted the drive-only
+                            // cut — settled==max on both aurora initial lives).
+                            if (!ownFlyInHold && orResid > ownReconResidMaxSettled) {
+                                ownReconResidMaxSettled = orResid;
+                            }
                         }
                         if (orVel != null) {
                             double orRad = Math.toRadians(ownShip.getFacing());
                             if (orVel.x * Math.cos(orRad) + orVel.y * Math.sin(orRad) < 0f) {
                                 ownReconBackFrames++;
-                                ownReconBackSu += orResid;
-                                if (orResid > ownReconBackMax) {
-                                    ownReconBackMax = orResid;
+                                if (!ownReconEdge) {
+                                    ownReconBackSu += orResid;
+                                    if (orResid > ownReconBackMax) {
+                                        ownReconBackMax = orResid;
+                                    }
                                 }
                             }
                         }
@@ -4745,6 +4802,9 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
                         ownPose.locY(), tetherAlpha, false);
                 if (ownSnapped) {
                     ownReconSnaps++;
+                    if (ownReconEdge) {
+                        ownReconEdgeSnaps++;
+                    }
                 }
                 // The haul-rate meter: su of own-pose
                 // correction applied per 0.5 s of settled gliding (max window kept) = the
@@ -4753,8 +4813,9 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
                 // hatch snap (a snap IS a teleport — the meter must scream, not average it
                 // away). Fly-in-HOLD frames excluded like resid_max_settled (fly-in glide is
                 // by-design huge; pose-adopted glides too); expected bound under the cap
-                // ≈ 120 su/window + snaps.
-                if (!ownFlyInHold && ownGlideResid > 0f) {
+                // ≈ 120 su/window + snaps. Known-edge frames (OwnReconEdgeLaw) are excluded too, so
+                // only a snap with no known cause reaches the window.
+                if (!ownFlyInHold && ownGlideResid > 0f && !ownReconEdge) {
                     ownHaulWindowSu += ownSnapped ? ownGlideResid : tetherAlpha * ownGlideResid;
                 }
                 ownHaulWindowSec += amount;
@@ -4769,7 +4830,9 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
             float ownWireHp = ownPose.hitpoints();
             float ownHullTarget = ownDetLane.ownMirrorTarget(ownShip, ownWireHp, freshSnapshot);
             hullLane.noteOwnMaxHullSkew(ownShip, ownPose, freshSnapshot, snapshot.simTick()); // Measure only
-            mirrorHull(ownShip, ownHullTarget);
+            if (mirrorHull(ownShip, ownHullTarget)) {
+                TickRecordPort.bookCount(OwnStateRing.LAW_OWN_HULL); // booked on a write only
+            }
             ownDetLane.maintainOwnArmor(ownShip, ownPose, freshSnapshot, snapshot.simTick()); // own armor
             maintainOwnHullProbe(ownShip, ownWireHp, ownHullTarget, freshSnapshot,
                     snapshot.simTick());
@@ -4804,7 +4867,8 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
             // disable fix) + the own-engine lane (meter/apply), fresh frames only.
             foeState.maintainWeaponState(ownShip, ownPose, freshSnapshot, snapshot.simTick(), "own");
             if (freshSnapshot) compDmgShield.ensureOwnCritFace(ownShip, ownPose, snapshot.simTick()); // Ungated (not behind OWN_ENGINE_METER) — starves only the nested crit roll
-            maintainOwnEngineState(ownShip, ownPose, freshSnapshot, snapshot.simTick());
+            ownEngineLane.maintainOwnEngineState(ownShip, ownPose, freshSnapshot, snapshot.simTick());
+            ownEngineLane.maintainOwnChargeResume(ownShip, ownPose, freshSnapshot, snapshot.simTick()); // the charge resume's verdict, after the forced flameout
             // The OWN fire-phase lock lane — AFTER the flux/weapon meters sampled
             // (meter-samples-then-pin; flux_gap stays the honest misprediction outcome meter).
             fireLanes.maintainOwnFireLock(ownShip, ownPose, freshSnapshot, snapshot.simTick());
@@ -4853,6 +4917,17 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
                 PilotWatchLog.info("predict killOwn: death edge DISARMED (module-mount gap) —"
                         + " absence not adjudicated (re-arms at the first alive own row)");
             }
+        }
+        // The own carrier's zero-flux band lift, on EVERY fed pass:
+        // no return lies between the reset hold above and the end of this method, and no fresh-frame
+        // flag gates it (the engine dissipates on every advance; one unlifted frame can cost the boost a
+        // second). It sits AFTER the own-flux and fire-lock pins (each writes the server's
+        // post-dissipation value, which can sit under the next advance's add line) and outside the
+        // own-row branches, so a frame without an own row still lifts. Silent on a pure vanilla window.
+        // The bound rides the step scale applied NOW (the servo's apply ran above, in
+        // measureFrameClock): the rails' price on every frame made a local vent about 62 ms longer.
+        if (!vanillaWindow) {
+            ownCarrierBandLift.advance(ownShip, clockServo.nextStepScale());
         }
 
         // Foe: dead-reckon + reconcile. NOTE the foe hull is deliberately NOT mirrored:
@@ -4997,6 +5072,7 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
                 && DroneGateLane.isDroneReplica(ownShip)) {
             ownShip.setFacing(lastOwnPose.facing());
             ownShip.setAngularVelocity(0f);
+            TickRecordPort.bookCount(OwnStateRing.LAW_ANGVEL_DRONE_FACING);
         }
         // The XFER pose pin is advance()'s FINAL statement — the
         // engine runs plugins LAST (transfer mgr @1346 / pod AI @1358 / pod physics @1386 /
@@ -5078,115 +5154,6 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
         }
     }
 
-    /**
-     * A full lane (see
-     * {@link PredictKnobConfig#OWN_ENGINE_STATE_MODE}) — the own-ship ENGINE-STATE meter/apply. Meter: compare the
-     * OWN local controller's derived 3-state code against the carried authoritative v6
-     * {@code controllerState}, the same compare the foe lane runs ({@link FoeStateLaneCoordinator#maintainFoeEngineState}).
-     * Apply (opt-in): hand the carried per-engine masks to {@link FoeStateLaneCoordinator#applyEngineState} — the
-     * meter-first shipping condition ("no write ships until this meter ever disagrees", baseline
-     * 0x0) was MET on a later run (548/5050 disagree across a server-side flameout the
-     * replica never mirrored). Formerly gated with the weapon-state knob; now its
-     * own knob {@code cc.predict.ownEngineState} (default meter keeps the recorded behavior).
-     */
-    /** Close the open own-engine disagree window into the streak counters
-     *  (streaks n / max ticks) — called at the first agreeing carried frame and the round reset. */
-    private void closeOwnEngineStreak() {
-        if (ownEngineStreakStartTick == Long.MIN_VALUE) {
-            return;
-        }
-        long ticks = Math.max(0L, ownEngineStreakLastTick - ownEngineStreakStartTick);
-        ownEngineStreaks++;
-        if (ticks > ownEngineMaxStreakTicks) {
-            ownEngineMaxStreakTicks = ticks;
-        }
-        ownEngineStreakStartTick = Long.MIN_VALUE;
-        ownEngineStreakLastTick = Long.MIN_VALUE;
-    }
-
-    private void maintainOwnEngineState(ShipAPI own, ServerEntityPose ownPose, boolean freshSnapshot,
-            long simTick) {
-        if (!OWN_ENGINE_METER || !freshSnapshot || own == null || ownPose == null || !own.isAlive()) {
-            return;
-        }
-        try {
-            if (!ownPose.hasEngineState()) {
-                ownEngineFramesMissing++;
-                ownEngineStall.release(own, simTick); // weapon-lane parity — no engine tier ⇒ no stall
-                return;
-            }
-            ownEngineFramesCarried++;
-            // own-hull malfunction/regen suppression rides ONLY with the
-            // apply lane live (the gate lives inside the method) — wire stays the sole author
-            compDmgShield.ensureOwnEngineFace(own, ownPose, simTick);
-            ShipEngineControllerAPI ctrl = own.getEngineController();
-            if (ctrl == null) {
-                return;
-            }
-            int localState = ctrl.isFlamingOut() ? 1 : (ctrl.isDisabled() ? 2 : 0);
-            if (localState == ownPose.engineControllerState()) {
-                ownEngineAgree++;
-                closeOwnEngineStreak(); // M4(5): first agreeing carried frame closes the window
-            } else {
-                ownEngineDisagree++;
-                if (ownEngineStreakStartTick == Long.MIN_VALUE) {
-                    ownEngineStreakStartTick = simTick;
-                }
-                ownEngineStreakLastTick = simTick;
-                // A disagree streak past 120 ticks (2 s — a storm, never an edge
-                // blip) re-arms the shared budget so the storm's APPLY/disagree lines land.
-                if (simTick - ownEngineStreakStartTick > 120) {
-                    weaponLane.reopen(200, 3);
-                }
-                // Shares the weapon lane's log cap (one rollout lane).
-                // @tick + ticks-since-lifecycle-edge so the next
-                // own-engine disagree burst pins its field (kill-window artifact vs mid-round real).
-                weaponLane.log("predict own-engine disagree @tick=" + simTick
-                        + " ticksSinceEdge=" + (fireLanes.lastLifecycleEdgeTick == Long.MIN_VALUE
-                                ? "n/a" : String.valueOf(simTick - fireLanes.lastLifecycleEdgeTick))
-                        + ": local=" + localState
-                        + " auth=" + ownPose.engineControllerState()
-                        + " disabledMask=0x" + Integer.toHexString(ownPose.engineDisabledMask())
-                        + " permMask=0x" + Integer.toHexString(ownPose.enginePermDisabledMask()));
-            }
-            if (OWN_ENGINE_APPLY) {
-                foeState.applyEngineState(own, ctrl, ownPose, simTick, true);
-            }
-        } catch (Throwable ignore) {
-            // presentation-side meter/apply; never break the watch
-        }
-    }
-
-    /**
-     * Contact/step-change detector + ONE-shot own-ship velocity re-base (see
-     * {@link PredictKnobConfig#STEP_REBASE_ENABLED}). Called on FRESH snapshots only: diffs the authoritative velocity
-     * against the previous fresh frame's, normalized per sim tick (a 69 u/s step stays detectable up to a
-     * 13-tick snapshot gap; measured cadence is 1 tick/snapshot). Past {@link PredictKnobConfig#STEP_REBASE_THRESHOLD} the
-     * local velocity takes the server's real engine-computed value once — replacing the phantom drag with
-     * the real collision impulse. The max-step instrument and the baseline update run even when the flag is
-     * off. Fail-soft; the baseline reseeds in {@code finally} so a hiccup cannot wedge the detector.
-     */
-    /**
-     * Advance the own-burst latch on a fresh frame (field block doc): a locally
-     * active own ship system re-arms the expiry; the off→on edge counts a new burst window. The
-     * backwards-clock self-heal mirrors the under-fire latch (round restart). Fail-soft.
-     */
-    private void updateOwnBurstLatch(ShipAPI own, long tickNow) {
-        try {
-            ShipSystemAPI sys = own.getSystem();
-            // Arithmetic delegated to the pure BurstWindowLaw so the offline replay
-            // harness drives the EXACT shipped law (the VelocityGlideLaw extraction pattern).
-            burstUntilTick = BurstWindowLaw.advance(sys != null && sys.isActive(), tickNow, burstUntilTick);
-            boolean live = BurstWindowLaw.live(tickNow, burstUntilTick);
-            if (live && !burstLatchWasLive) {
-                burstWindows++;
-            }
-            burstLatchWasLive = live;
-        } catch (Throwable ignore) {
-            // presentation-side instrument; never break the watch
-        }
-    }
-
     /** exactly-one-owner read: true only when the APPLY-mode hold owns the own-velocity write. */
     private boolean ownVelReconEngaged() {
         return OWN_VELRECON_APPLY && velRecon.engaged();
@@ -5202,7 +5169,7 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
      * {@code ownFlyInHold} = the caller's per-frame composed fly-in read (the
      * local drive ON or auth-over-max — {@code OwnVelReconcileLaw.flyInHold}): while
      * held, the law holds the ARM latch and resets its streak (the bare 3-frame
-     * streak armed on the burn ramp at fresh-per-tick cadence; the
+     * (today three-sixtieths) streak armed on the burn ramp at fresh-per-tick cadence; the
      * drive-only read armed mid-glide on pose-adopted fly-ins).
      */
     private void maintainOwnVelReconcile(ShipAPI own, ServerEntityPose ownPose, long simTick,
@@ -5213,6 +5180,10 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
         float authVx = ownPose.velX();
         float authVy = ownPose.velY();
         try {
+            // ONE tick-rate read per fresh frame feeds the law's
+            // sixtieths / seconds clocks, both gate log values and the slew dt (it can throw on a bad
+            // operator value: the catch below covers it).
+            int tps = ServerTickRate.ticksPerSecond();
             Vector2f vel = own.getVelocity();
             long dTicks = prevAuthVelSimTick == Long.MIN_VALUE ? 1L
                     : Math.max(1L, simTick - prevAuthVelSimTick);
@@ -5220,11 +5191,11 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
             float gapY = authVy - vel.y;
             float gap = (float) Math.sqrt(gapX * gapX + gapY * gapY);
             boolean wasArmed = velRecon.armed();
-            boolean edge = velRecon.advance(vel.x, vel.y, authVx, authVy, dTicks, ownFlyInHold);
+            boolean edge = velRecon.advance(vel.x, vel.y, authVx, authVy, dTicks, ownFlyInHold, tps);
             if (!wasArmed && velRecon.armed()) {
                 // One line per life — the fly-in ARM latch witnessed convergence.
                 PilotWatchLog.info("predict vel own-vel reconcile ARMED: gap=" + fmtSpeed(gap)
-                        + " gate=" + fmtSpeed(OwnVelReconcileLaw.gate(dTicks))
+                        + " gate=" + fmtSpeed(OwnVelReconcileLaw.gate(dTicks, tps))
                         + " simTick=" + simTick);
             }
             if (edge) {
@@ -5235,7 +5206,7 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
                 if (velReconEngages <= OWN_VELRECON_LOG_MAX) {
                     PilotWatchLog.info("predict vel own-vel reconcile ENGAGE #" + velReconEngages
                             + " (" + OWN_VELRECON_MODE + "): gap=" + fmtSpeed(gap)
-                            + " gate=" + fmtSpeed(OwnVelReconcileLaw.gate(dTicks))
+                            + " gate=" + fmtSpeed(OwnVelReconcileLaw.gate(dTicks, tps))
                             + " dTicks=" + dTicks + " simTick=" + simTick
                             + " localVel=(" + fmtSpeed(vel.x) + "," + fmtSpeed(vel.y)
                             + ") authVel=(" + fmtSpeed(authVx) + "," + fmtSpeed(authVy) + ")");
@@ -5247,11 +5218,12 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
                 // The capped-slew write, engage frame INCLUDED — the one-shot rebase
                 // and the exponential hold both RETIRED; every write sub-felt by construction
                 // (the ENGAGE log above keeps the FULL gap — no concealment).
-                float step = OwnVelReconcileLaw.slewStep(gap,
-                        dTicks / (float) ServerTickRate.ticksPerSecond());
+                float step = OwnVelReconcileLaw.slewStep(gap, dTicks / (float) tps);
                 float f = step / gap;
+                float slewX0 = vel.x, slewY0 = vel.y;
                 vel.x += f * gapX;
                 vel.y += f * gapY;
+                TickRecordPort.bookVelocity(OwnStateRing.LAW_VEL_RECONCILE_SLEW, vel.x - slewX0, vel.y - slewY0);
                 velReconSu += step;
                 if (step < gap) {
                     velReconCapped++; // Writes where the cap bound (spread engages)
@@ -5261,6 +5233,13 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
             // presentation-side reconcile; never break the watch
         }
     }
+
+    /** The authStep distribution of every landed / SUPPRESSED STEP-16 event,
+     *  binned by {@code STEP16_AUTHSTEP_BIN_EDGES} at the counter's {@code ++}, before the row cap, so the bins sum
+     *  to the speed-meter row's {@code events=} / {@code own_burst_step16_suppressed=}; same lifetime as those counters
+     *  (per plugin instance, no reset). Reader = the symptom-census tool; delete with the STEP-16 detector. */
+    private final int[] step16AuthStepHist = new int[STEP16_AUTHSTEP_BIN_EDGES.length];
+    private final int[] step16SuppAuthStepHist = new int[STEP16_AUTHSTEP_BIN_EDGES.length];
 
     private void maintainStepRebase(ShipAPI own, ServerEntityPose ownPose, long simTick) {
         float authVx = ownPose.velX();
@@ -5291,9 +5270,11 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
                     // naturally. Detector, baseline and meters keep running (the finally below).
                     if (BURST_EXEMPT_ENABLED && BurstWindowLaw.live(simTick, burstUntilTick)) {
                         burstStep16Suppressed++;
-                        if (burstStep16Suppressed <= STEP_REBASE_LOG_MAX) {
+                        step16SuppAuthStepHist[step16AuthStepBin(perTick)]++;
+                        if (burstStep16Suppressed <= stepRebaseLogMax()) {
                             PilotWatchLog.info("predict burst STEP-16 SUPPRESSED #" + burstStep16Suppressed
-                                    + ": authStep=" + fmtSpeed(perTick) + "/tick simTick=" + simTick);
+                                    + ": authStep=" + fmtSpeed(perTick) + "/tick simTick=" + simTick
+                                    + " authStep_1dp=" + fmt1(perTick));
                         }
                         return;
                     }
@@ -5302,16 +5283,19 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
                     float beforeY = vel.y;
                     vel.x = authVx;
                     vel.y = authVy;
+                    TickRecordPort.bookVelocity(OwnStateRing.LAW_VEL_STEP_REBASE, vel.x - beforeX, vel.y - beforeY);
                     stepRebaseEvents++;
+                    step16AuthStepHist[step16AuthStepBin(perTick)]++;
                     if (simTick <= burstUntilTick) {
                         burstStepRebaseEvents++; // Rebase landed inside a live burst window
                     }
-                    if (stepRebaseEvents <= STEP_REBASE_LOG_MAX) {
+                    if (stepRebaseEvents <= stepRebaseLogMax()) {
                         PilotWatchLog.info("predict fidelity STEP-16 step-rebase #" + stepRebaseEvents
                                 + ": authStep=" + fmtSpeed(perTick) + "/tick (dTick="
                                 + (simTick - prevAuthVelSimTick) + ") simTick=" + simTick
                                 + " localVel=(" + fmtSpeed(beforeX) + "," + fmtSpeed(beforeY)
-                                + ") -> authVel=(" + fmtSpeed(authVx) + "," + fmtSpeed(authVy) + ")");
+                                + ") -> authVel=(" + fmtSpeed(authVx) + "," + fmtSpeed(authVy) + ")"
+                                + " authStep_1dp=" + fmt1(perTick));
                     }
                 }
             }
@@ -5373,8 +5357,10 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
                             + "/tick simTick=" + lastSnapshotSimTick);
                 }
             }
+            float glideX0 = vel.x, glideY0 = vel.y;
             vel.x = glideOut[0];
             vel.y = glideOut[1];
+            TickRecordPort.bookVelocity(OwnStateRing.LAW_VEL_GLIDE, vel.x - glideX0, vel.y - glideY0);
             glideFrames++;
             glideWasWriting = true;
         } catch (Throwable ignore) {
@@ -5417,8 +5403,10 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
         float gapX = ownPose.velX() - preX;
         float gapY = ownPose.velY() - preY;
         float gap = (float) Math.sqrt(gapX * gapX + gapY * gapY);
+        float escapeX0 = vel.x, escapeY0 = vel.y;
         vel.x = ownPose.velX();
         vel.y = ownPose.velY();
+        TickRecordPort.bookVelocity(OwnStateRing.LAW_VEL_GLIDE_ESCAPE, vel.x - escapeX0, vel.y - escapeY0);
         glideEscapeEvents++;
         if (gap > maxGapEscaped) {
             maxGapEscaped = gap;
@@ -5441,19 +5429,21 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
      * each frame. Held strictly above 0 so the engine's own liveness check never trips here; the explicit
      * authoritative death frame (hull<=0 / foe absent) drives the real kill via {@link OwnSeatLifecycleLane#killFoe}. Fail-soft.
      */
-    void mirrorHull(ShipAPI ship, float authHitpoints) {
+    boolean mirrorHull(ShipAPI ship, float authHitpoints) {
         if (ship == null || !ship.isAlive() || !Float.isFinite(authHitpoints)) {
-            return;
+            return false;
         }
         try {
             float max = ship.getMaxHitpoints();
             if (max <= 0f) {
-                return;
+                return false;
             }
             float clamped = authHitpoints < 0f ? 0f : Math.min(authHitpoints, max);
             ship.setHitpoints(Math.max(1f, clamped));
+            return true; // the write happened: the own-hull caller books it into the tick record's totals
         } catch (Throwable ignore) {
             // presentation only — a failed hull mirror must never disturb the reconcile or the watch
+            return false;
         }
     }
 
@@ -5489,175 +5479,24 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
     }
 
     /**
-     * own-spawn fly-in burn (seconds), the 4-arg {@code spawnShipOrWing}
-     * overload's 4th arg: {@code deploy()}'s travel-drive branch fires only at burn ≥ 1 and the
-     * 3-arg overload passes 0.0F, so own spawns had no plume/sound. An explicit burn ZEROES the
-     * engine's {@code Math.random()} jitter term (deterministic, parity-safe);
-     * {@code traveldrive.system} is ENGINE_MOD {@code engineGlow*} + the
-     * {@code system_travel_drive_loop} sound with NO flux cost — the engine's OWN fly-in FX,
-     * presentation only (the server's spawn kinematics stay the authoritative pose stream the
-     * client mirrors). FOE replica spawns deliberately stay 3-arg (working posture).
+     * The own-spawn fly-in burn (seconds), a same-name forward of {@link RemoteFlyinLane#OWN_SPAWN_FLYIN_BURN_SEC}
+     * kept because {@link OwnSeatLifecycleLane} and this class's match-reset mints read it here, and a selftest
+     * reads it by name on this class. It sits at the old constant's position, so this class's init triggers
+     * {@link RemoteFlyinLane}'s at the same point and the two fly-in knob reads keep their order.
      *
-     * <p>The burn length: the value is
-     * a tunable FEEL dial — knob {@code cc.match.flyinBurnSec} (the same name the server's
-     * {@code FLY_IN_BURN_DUR} resolves, ferried like {@code cc.match.seatNName}), FAIL-SOFT: unset
-     * or unparsable = 4.0 (byte-identical to the prior constant; 1.5 s played as too little,
-     * so 4 s was tried), clamped ≥ 1 (the engine {@code deploy()} travel-drive branch only fires at
-     * burn ≥ 1). Tune at watch via {@code -D}, no jar roll.
      */
-    static final float OWN_SPAWN_FLYIN_BURN_SEC = Math.max(1.0f,
-            KnobParse.floatOr("cc.match.flyinBurnSec", 4.0f, "cfg.match.flyinBurnSec.unparseable"));
+    static final float OWN_SPAWN_FLYIN_BURN_SEC = RemoteFlyinLane.OWN_SPAWN_FLYIN_BURN_SEC;
 
-    /**
-     * The fly-in speed parity row — knob {@code cc.predict.flyinParity}
-     * {@code apply} (default) | {@code off}, STRICT (the pairClass idiom: a typo fails loud).
-     * APPLY arms the engine's OWN travel drive on mid-match foe-replica mints via
-     * {@link #replicaFlyinBurn}; OFF = the legacy B2(d) burn-0 posture, whole-family reversible.
-     * The "re-arm instead of kill at adopt" design was REJECTED at build on measured
-     * grounds: {@code turnOnTravelDrive} no-ops while the drive system still reads ON,
-     * and the round-open deployAll burn is CONTEXT-lane (initial 1+1 s with
-     * ~1.8 s eaten by the deploy pre-roll) — a knob-length
-     * adopt re-arm would MINT ~2 s of anti-parity. The adopt kill therefore STAYS:
-     * it matches the server's ~spent round-open drive.
-     */
-    private static final boolean FLYIN_PARITY = resolveFlyinParity();
-
-    private static boolean resolveFlyinParity() {
-        String raw = System.getProperty("cc.predict.flyinParity", "apply").trim();
-        if (raw.equalsIgnoreCase("apply")) {
-            return true;
-        }
-        if (raw.equalsIgnoreCase("off")) {
-            return false;
-        }
-        throw new IllegalArgumentException("cc.predict.flyinParity: apply|off, got " + raw);
+    /** Same-signature forward of {@link RemoteFlyinLane#replicaFlyinBurn}: {@link RemoteSpawnLane} statically
+     *  imports it from this class, and a selftest looks it up by name here. */
+    static float replicaFlyinBurn(RemoteEntity re, String variantId) {
+        return RemoteFlyinLane.replicaFlyinBurn(re, variantId);
     }
 
-    /**
-     * The burn arg for a foe-replica mint. The server passes
-     * {@code FLY_IN_BURN_DUR} on BOTH mid-match spawn lanes (remount + wave append),
-     * so mid-match replicas (appended wave hulls + remounted
-     * remotes) arm the same shared {@code cc.match.flyinBurnSec} burn: drive ON ⇒ raised
-     * max-speed clamp + latched-at-spawn auto-steer, so the replica INTEGRATES the fly-in at
-     * 600+ instead of braking to cruise between snapshots (the cruise-lock —
-     * over-max velocity with no movement commands draws a per-frame decelerate).
-     * Round-open first-sight mints stay burn-0: the server's battle-start
-     * deployAll rides the CONTEXT burn, spent by sight time (measured). The mint's own
-     * ~1.8 s pre-roll displacement past the wire pose is absorbed the SAME frame —
-     * {@link #spawnRemoteEntities} runs before {@link FoeStateLaneCoordinator#maintainRemoteEntities}, whose
-     * &gt;SNAP_DISTANCE reconcile hard-snaps the body back before render.
-     *
-     * <p>The gated match RESET is a third burn lane — the server
-     * re-deploys the roster with every seat excluded, then flies each DEPLOYABLE seat in through
-     * {@code midDeploySeat} ({@code FLY_IN_BURN_DUR}; an occupied-but-not-yet-
-     * deployable seat flies in later through the T1 lane, burn-armed too), so a SEAT row's reset
-     * re-bind is {@link RemoteEntity#remounted} (armed in {@link #applyMatchReset}, which DISARMS
-     * every non-seat row); non-seat roster rows ride the reset's deployAll context burn, spent by
-     * sight like round-open, and stay burn-0. The flag is consumed at the mint (per-mint event):
-     * a remounted bot no longer burns at every later round-open re-bind. A real run graded the
-     * burn-0 seat re-bind as the "shorter fly-in after /wrap". Known residue:
-     * non-mint binds (transfer COMMIT, module mount, station adopt) leave the flag for the
-     * row's next mint, and a round-1 mid-round JOIN of a remote seat still mints burn-0 (pre-seed
-     * rows are un-armed) — pool row.
-     *
-     * <p>(77) FIGHTER exclusion, a vanilla-like fix:
-     * hangar-born fighters are ENGINE-born on the server (native bay launch — the growth seam
-     * only ANNOUNCES them, no mod spawn, no {@code FLY_IN_BURN_DUR}), yet they arrive as RAPP
-     * per-fighter rows ⇒ {@code appended} — so the parity argument runs
-     * in REVERSE for them: the burn itself is the anti-parity (server twin never burns), felt
-     * as a player's "engines flare super hard" at every bay birth (one recorded run had
-     * 284 fighter mints ride the burn). FIGHTER hull-size variants therefore mint
-     * burn-0. Cruise-lock safe: an unburned server fighter never exceeds the shared hull max,
-     * so the replica integrates its poses without the raised clamp. Measured residue [I]:
-     * {@code drone_terminator} rows (10 that run) still burn — designation "Drone", not
-     * FIGHTER hull size; unreported by the owner, same class if it ever presents.
-     */
-    private static float replicaFlyinBurn(RemoteEntity re, String variantId) {
-        if (!FLYIN_PARITY || flyinBurnFor(re.appended, re.remounted, re.appendAtRest, false) == 0f) {
-            return 0f; // no mid-match fly-in on the server (or a posed at-rest append): no variant read
-        }
-        boolean fighter = false;
-        try {
-            ShipVariantAPI variant = Global.getSettings().getVariant(variantId);
-            fighter = variant != null && variant.getHullSpec() != null
-                    && variant.getHullSpec().getHullSize() == ShipAPI.HullSize.FIGHTER; // (77)
-        } catch (Throwable ignore) {
-            // fail-soft: an unresolvable variant keeps the pre-(77) parity burn; the mint
-            // itself will surface the real problem loudly at spawn
-        }
-        return flyinBurnFor(re.appended, re.remounted, re.appendAtRest, fighter);
-    }
-
-    /**
-     * The pure replica burn law. No mid-match lane ⇒ 0;
-     * an APPENDED row the server placed AT REST (RAPP v5 bit0: {@code burnDur 0}, no travel drive)
-     * ⇒ 0 — its parity burn would be a client-only drive (the jets-refused class,
-     * the engine refuses USE_SYSTEM under it); a REMOUNT keeps the burn even on
-     * an at-rest-appended row (a remount is a server fly-in, {@link RemoteEntity#remounted}); an
-     * engine-born bay FIGHTER ⇒ 0 ((77)); else the shared {@link #OWN_SPAWN_FLYIN_BURN_SEC}.
-     * {@code FLYIN_PARITY} stays in the caller. The body lives in {@link FlyinBurnLaw} (API-free).
-     */
-    static float flyinBurnFor(boolean appended, boolean remounted, boolean atRest, boolean fighter) {
-        return FlyinBurnLaw.burnFor(appended, remounted, atRest, fighter, OWN_SPAWN_FLYIN_BURN_SEC);
-    }
-
-    /**
-     * The REMOTE fly-in respawn: a killed registry entry's wire id reappeared
-     * ALIVE (the server remounted that seat's fresh hull at the SAME id). Reset the entry UNBOUND —
-     * the {@link #applyMatchReset} registry idiom, verbatim — so the proven spawn-on-sight adopt
-     * ({@link #spawnRemoteEntities}) re-fields it from the wire next frame; the outgoing body goes
-     * through {@link RemoteRespawnCorpseLane}: a server-mirrored corpse (family latched to the
-     * wire) is KEPT as wreckage (the old blanket disposal
-     * deleted it on the other client at every respawn); anything else is disposed as client-only
-     * residue. If the corpse anchored the HUD/witness/parity foe, the anchor
-     * clears and re-points at the next side-1 spawn (the foeShip==null rule in
-     * spawnRemoteEntities).
-     */
+    /** Same-signature forward of {@link RemoteFlyinLane#respawnRemote}: its outside callers (the foe-state
+     *  coordinator, module mount, roster append, station adopt, and a selftest) name this class. */
     void respawnRemote(RemoteEntity re) { // package: RosterAppendLane B1b repoint drops stale bodies through it
-        if (re.ship == foeShip) {
-            foeShip = null; // re-anchored by the next side-1 spawn
-        }
-        // A mid-match reappearance = the server REMOUNT lane (burnDur =
-        // FLY_IN_BURN_DUR) — mark it so the re-mint arms the parity burn. Drones/fighters
-        // relaunch from their carrier (no server fly-in): never marked.
-        if (re.ship == null
-                || (!re.ship.isFighter() && !DroneGateLane.isDroneReplica(re.ship))) {
-            re.remounted = true;
-        }
-        // Outgoing body: keep a server-mirrored corpse, dispose residue (the old blanket disposal
-        // WAS the deletion seen in play). Guarded inside: never throws.
-        // The fighter-fx / HUD reap relay runs here too — this exit nulls re.ship
-        // OUTSIDE the reap sweep (FoeStateLaneCoordinator.reapFlaggedRemotes), so a respawned fighter/drone body
-        // would stay a member (and maybe the leader) of its replica wing. Idempotent on a reaped body.
-        fighterHud.onRemoteReaped(re);
-        // Release the god mirror FIRST, unconditionally — the corpse lane keeps
-        // live station modules alive, and nothing maintains an unbound body again.
-        godMirror.releaseIfCarrying(re.ship);
-        respawnCorpse.releaseOutgoingBody(re);
-        re.ship = null;
-        re.killed = false;
-        re.deathTick = Long.MIN_VALUE; // r1 — a re-life is alive
-        re.reapTick = Long.MIN_VALUE; // A same-id re-life un-flags a pending reap
-        re.capActive = true;
-        re.sysServerOpen = null;
-        re.sysOpenTick = FoeSystemWindowLaw.NO_WINDOW;
-        re.sysSeeded = false;
-        re.jump.reset(); // Fresh hull, fresh class read + fresh fences
-        re.ledger = null; // Fresh hull ⇒ fresh ledger, reseeded from WIRE at first maintain
-        re.reasonHoldSinceTick = Long.MIN_VALUE; // A fresh life starts unheld
-        re.rekeyPoseHold = false; // The re-key gap ended with this life
-        re.rekeyHoldSinceTick = Long.MIN_VALUE;
-        re.dismountDepartHold = false; // Ends with the life (repoint/real respawn)
-        re.dismountDepartHoldSinceTick = Long.MIN_VALUE;
-        foeInterp.resetRoundLocal(); // Never lerp across a respawn re-adopt
-        foeStep.resetRoundLocal(); // A fresh hull mints no step
-        foeFacing.resetRoundLocal(); // A fresh hull mints no facing step
-        remoteUnbound++;
-        remoteBindCompleteLogged = false;
-        remoteRespawns++;
-        PilotWatchLog.info("predict respawn: REMOTE entity " + re.entityId + " (side " + re.side
-                + ") wire id reappeared ALIVE after kill -> reset UNBOUND; spawn-on-sight re-adopts"
-                + " (respawns=" + remoteRespawns + ")");
+        remoteFlyin.respawnRemote(re);
     }
 
     /**
@@ -6177,6 +6016,7 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
             heldControls = 0;
             sysHoldStretchSec = 0f;
             sysBitPrevRaw = false;
+            ownEngineLane.resetOwnCharge(); // the charge resume's arm, hold and clock go neutral with the bit's other state
             // The parked hull's systems are wire-driven through the window —
             // re-baseline the press relays so a state the WIRE wrote never reads as a local press.
             systemPressHold.forget();
@@ -6198,6 +6038,7 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
             heldControls = 1 << BIT_PULL_BACK_FIGHTERS;
             sysHoldStretchSec = 0f;
             sysBitPrevRaw = false;
+            ownEngineLane.resetOwnCharge(); // the charge resume's arm, hold and clock go neutral with the bit's other state
             systemPressHold.forget();
             defensePressHold.forget();
             return;
@@ -6347,7 +6188,11 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
                 if (!lockLocal) {
                     heldPreLockSystemOn = sysOn;
                 }
-                boolean rawOn = (lockHold ? heldPreLockSystemOn : sysOn) | relayOn;
+                // The charge resume's hold (OwnChargeResumeLaw) keeps
+                // the bit high from the frame our forced flameout collapsed the local charge, outside the
+                // lockout latch, so the server never reads a low frame while its own charge runs on.
+                boolean chargeHeld = ownEngineLane.stepOwnCharge(own, sys, amount);
+                boolean rawOn = (lockHold ? heldPreLockSystemOn : sysOn) | chargeHeld | relayOn;
                 // Arm the NON-toggle hold-stretch at each rising edge
                 // (see SYS_EDGE_MIN_HOLD_SECONDS for the full WHY). The spec read is fail-soft in
                 // its own try: a hiccup arms nothing and the frame degrades to the pre-(98) pulse.
@@ -7149,6 +6994,7 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
         ownLife.resetRound(); // death-edge re-arm + the vacate hold dies with the round
         xfer.resetRound(); // Transit/staged/retired-id state is round-local
         ownCloakDisagreeStreak = 0; // A stale streak must not defeat the RTT patience gate
+        ownBurstActiveSinceFresh = false; // The burst carry dies with the round, said here beside its twin
         // A round rebuild moots any in-flight re-admission refill hold — and the arm tick
         // may not compare against the fresh round's tick space, so never let it linger.
         reAdmitAbsenceHoldPending = false;
@@ -7231,7 +7077,10 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
             mfServerOpen[k] = null;
         }
         mfLastSampleTick = Long.MIN_VALUE;
-        closeOwnEngineStreak(); // Windows do not survive the round either
+        ownEngineLane.closeOwnEngineStreak(); // Windows do not survive the round either
+        ownEngineLane.ownFlameoutPrevWire = OwnFlameoutMirrorLaw.UNKNOWN; // the new round's first carried frame is never an edge
+        ownEngineLane.ownFlameoutLocalState = OwnFlameoutMirrorLaw.LOCAL_IDLE;
+        ownEngineLane.resetOwnCharge(); // no arm, hold or charge clock survives the round
         edgeEvents.resetEdgeQueuesForRound(); // both GPEE holders clear + their refusal meters re-arm
         fireLanes.pendingAuthDischarges.clear();
         fireLanes.pendingLocalDischarges.clear();
@@ -7319,657 +7168,46 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
         return reset != null ? "resetSeq=" + reset.resetSeq() : "server-life-reset";
     }
 
+    /**
+     * The legacy 1v1 bind lives in {@link RemoteSpawnLane#bindShips} (its
+     * class javadoc is the WHY). This private forward stays: the frame advance calls it, and a selftest looks it
+     * up by name on this class.
+     */
     private void bindShips() {
-        bindAttempts++;
-        if (ownShip == null) {
-            // Bind-once like the original gate: a transient null from getPlayerShip() on a later retry
-            // must not unbind an own ship the meters/reconcile already hold.
-            ownShip = engine.getPlayerShip();
-            seatHud.applySeatName(ownShip, session.shipId()); // Name on the bind frame (no-op unbound/knob-off)
-            fractures.suppressLocalBreakProb(ownShip); // The at-death fracture roll is server-owned
-            rejoin.onFirstOwnSight(ownShip); // re-join deploy-burn kill (no-op unarmed/null)
-            if (ownShip != null) {
-                // The mission-fielded own hull rides
-                // no spawn lane — start it at descriptor CR through the engine seam (kills the
-                // 30% own-cr bind gap; the own-cr pin lane then no-ops at equal value).
-                CrDeploySeam.applyDeployCr(ownShip, descriptorDeployCr);
-            }
-        }
-        captureOwnSide("bindShips"); // Shared capture — see captureOwnSide
-        installOwnCap();
-        // Own ship: otherwise untouched — native player flight is the faithful local prediction.
-        // Why sideAuthority(): the live read here mis-bound the own side's fresh ship as the
-        // foe on a corpse-anchored rebind (owner 100) and on an anchorless seat-2 frame (null -> 0).
-        int ownerSide = sideAuthority();
-        for (ShipAPI ship : engine.getShips()) {
-            if (ship == ownShip || !ship.isAlive() || ship.getOwner() == ownerSide) {
-                continue; // first living ship on the OTHER side is the foe
-            }
-            foeShip = ship;
-            foeShip.setCollisionClass(CollisionClass.SHIP);
-            foeShip.setShipAI(new SubstepHoldAI(this, foeShip, engine)); // per-sub-step hold seam
-            replicaBody.registerReplayDriven(foeShip); // Source fix: hold local autofire from the bind frame on
-            foeShip.addListener(hullCap.new FoeDamageCap()); // axis A+B: local hits drop the bar but can't kill
-            fractures.suppressLocalBreakProb(foeShip); // The at-death fracture roll is server-owned
-            spawnModGate.suppress(foeShip); // The legacy 1v1 foe took its treatments inline, pre-gate -- a minefield/shard foe here would mint locally exactly like the replicas
-            HullCapBound.offerReplicaFallback(foeShip); // the inline-treated 1v1 foe joins the cap's replica class slot too
-            // The 1v1 foe IS the other seat's ship (deploy-order id contract, 1 <-> 2).
-            seatHud.applySeatName(foeShip, session.shipId() == 1L ? 2L : session.shipId() == 2L ? 1L : -1L);
-            break;
-        }
-        // Bind diagnostic: F1′ (carried=0 headless) localized to THIS scan — record which
-        // gate filtered each candidate on the first attempt, on the attempt that binds, and sparsely
-        // while the foe stays unbound (the advance() retry re-enters until both ships are bound).
-        if (bindAttempts == 1 || foeShip != null || bindAttempts % 300 == 0) {
-            try {
-                StringBuilder scan = new StringBuilder();
-                for (ShipAPI ship : engine.getShips()) {
-                    scan.append(" [").append(Integer.toHexString(System.identityHashCode(ship)))
-                            .append(" owner=").append(ship.getOwner())
-                            .append(" alive=").append(ship.isAlive())
-                            .append(" hp=").append(Math.round(ship.getHitpoints()))
-                            .append(" hulk=").append(ship.isHulk())
-                            .append(ship == ownShip ? " =own" : "")
-                            .append(ship == foeShip ? " =foe" : "")
-                            .append(']');
-                }
-                PilotWatchLog.info("predict bind diag: attempt=" + bindAttempts
-                        + " player=" + (ownShip == null ? "null"
-                                : Integer.toHexString(System.identityHashCode(ownShip)) + "/owner=" + ownerSide)
-                        + " foeBound=" + (foeShip != null) + " ships=" + scan);
-            } catch (Throwable ignore) {
-                // diagnostic only; never break the watch
-            }
-        }
+        remoteSpawn.bindShips();
     }
 
     /**
-     * Spawn-on-sight (bots shapes only; replaces the earlier
-     * local-pool bind): the 2v2 real-window run MEASURED the server battle resolving in 164 paced frames
-     * (~2.7 s) while the local mission's enemy fleet was still on its deploy ramp ({@code localPools
-     * side1=0}), so wire entities died before any local body existed. Now the client mission fields
-     * ONLY the seat ship and every remote entity gets its local body the FIRST frame its pose appears
-     * on the wire — spawned at the authoritative pose via the engine's own
-     * {@link com.fs.starfarer.api.combat.CombatFleetManagerAPI#spawnShipOrWing}, with the descriptor
-     * row's variant GUARANTEED by the id contract (no local-pool bijection to race). Each spawned
-     * ship gets the proven treatment: collision {@code SHIP}, {@code InertShipAI} (now {@link SubstepHoldAI}), a per-entity
-     * {@link RemoteDamageCap}; the first side-1 spawn becomes {@link #foeShip} for the HUD/witness/
-     * parity lanes. Log lines keep the {@code predict bots bind:} prefix so the smoke/window debrief
-     * rows (C1/X3) parse unchanged. {@code freshSnapshot} (the caller's own stale-snapshot guard) gates
-     * only the dead-before-sight clock: a pass against a stale snapshot never ages an unposed entry.
-     *
+     * The spawn-on-sight walk lives in {@link RemoteSpawnLane} (its
+     * javadoc is the WHY). This same-signature forward stays: the frame advance calls it, and selftests look it
+     * up by name on this class with the {@code (ServerSnapshotFrame, boolean)} signature.
      */
     private void spawnRemoteEntities(ServerSnapshotFrame snapshot, boolean freshSnapshot) {
-        bindAttempts++;
-        if (ownShip == null) {
-            ownShip = engine.getPlayerShip();
-            if (ownShip == null) {
-                // this was the ONE silent path — it also skips the PARTIAL log below,
-                // so a run stuck here showed zero registry activity. One-shot, plus an ACQUIRED line
-                // when the anchor finally resolves, so the two suspected causes separate in the log.
-                if (!remoteNoAnchorLogged) {
-                    remoteNoAnchorLogged = true;
-                    PilotWatchLog.info("predict bots bind: NO SIDE ANCHOR (engine.getPlayerShip()==null)"
-                            + " at attempt=" + bindAttempts + " -> retrying every frame (one-shot log)");
-                }
-                return; // no side anchor yet; retry next frame
-            }
-            if (remoteNoAnchorLogged) {
-                PilotWatchLog.info("predict bots bind: side anchor ACQUIRED at attempt=" + bindAttempts);
-            }
-            if (claimPending) {
-                // W13 leg 2c: under a zero-hull build this anchor IS the engine's placeholder pod
-                // (owner 0 — the side authority reads right); the seat hull replaces it at the claim.
-                PilotWatchLog.info("predict bots bind: side anchor = t=0 placeholder (claim-at-play:"
-                        + " the build's ONE placeholder flagship, else the engine pod) variant="
-                        + (ownShip.getVariant() != null ? ownShip.getVariant().getHullVariantId() : "?")
-                        + " owner=" + ownShip.getOwner()); // LINT-ALLOW corpse-side: the placeholder is never a corpse
-            }
-            // The own seat names from config/wire at anchor time; a later change made the
-            // lane N-aware — spawned remotes now ALSO name at bind + via the dirty re-apply sweep
-            // (SNMR records key any wire id), so gauntlet players see each other's picks.
-            seatHud.applySeatName(ownShip, session.shipId());
-            fractures.suppressLocalBreakProb(ownShip); // The at-death fracture roll is server-owned
-            // Registry shapes never enter bindShips (the relay's only prior
-            // home), so the re-join deploy-burn kill was structurally unreachable on the product
-            // shape — this anchor bind IS the registry path's first own-hull sight (the
-            // vanilla-fielded seat flagship). Bind rules themselves untouched.
-            rejoin.onFirstOwnSight(ownShip);
-            // The mission-fielded own hull rides
-            // no spawn lane — start it at descriptor CR through the engine seam (kills the
-            // 30% own-cr bind gap; the own-cr pin lane then no-ops at equal value).
-            CrDeploySeam.applyDeployCr(ownShip, descriptorDeployCr);
-        }
-        // this lane never entered bindShips, so the anchor below was
-        // never captured here — the exact mid-round-own-death poisoning the next comment warns
-        // about happened live (fresh own hull minted owner-100, foe respawn at -99).
-        captureOwnSide("spawnRemoteEntities");
-        installOwnCap();
-        // bind-side authority, never the live owner — a mid-round own-death here would
-        // read 100 and send getFleetManager(100)/getFleetManager(-99) spawning into a wrong fleet.
-        int ownerSide = sideAuthority();
-        int awaiting = 0;
-        for (RemoteEntity re : remoteEntities.values()) {
-            if (re.ship != null || re.killed) {
-                continue;
-            }
-            if (re.stationModule) {
-                // A module row is ADOPTED onto an engine-minted child, never
-                // spawned — a standalone spawnShipOrWing of a module variant would field a second,
-                // parentless hull. An unbound module row is the station lane's repair case (4).
-                continue;
-            }
-            if (mmnt.mountedOrPending(re.entityId)) {
-                // A mounted (or mount-pending) seat's pose drives an
-                // adopted module body — minting a free-floating hull at it is the
-                // late-joiner hazard (MMNT replay lands before the RAPP catch-up; the pending
-                // window must suppress too or the race re-opens).
-                continue;
-            }
-            if (xfer.suppressMintFor(re.entityId)) {
-                // A RETIRED id (post-COMMIT toWireId, the own
-                // transfer pod) must never re-mint — a stale pre-COMMIT snapshot still carries
-                // it alive (SNAP vs CTRL unordered); the mountedOrPending shape verbatim.
-                continue;
-            }
-            ServerEntityPose pose = snapshot.entityById(re.entityId);
-            if (re.dismountDepartHold) {
-                // The seat's RETIRING module life can still show alive rows
-                // this tick (the dismount CTRL drained ahead of the snapshot) — adopting one
-                // re-fields the ride (module variant, slot pose) and its trailing DEPARTED
-                // despawn hulks the mint. Hold until the vacate is reflected (row absent once),
-                // then re-arm; bounded + loud like the re-key hold.
-                long holdTick = snapshot.simTick();
-                if (pose == null) {
-                    re.dismountDepartHold = false;
-                    re.dismountDepartHoldSinceTick = Long.MIN_VALUE;
-                    // Consume the retiring life's queued end-of-life reason NOW: left queued, a
-                    // FUTURE real death of this id could read a stale DEPARTED and present
-                    // corpse-free — a masked desync (never-conceal).
-                    cc.starsector.client.net.ClientDespawnReason retiring;
-                    synchronized (despawnReasonByEntity) {
-                        retiring = despawnReasonByEntity.remove(Long.valueOf(re.entityId));
-                        despawnCorpselessByEntity.remove(Long.valueOf(re.entityId));
-                    }
-                    PilotWatchLog.info("predict dismount depart-hold: entity " + re.entityId
-                            + " vacate reflected (row absent) -> spawn-on-sight re-armed"
-                            + (retiring != null ? "; retiring-life reason consumed: " + retiring : "")
-                            + " tick=" + holdTick);
-                    awaiting++;
-                    continue;
-                }
-                if (re.dismountDepartHoldSinceTick == Long.MIN_VALUE) {
-                    re.dismountDepartHoldSinceTick = holdTick;
-                    PilotWatchLog.info("predict dismount depart-hold: entity " + re.entityId
-                            + " retiring-life row still on the wire — holding spawn-on-sight"
-                            + " for the vacate gap (max " + MOUNT_REKEY_POSE_HOLD_TICKS
-                            + " ticks) tick=" + holdTick);
-                }
-                if (holdTick - re.dismountDepartHoldSinceTick <= MOUNT_REKEY_POSE_HOLD_TICKS) {
-                    awaiting++;
-                    continue;
-                }
-                long heldFor = holdTick - re.dismountDepartHoldSinceTick;
-                re.dismountDepartHold = false;
-                re.dismountDepartHoldSinceTick = Long.MIN_VALUE;
-                PilotWatchLog.info("predict dismount depart-hold: entity " + re.entityId
-                        + " TIMED OUT after " + heldFor + " ticks — no absence gap (INSTANT"
-                        + " respawn shape?) -> adopting the live row LOUD tick=" + holdTick);
-            }
-            if (pose == null) {
-                awaiting++; // not on the wire yet; retry next frame
-                if (freshSnapshot) {
-                    re.awaitFrames++; // the entity cap's dead-before-sight clock (RosterAppendLane): fresh frames only
-                }
-                continue;
-            }
-            if (pose.hitpoints() <= 0f) {
-                // Died before first sight (frame-0 anchoring makes this a paused-start residual —
-                // the wire roster drops dead ships, so no later frame can carry it): no body to
-                // present. Record loudly, stop retrying; the census keeps it visibly unbound.
-                re.killed = true;
-                re.deathTick = snapshot.simTick(); // r1 kill tick
-                PilotWatchLog.info("predict bots bind: entity " + re.entityId + " (side " + re.side
-                        + ") DEAD AT FIRST SIGHT -> no local body spawned (stays unbound in the census until the entity cap retires it)");
-                continue;
-            }
-            String variantId = expectedVariantFor(re);
-            if (variantId == null) {
-                re.killed = true; // id-contract violation — fail loud once, never spawn a guessed variant
-                re.deathTick = snapshot.simTick(); // r1 kill tick
-                PilotWatchLog.info("predict bots bind: ERROR entity " + re.entityId + " (side " + re.side
-                        + ") has NO descriptor variant row -> not spawned (stays unbound in the census until the entity cap retires it)");
-                continue;
-            }
-            try {
-                float facing = Float.isFinite(pose.facing()) ? pose.facing() : (re.side == 0 ? 90f : 270f);
-                int spawnOwner = re.side == 0 ? ownerSide : 1 - ownerSide;
-                CombatFleetManagerAPI spawnMgr = engine.getFleetManager(spawnOwner);
-                // The parity burn, fighter-excluded; logged on the SPAWNED line so any
-                // watch grades the exclusion for free (fighter mints must read burn=0.0)
-                float flyinBurn = replicaFlyinBurn(re, variantId);
-                ShipAPI ship;
-                // The damage-divergence root fix: EVERY replica hull — roster AND
-                // appended — mints through a member-first helper below, so the member's
-                // captain + fleetCommanderForStats + fleet context exist BEFORE the engine bakes
-                // the combat stats at instantiate (the server's AllSkillsAttach/OfficerAttach
-                // deploy shape). The former bare spawnShipOrWing lane minted its member INSIDE the
-                // engine and installed the commander post-spawn ⇒ Cybernetic Augmentation + the
-                // threshold-scaled fleetwide damage-taken writers ELIDED on the first instantiate
-                // of every seat replica (measured 1.21× client over-damage, bare-hull regime).
-                // A roster WING id mints as a FIGHTER_WING member through the wing sibling of the
-                // SHIP helper (spawnFleetMember takes either member type); roster rows are never
-                // wings on the standing shape, so that lane logs loud when one is.
-                RosterAppendLane.WingIdKind wingKind = RosterAppendLane.wingIdKind(variantId);
-                boolean wingVariant = wingKind != RosterAppendLane.WingIdKind.SHIP;
-                if (!re.appended && wingKind == RosterAppendLane.WingIdKind.UNKNOWN_WING) {
-                    // A ROSTER id that only LOOKS like a wing is
-                    // never minted (the engine throws for it): its budget is spent at once, one row.
-                    rapp.onSpawnRefused(re, variantId, "UNKNOWN_WING_ID", snapshot.simTick());
-                    continue;
-                }
-                if (re.appended && wingVariant && rapp.admitWingNote(re)) {
-                    // The growth lane announces PER-FIGHTER variant ids; a
-                    // _wing SPEC id SHIP-minted here silently substitutes errorShipVariant
-                    // (FleetMember.updateVariantIfNeeded SHIP branch) — noted (row-capped, the id
-                    // quoted), minted anyway so the substitute stays visible in the census.
-                    // Fighter VARIANT ids never trip this (wingIdKind reads ships first).
-                    PilotWatchLog.info("predict bots bind: WARNING entity " + re.entityId + " appended variant "
-                            + FallbackAnnounce.quote(variantId, 64) + " is a WING SPEC id -- the growth lane"
-                            + " announces per-fighter ids; errorShipVariant expected");
-                }
-                if (re.appended || !wingVariant) {
-                    ship = spawnReplicaMemberFirst(spawnMgr, spawnOwner, re, variantId,
-                            new Vector2f(pose.locX(), pose.locY()), facing, flyinBurn,
-                            re.appended ? re.appendShipName : null,
-                            re.appended ? re.appendCrPerMille / 1000f : descriptorDeployCr);
-                } else {
-                    // A roster WING row (never seen on the standing shape)
-                    // mints member-first like every other roster row, so its captain and its side's fleet-context
-                    // pair exist before the engine first builds the hull's stats.
-                    if (rapp.admitWingNote(re)) {
-                        PilotWatchLog.info("predict bots bind: entity " + re.entityId
-                                + " roster variant " + FallbackAnnounce.quote(variantId, 64)
-                                + " is a WING id -> member-first FIGHTER_WING lane (spawnFleetMember)");
-                    }
-                    ship = spawnRosterWingMemberFirst(spawnMgr, spawnOwner, re, variantId,
-                            new Vector2f(pose.locX(), pose.locY()), facing, flyinBurn, descriptorDeployCr);
-                }
-                if (ship == null) {
-                    // A NULL mint spends the entry's spawn
-                    // budget (the lane logs the first and the spent budget, never every frame).
-                    // Every lane here mints through spawnFleetMember, wings included.
-                    awaiting++;
-                    rapp.onSpawnFailed(re, variantId, "spawnFleetMember", null, snapshot.simTick());
-                    continue;
-                }
-                re.ship = ship;
-                rapp.onSpawned(re);
-                replicaLoadout.onBound(re, ship, pose, variantId); // the per-tenure loadout compare (ReplicaLoadoutCheck)
-                re.remounted = false; // The parity burn is per-MINT — spent here, re-armed by the next remount / reset seat re-bind
-                // Probe row 0 BEFORE the first-sight snap below — its drift = the
-                // engine's ten vanilla-AI pre-advances at deploy.
-                swarmCloudProbe.onMinted(ship, re.entityId, pose.locX(), pose.locY());
-                fighterHud.onRemoteBound(re); // A bay-born fighter joins the piloted carrier's replica wing
-                remoteUnbound--;
-                // Recut: EVERY seat hull on EVERY window shows the short list — the ASK-3
-                // display twin runs at the replica lanes too (the codex targets the RETICLE
-                // ship, and rival-seat replica members kept the real 19-skill person).
-                // Seat-walk gated; no-op inside unless the all-skills knob is ON.
-                if (MatchMissionBuilder.isSeatShipId(re.entityId)) {
-                    // CA visibility BEFORE the twin: the twin swaps the member's captain,
-                    // and the commander field must be on the member the engine will reuse.
-                    OfficerLoadout.installSeatCommanderVisibility(ship);
-                    OfficerLoadout.applySeatDisplayTwin(ship);
-                }
-                // Grunt coverage: a non-seat row took its side's fleet-context pair on the
-                // MEMBER before the spawn (both lanes above mint member-first), so nothing pairs the hull
-                // here: a pair set once the hull exists reaches none of the stats its creation derived.
-                if (cc.starsector.client.net.ClientCommandTransfer.POD_WIRE_VARIANT_ID
-                        .equals(variantId)) {
-                    // The pod collision-class fix: match the SERVER's body,
-                    // not vanilla's transfer shuttle (vanilla's NONE is for that shuttle ONLY).
-                    // Seat row re-pointed to the pod variant = the FIELDED respawn pod, a normal
-                    // collidable 1000-hp ship server-side -> SHIP (shots land + damage applies
-                    // locally; hull/armor reconcile hold it at wire truth). Appended podWireId
-                    // row = the /transfer flight replica -> NONE BOTH sides by law.
-                    // Both keep the native 1s launch pop-in; no per-frame gate owed (the server
-                    // deploys the respawn pod at the map edge, never at the wreck). Pod branch
-                    // stays FIRST — the else-chain would force SHIP on any non-fighter.
-                    // The ONE-ENTITY pod: a seat row whose pod is FLYING is NONE
-                    // server-side (xfer spec) — mint NONE too; the lane flips SHIP at the STRANDED abort.
-                    ship.setCollisionClass(MatchMissionBuilder.isSeatShipId(re.entityId)
-                            && !xfer.isFlyingPodSeat(re.entityId)
-                            ? CollisionClass.SHIP : CollisionClass.NONE);
-                    ship.setAnimatedLaunch();
-                } else if (DroneGateLane.isDroneReplica(ship)) {
-                    // The drone-collision fix: the engine's drone<->mothership
-                    // narrowphase exemption rides getAI() instanceof DroneAI (an engine-internal check,
-                    // no setter; NOT isDrone(), which is plain mutable state the drone launcher
-                    // sets — FALSE on replicas), so a collidable drone replica is born colliding
-                    // INSIDE its station (560.00006 KINETIC ×10/10 both seats) while
-                    // armor has no reconcile lane — the chew is permanent. Mint intangible +
-                    // the engine's own launch pop-in (setAnimatedLaunch = its native 1 s NONE
-                    // window), then the per-frame gate (applyDroneCollisionGate) flips to SHIP
-                    // once clear of every station complex — steady orbit is 650 su + radius out
-                    // (drone_station_lt), so foe fire hits the drone locally exactly as vanilla.
-                    ship.setCollisionClass(CollisionClass.NONE);
-                    ship.setAnimatedLaunch();
-                    re.droneGate = true;
-                    re.droneIntangible = true;
-                } else if (!ship.isFighter()) {
-                    // Fighters keep the hull-spec-derived FIGHTER collision class
-                    // (ShipHullSpecLoader derives it from hullSize; the engine's own
-                    // getCollisionClass() override then handles the disabled/landing edges natively)
-                    ship.setCollisionClass(CollisionClass.SHIP);
-                }
-                // The four proven treatments (InertShipAI + replay-driven
-                // hold-fire + per-entity RemoteDamageCap + break-prob suppression) moved VERBATIM
-                // behind the ledgered helper, so no body can ever take a SECOND cap — the station
-                // lane treats the same bodies from its own adopt path.
-                neutralizeRemoteBody(ship, re);
-                // A growth-born omega child's bind IS the split frame
-                if (re.appended) fractures.noteAppendedBirth(ship);
-                // A growth-born construction-swarm CARRIER takes vanilla's
-                // own shape (bounds / collision radius / cloud radius × the class the keyframe's max
-                // hull names) — BEFORE the hull lane's first maintain mirrors that max onto the body.
-                if (re.appended) constructionFx.onCarrierBound(ship, pose);
-                // A growth-born Threat constructable beside its carrier replica
-                // starts the LOCAL reveal (AFTER neutralizeRemoteBody: the treated ledger is set).
-                if (re.appended) constructionFx.onReplicaBound(ship, engine);
-                // A growth-born reclamation swarm beside a Threat hulk IS the
-                // server's reclamation script frame — start the LOCAL dissolve on that family.
-                if (re.appended) reclamationFx.onReplicaBound(ship, engine, fractures);
-                boolean treatmentFailed = replicaBody.lastTreatmentFailed; // read on the spot (same thread)
-                if (ship.isStation()) {
-                    // Review fix: the engine deploy minted the whole module cluster
-                    // inside this same spawn call — treat the children NOW (no cap: their wire
-                    // rows are SABL's, minted at bind) so no engine tick ever advances a
-                    // vanilla-AI module. The next frame's sweepInert stays the fail-closed net.
-                    for (ShipAPI child : ship.getChildModulesCopy()) {
-                        if (child != null) {
-                            neutralizeRemoteBody(child, null);
-                        }
-                    }
-                }
-                // FIRST-SIGHT hard-snap — adopt the full kinematic state (velocity +
-                // angular velocity on top of the spawn args' loc/facing), so a mid-stream appearance
-                // (SEAT claim⇒fly-in, late join) starts moving exactly as the authority has it. This IS
-                // the per-entity late-join adopt AND the mid-stream entity-appear — one mechanism.
-                rejoin.hardSnapToPose(ship, pose);
-                // A Hive-launched swarm fighter is born INSIDE its Hive's cloud — vanilla
-                // SwarmLauncherEffect.onFire transfers 50 bright members to 0.5 s ahead; the
-                // replica lane minted a fresh dim cloud AT the body (probe). AFTER the snap: the
-                // lead rides the adopted wire velocity. No donor in reach = vanilla's fresh law stands.
-                if (re.appended) SwarmLaunchSeed.seed(ship, re.entityId, engine);
-                // wire-first name at replica bind (no-op when no SNMR record names this
-                // id); a record landing later re-applies via the dirty sweep.
-                seatHud.applySeatName(ship, re.entityId);
-                if (re.side == 1 && foeShip == null && !ship.isFighter()) {
-                    // the primary foe for the HUD/witness/parity lanes — never a fighter
-                    // (respawnRemote clears the anchor and the NEXT side-1 spawn re-captures
-                    // it, which growth can make a fighter)
-                    foeShip = ship;
-                }
-                if (treatmentFailed) {
-                    // The body IS bound, but its replica treatment threw: it may still fly a local
-                    // AI and take uncapped damage. Never report that as a clean SPAWNED — count it
-                    // awaiting so the census shows this bind is not complete.
-                    awaiting++;
-                    PilotWatchLog.error("predict bots bind: entity " + re.entityId + " (side "
-                            + re.side + ") <- TREATMENT FAILED on ship "
-                            + Integer.toHexString(System.identityHashCode(ship)) + " variant="
-                            + variantId + " (see the neutralize error above) — the body is bound"
-                            + " but may act locally and takes uncapped damage", null);
-                } else {
-                    PilotWatchLog.info("predict bots bind: entity " + re.entityId + " (side "
-                            + re.side + ") <- SPAWNED ship "
-                            + Integer.toHexString(System.identityHashCode(ship))
-                            + " owner=" + ship.getOwner() + " variant=" + variantId
-                            + " at (" + pose.locX() + "," + pose.locY() + ") cr="
-                            + ship.getCurrentCR() + " burn=" + flyinBurn
-                            // The instantiate-time stat signature (the server twin
-                            // prints the same getters at its deploy) — fc=1 + cmdElite>0 at
-                            // SPAWN proves the member-first mint; a missing cybernetic_augmentation key on
-                            // hdmMods names the elision directly.
-                            + " tstat{" + TargetStatSig.verbose(ship) + "}");
-                }
-            } catch (Throwable t) {
-                // fail-soft per entity: a spawn failure stays visible as unbound in the census.
-                // The throw spends the entry's spawn budget
-                // (its first throw logs with the stack trace, later ones only count).
-                awaiting++;
-                rapp.onSpawnFailed(re, variantId, "SPAWN", t, snapshot.simTick());
-            }
-        }
-        if (remoteUnbound == 0 && !remoteBindCompleteLogged) {
-            remoteBindCompleteLogged = true;
-            PilotWatchLog.info("predict bots bind: COMPLETE bound=" + remoteEntities.size()
-                    + "/" + remoteEntities.size() + " attempts=" + bindAttempts + " " + replicaLoadout.meters());
-        } else if (remoteUnbound > 0 && (bindAttempts == 1 || bindAttempts % 300 == 0)) {
-            PilotWatchLog.info("predict bots bind: PARTIAL unbound=" + remoteUnbound
-                    + "/" + remoteEntities.size() + " attempt=" + bindAttempts
-                    + " awaitingFirstSight=" + awaiting);
-        }
+        remoteSpawn.spawnRemoteEntities(snapshot, freshSnapshot);
     }
 
-    /** The descriptor variant a wire entity must spawn as — the dense id-contract walk read
-     *  DIRECTLY off the descriptor rows at engage ({@link #variantById}; kills the
-     *  old side-offset arithmetic and its SEAT-exclusion asymmetry) — spawn-on-sight GUARANTEES the
-     *  variant instead of log-asserting a local-pool pairing. {@code null} = no row (contract violation). */
-    private String expectedVariantFor(RemoteEntity re) {
-        return variantById.get(Long.valueOf(re.entityId));
-    }
-
-    /**
-     * The join-pipeline selftest seam: the replica crew law of the mint
-     * below, pure — {@code max(maxCrew, minCrew, 1)}. A factory member ships with ZERO crew and
-     * {@code canBeDeployedForCombat} locks any hull under {@code noDeployCrewPercent} (5 %), so
-     * the floor is never below 1 and never below the combat-time min (0.8 × max reads UNDER
-     * the CR plugin's understrength line). {@code JoinPipelineLawSmoke} pins the table.
-     */
+    /** The replica crew law, now {@link RemoteSpawnLane#replicaCrew}: this static forward stays because
+     *  {@link OwnSeatLifecycleLane} and {@code JoinPipelineLawSmoke} call it on this class. */
     static float replicaCrew(float maxCrew, float minCrew) {
-        return Math.max(Math.max(maxCrew, minCrew), 1f);
+        return RemoteSpawnLane.replicaCrew(maxCrew, minCrew);
     }
 
     /**
-     * The ONE replica mint lane (the damage-divergence root fix): the server
-     * {@code midDeployWaveShip} / seat-deploy recipe's public-API twin, formerly the
-     * appended-wave-only shape, now EVERY replica hull. Order is the law:
-     * {@code createFleetMember} → {@code setOwner} (the factory member's owner is hardcoded
-     * to 0) → name/CR → {@link OfficerLoadout#attach} (captain AND, for a seat
-     * under the all-skills knob, {@code setFleetCommanderForStats} + fleet context — the
-     * server's AllSkillsAttach ordering) → {@link OfficerLoadout#attachFleetContext} (the
-     * grunt pair, descriptor-side-0 rows only; both skipped for a seat's flying transfer pod, which
-     * the server builds bare) → {@link OfficerLoadout#attachAppendedCommander}
-     * (a non-seat row's pair — waves, pods (a seat's flying transfer pod too), stations, side-1 descriptor rows — keyed on its absolute side) → {@code spawnFleetMember} (explicit loc + facing
-     * + burn) → the CR seam. Because the member exists BEFORE the engine
-     * instantiates it for combat, every captain/commander-derived stat (Cybernetic Augmentation,
-     * threshold-scaled fleetwide damage-taken writers) derives at create — no post-spawn
-     * residual ({@code installSeatCommanderVisibility} stays as the idempotent post-spawn
-     * twin and now no-ops). Seat-ness + transfer key come from the dense id walk (W7 B1b: seat
-     * repoints fan through here, wave ids walk false/null). The feed gate mutes the
-     * "Incoming vessels" line like every replica lane. Returns null when the
-     * engine declines the spawn (caller retries next frame — unchanged census contract).
-     */
-    private ShipAPI spawnReplicaMemberFirst(CombatFleetManagerAPI spawnMgr, int spawnOwner,
-            RemoteEntity re, String variantId, Vector2f loc, float facing, float flyinBurn,
-            String shipNameOrNull, float deployCr) {
-        FleetMemberAPI member = Global.getFactory()
-                .createFleetMember(FleetMemberType.SHIP, variantId);
-        member.setOwner(spawnOwner);
-        if (shipNameOrNull != null) {
-            member.setShipName(shipNameOrNull);
-        }
-        member.getRepairTracker().setCR(deployCr);
-        // A root-cause fix: the server twin's crew
-        // step this lane skipped. spawnFleetMember → instantiateForCombat reads
-        // canBeDeployedForCombat() BEFORE the engine's own crew seed
-        // runs, and a factory member has ZERO crew (< noDeployCrewPercent
-        // 5 %) ⇒ setControlsLocked(true) on EVERY replica minted here ⇒ the engine's task manager
-        // hands the hull a RETREAT assignment ⇒ the yellow tactical-map band on every side-0
-        // replica (remote seat bodies, their pods, their vacated hulls; t=0 mission hulls are
-        // mission-crewed, hence unbanded). Server idiom (RealEngineDemoRoster crew fix):
-        // max(maxCrew, minCrew, 1) — bare minCrew reads 0.8 under the combat-time minCrew and
-        // the CR plugin's understrength malus drags maxCR.
-        member.getCrewComposition().setCrew(replicaCrew(member.getMaxCrew(), member.getMinCrew()));
-        // A RAPP v3 row carries the captain the SERVER attached — attach exactly
-        // that (the wire is the authority on what the hull carries); a bare row keeps the
-        // variant-keyed table lookup byte-identical (t=0 rows, seat repoints, pods, fighters), save
-        // the seat's flying transfer pod below.
-        boolean seatRow = MatchMissionBuilder.isSeatShipId(re.entityId);
-        boolean podVariant = cc.starsector.client.net.ClientCommandTransfer.POD_WIRE_VARIANT_ID.equals(variantId);
-        boolean podFlying = xfer.isFlyingPodSeat(re.entityId);
-        // A seat row on the pod variant while its transfer flies is that transfer's pod riding the
-        // seat's own wire id. The server builds it bare on the seat's side, so the replica takes no
-        // captain and neither the seat pair nor the fleet-context pair; its pair comes from the side
-        // law below alone (OfficerLoadout.isSeatTransferPod). Every other seat row is unchanged.
-        boolean transferPod = OfficerLoadout.isSeatTransferPod(seatRow, podVariant, podFlying);
-        // The captain arm: the wire officer line, else none for the transfer pod, else the all-skills
-        // bit's seat-shaped mint, else the bare variant-keyed lookup (appendedCaptainArm).
-        // The officer tables key boot variant ids, so a
-        // server-realized loadout id looks its captain up by its goal id; the member builds the minted one.
-        appendedCaptainArm(member, re.appendOfficer, re.appendAllSkillsCaptain, RealizedVariantId.goalOf(variantId),
-                MatchMissionBuilder.descriptorVariantForShipIdOrNull(re.entityId), seatRow, transferPod,
-                re.entityId);
-        if (!transferPod) {
-            OfficerLoadout.attachFleetContext(member, MatchMissionBuilder.gruntContextSideOrMinusOne(seatRow,
-                    re.appendAllSkillsCaptain, re.entityId), re.entityId); // a seat keeps its own stamp's context
-        }
-        // A non-seat row takes the commander pair
-        // the server resolves for it, keyed on its ABSOLUTE side (re.side is relative to the own team)
-        // and never on the local manager it spawns into: under the all-skills knob side 1 = a plain
-        // commander, side 0 = the union with no fleet data for a wave, a pod or a station. A seat's
-        // flying transfer pod takes it as a pod. A seat keeps the pair attach() gave it, and so does an
-        // all-skills-bit hull, read as a seat (appendedPairSeatFlag; with the flag OFF no pair installs
-        // on either); a descriptor side-0 grunt keeps the fleet-context pair.
-        OfficerLoadout.attachAppendedCommander(member, re.appended,
-                appendedPairSeatFlag(seatRow, re.appendAllSkillsCaptain), podVariant, podFlying,
-                re.side, ownDescSide);
-        Boolean feedTok = feedGate.mute(spawnMgr); //
-        ShipAPI ship;
-        try {
-            ship = spawnMgr.spawnFleetMember(member, loc, facing,
-                    flyinBurn); // fly-in parity (server twin: FLY_IN_BURN_DUR); fighters 0
-        } finally {
-            feedGate.unmute(spawnMgr, feedTok);
-        }
-        if (ship != null) {
-            // The per-ship fleet-context row, read off the hull right after
-            // it exists (before the CR seam), keyed on the FIELDED absolute side.
-            FleetCtxShipEcho.echo(ship, Long.toString(re.entityId),
-                    OfficerLoadout.absoluteSideOrMinusOne(re.side, ownDescSide));
-            // the server twin's post-spawn CR set: through the engine seam, so
-            // cr_effect applies (a bare field stamp never crossed it).
-            CrDeploySeam.applyDeployCr(ship, deployCr);
-        }
-        return ship;
-    }
-
-    /**
-     * The member-first mint of a document roster row whose variant is a fighter
-     * WING id, the sibling of {@link #spawnReplicaMemberFirst} (which builds SHIP members only). The member is the
-     * engine's own wing member type ({@code FleetMemberType.FIGHTER_WING}, the type the engine's wing mint builds),
-     * owned by the spawning side, at the deploy CR with a full crew, and it takes the SHIP helper's roster-row steps
-     * unchanged: the captain arm (the seat pair for a seat row), a non-seat row's fleet-context pair, the appended-commander
-     * law. All of it lands BEFORE {@code spawnFleetMember}, which takes a wing member as it takes a ship, so the
-     * fleet-size throttle reads the side's fleet data when the hull's stats are first built; the engine's wing mint
-     * this replaces paired its member only after the hull existed. Unlike that mint, and like the SHIP helper, the
-     * member takes no name from the engine's name store and joins neither the side's mission list nor its reserves.
-     * A wing is never the transfer pod's variant and a roster row is never appended. Returns the hull, or null when
-     * the engine declines the spawn.
-     */
-    private ShipAPI spawnRosterWingMemberFirst(CombatFleetManagerAPI spawnMgr, int spawnOwner, RemoteEntity re,
-            String variantId, Vector2f loc, float facing, float flyinBurn, float deployCr) {
-        FleetMemberAPI member = Global.getFactory().createFleetMember(FleetMemberType.FIGHTER_WING, variantId);
-        member.setOwner(spawnOwner);
-        member.getRepairTracker().setCR(deployCr);
-        member.getCrewComposition().setCrew(replicaCrew(member.getMaxCrew(), member.getMinCrew()));
-        boolean seatRow = MatchMissionBuilder.isSeatShipId(re.entityId);
-        appendedCaptainArm(member, re.appendOfficer, re.appendAllSkillsCaptain, RealizedVariantId.goalOf(variantId),
-                MatchMissionBuilder.descriptorVariantForShipIdOrNull(re.entityId), seatRow, false, re.entityId);
-        OfficerLoadout.attachFleetContext(member, MatchMissionBuilder.gruntContextSideOrMinusOne(seatRow,
-                re.appendAllSkillsCaptain, re.entityId), re.entityId); // a seat keeps its own stamp's context
-        OfficerLoadout.attachAppendedCommander(member, false,
-                appendedPairSeatFlag(seatRow, re.appendAllSkillsCaptain), false, false, re.side, ownDescSide);
-        Boolean feedTok = feedGate.mute(spawnMgr);
-        ShipAPI ship;
-        try {
-            ship = spawnMgr.spawnFleetMember(member, loc, facing, flyinBurn);
-        } finally {
-            feedGate.unmute(spawnMgr, feedTok);
-        }
-        if (ship != null) {
-            // the per-ship fleet-context row, read off the hull before the CR seam, on the FIELDED absolute side
-            FleetCtxShipEcho.echo(ship, Long.toString(re.entityId),
-                    OfficerLoadout.absoluteSideOrMinusOne(re.side, ownDescSide));
-            CrDeploySeam.applyDeployCr(ship, deployCr);
-        }
-        return ship;
-    }
-
-    /** Cap on {@link #ALLSKILLS_KNOB_OFF_ANNOUNCED}: past it the knob-OFF line stays silent (the
-     *  disagreement is a whole-kit fact, already named this many times). */
-    private static final int ALLSKILLS_KNOB_OFF_ANNOUNCE_CAP = 64;
-
-    /** The entity ids whose all-skills-bit-with-the-flag-OFF line already fired: a spawn the engine
-     *  declines re-enters {@link #appendedCaptainArm} every frame until its failure budget spends, so
-     *  the line fires once per entity id for the kit's life, never once per retry. */
-    private static final Set<Long> ALLSKILLS_KNOB_OFF_ANNOUNCED =
-            Collections.synchronizedSet(new java.util.HashSet<Long>());
-
-    /**
-     * The captain arm of {@link #spawnReplicaMemberFirst},
-     * pure of the plugin's state so a game-free row drives every branch. In order: the WIRE officer
-     * line wins (the server attached exactly that spec); a seat's flying transfer pod takes no
-     * captain (the server builds it bare); the all-skills bit (the FACT that the server's restored
-     * captain on this hull IS its all-skills seat mint) mints the SEAT-shaped captain when this kit's
-     * all-skills match flag is ON — {@link OfficerLoadout#attach(FleetMemberAPI, String, String, boolean)}
-     * with seat = true installs the union commander and the side-0 fleet context, then the all-skills
-     * captain; the bit with the flag OFF is a pair disagreement (the server mints all-skills seats,
-     * this kit does not), so the hull takes the bare path and ONE loud line per entity names it —
-     * never a mint from a lone bit; otherwise the bare path, the variant-keyed curated lookup with
-     * the seat's descriptor fallback, unchanged from the pre-bit arm. {@code descriptorVariantOrNull}
-     * is the caller's descriptor lookup for {@code entityId} (u32 wire id, &gt; 0) and reaches only
-     * the bare path. Returns the arm taken: {@code officer} | {@code pod} | {@code all-skills} |
-     * {@code all-skills-knob-off} | {@code bare}.
+     * The pure captain-arm laws of the member-first mints live in
+     * {@link RemoteSpawnLane#appendedCaptainArm} and {@link RemoteSpawnLane#appendedPairSeatFlag}, with the
+     * knob-off announce cap and set the captain arm reads. These same-signature static forwards stay: a
+     * selftest looks both up by name on this class.
      */
     static String appendedCaptainArm(FleetMemberAPI member,
             cc.starsector.server.match.OfficerRosterCodec.OfficerSpec appendOfficer,
             boolean appendAllSkillsCaptain, String variantId, String descriptorVariantOrNull,
             boolean seatRow, boolean transferPod, long entityId) {
-        if (appendOfficer != null) {
-            OfficerLoadout.attach(member, appendOfficer, entityId);
-            return "officer";
-        }
-        if (transferPod) {
-            return "pod";
-        }
-        if (appendAllSkillsCaptain && OfficerLoadout.allSkillsEnabled()) {
-            OfficerLoadout.attach(member, variantId, null, true, entityId);
-            return "all-skills";
-        }
-        String arm = "bare";
-        if (appendAllSkillsCaptain) {
-            arm = "all-skills-knob-off";
-            if (ALLSKILLS_KNOB_OFF_ANNOUNCED.size() < ALLSKILLS_KNOB_OFF_ANNOUNCE_CAP
-                    && ALLSKILLS_KNOB_OFF_ANNOUNCED.add(Long.valueOf(entityId))) {
-                PilotWatchLog.error("predict roster-append: entity " + entityId
-                        + " carries the all-skills bit but this kit's match flag is OFF (pair"
-                        + " disagreement: the server mints all-skills seats, this kit does not)"
-                        + " - bare captain", null);
-            }
-        }
-        OfficerLoadout.attach(member, variantId, descriptorVariantOrNull, seatRow, entityId);
-        return arm;
+        return RemoteSpawnLane.appendedCaptainArm(member, appendOfficer, appendAllSkillsCaptain, variantId,
+                descriptorVariantOrNull, seatRow, transferPod, entityId);
     }
 
-    /** The seat flag {@link OfficerLoadout#attachAppendedCommander}
-     *  reads for a member-first replica — a seat row, or a hull whose server-restored captain IS the
-     *  all-skills seat mint: that hull keeps the SEAT-shaped commander pair its captain arm installed,
-     *  as the server's vacated hull keeps its own (a non-seat pair there would split the stats). */
     static boolean appendedPairSeatFlag(boolean seatRow, boolean appendAllSkillsCaptain) {
-        return seatRow || appendAllSkillsCaptain;
+        return RemoteSpawnLane.appendedPairSeatFlag(seatRow, appendAllSkillsCaptain);
     }
 
     /**
@@ -8079,6 +7317,7 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
                         ft.setHardFlux(ownPose.hardFlux());
                     }
                     ownFluxPinFrames++;
+                    TickRecordPort.loadCount(OwnStateRing.LAW_HARD_FLUX_PIN, ownFluxPinFrames);
                     if (settleBoostClockAfterFluxPin(own, ft, wireCurr)) {
                         ownFluxBoostClockZeros++;
                     }
@@ -8109,6 +7348,9 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
             // The old LEVEL test
             // (authOvl && !isOverloaded) re-began a full overload + sound + floaty when the local
             // overload expired before the lagged wire fall. OverloadWindowLaw: ONE begin per wire window.
+            // The own-state record counts ONE write a frame for
+            // this overload / vent slave, whichever of its four branches wrote the engine's state.
+            boolean ovlVentSlaveWrote = false;
             int ovlAct = OverloadWindowLaw.action(authOvl, ft.isOverloaded(), ownOvlBegunThisWindow);
             if (ovlAct == OverloadWindowLaw.OVL_ACT_BEGIN) {
                 if (ft.isVenting()) {
@@ -8145,6 +7387,7 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
                     ft.showOverloadFloatyIfNeeded(); // plain "Overloaded!", vanilla's caller-side one-shot
                 }
                 ownOverloadSlaveBegins++;
+                ovlVentSlaveWrote = true;
                 ownFluxLane.log("predict own-flux overload BEGIN (auth rise) @tick=" + simTick
                         + " phased=" + (own.isPhased() ? "local" : "-") + "/" + (authPhasedPrior ? "prior" : "-")
                         + "/" + (authPhasedNow ? "now" : "-") + (arcInWindow && !lashed ? " lash=UNPHASED-SKIP" : "")
@@ -8161,6 +7404,7 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
                     ft.stopVenting();
                 }
                 ft.beginOverloadWithTotalBaseDuration(SLAVE_OVERLOAD_BASE_SECONDS);
+                ovlVentSlaveWrote = true;
                 if (!ownOvlSuppressLogged) {
                     ownOvlSuppressLogged = true;
                     ownFluxLane.log("predict own-flux overload RESTART-SUPPRESSED (expired tail, wire still"
@@ -8175,6 +7419,7 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
                 }
                 ownOverloadFloatyHeld = false; // an overload that ended inside the hold shows nothing
                 ownOverloadSlaveStops++;
+                ovlVentSlaveWrote = true;
                 ownOverloadUnconfirmedFresh = 0;
                 ownFluxLane.log("predict own-flux overload STOP @tick=" + simTick
                         + (authOvlFell ? " (auth fall edge)" : " (unconfirmed past echo window)"));
@@ -8192,10 +7437,14 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
                     && (authVentFell || ownVentUnconfirmedFresh >= OWN_FLUX_SLAVE_CONFIRM_FRESH)) {
                 ft.stopVenting();
                 ownVentSlaveStops++;
+                ovlVentSlaveWrote = true;
                 ownVentUnconfirmedFresh = 0;
                 ownFluxLane.log("predict own-flux vent STOP @tick=" + simTick
                         + (authVentFell ? " (auth fall edge)" : " (unconfirmed past echo window"
                         + " — server refused/never saw the vent)"));
+            }
+            if (ovlVentSlaveWrote) {
+                TickRecordPort.bookCount(OwnStateRing.LAW_OVERLOAD_VENT_SLAVE);
             }
         } catch (Throwable t) {
             // presentation-side apply; never break the watch.
@@ -8273,6 +7522,7 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
                 if (cellGap >= OwnCrPinLaw.PIN_DEAD_BAND_CELLS) {
                     own.setCurrentCR(wireCr);
                     ownCrPinFrames++;
+                    TickRecordPort.loadCount(OwnStateRing.LAW_CR_PIN, ownCrPinFrames);
                 } else if (cellGap == 0) {
                     ownCrQuantSkips++;
                 } else {
@@ -8341,8 +7591,14 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
                 }
                 player.getLocation().set(holdParkPose[0], holdParkPose[1]);
                 player.setFacing(holdParkPose[2]);
+                // Both park writes book into the own-state ring's write
+                // totals, the velocity as what the write changed (new minus old), the angular velocity as a count.
+                float holdX0 = player.getVelocity().x, holdY0 = player.getVelocity().y;
                 player.getVelocity().set(0f, 0f);
+                TickRecordPort.bookVelocity(OwnStateRing.LAW_VEL_PRE_MATCH_HOLD,
+                        player.getVelocity().x - holdX0, player.getVelocity().y - holdY0);
                 player.setAngularVelocity(0f);
+                TickRecordPort.bookCount(OwnStateRing.LAW_ANGVEL_PRE_MATCH_HOLD);
             }
             // The row says which wait this is — the
             // late-attach hold's dial (still polling, or given up / ended), else the served pre-match hold.
@@ -8541,7 +7797,7 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
     }
 
     /** Four-decimal format for sub-frame seconds (e.g. the empirical per-frame cap), ROOT locale. */
-    private static String fmt4(double v) {
+    static String fmt4(double v) {
         return String.format(java.util.Locale.ROOT, "%.4f", v);
     }
 
@@ -8573,6 +7829,8 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
                 // report-only — thresholds untouched pre-measure).
                 + " own_burst_velgap_max=" + fmtSpeed(burstVelGapMax)
                 + " own_burst_windows=" + burstWindows
+                // latch arms whose only source was the every-frame carry (a one-frame activation on a non-fresh frame)
+                + " own_burst_arm_carried=" + ownBurstArmCarried
                 + " own_burst_step16=" + burstStepRebaseEvents
                 // burst-window exemption meters (by law the meters ship
                 // with the lane): knob state, in-window STEP-16 writes suppressed, frames glided
@@ -8643,7 +7901,10 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
                 + " predict_dead_src_late=" + deadSrcLate
                 + " predict_dead_src_classify_fail=" + deadSrcClassifyFail
                 + " predict_door_det_armed=" + doorDet.armed
-                + " predict_door_det_acked=" + doorDet.matched);
+                + " predict_door_det_acked=" + doorDet.matched
+                // the STEP-16 authStep histograms, landed / suppressed (bins = STEP16_AUTHSTEP_BIN_EDGES, cumulative)
+                + " step16_authstep_hist=" + joinStep16Hist(step16AuthStepHist)
+                + " step16_supp_authstep_hist=" + joinStep16Hist(step16SuppAuthStepHist));
         edgeEvents.logEventReplayMeter(where); // B3: its own line, only when cc.predict.eventReplay is ON
         logEngineStateMeter(where); // Its own line, only when the engine-state lane is on
         logWeaponStateMeter(where); // weapon-state + own-engine lines, when the lane is on
@@ -8847,7 +8108,7 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
                 + " own_cloak_disagree_local_on=" + ownCloakDisagreeLocalOn
                 + " own_cloak_disagree_auth_on=" + ownCloakDisagreeAuthOn
                 + " own_cloak_mode=" + OWN_CLOAK_MODE
-                + " own_cloak_forces=" + ownCloakForces);
+                + " own_cloak_forces=" + ownCloakForces + " own_cloak_patience_ms=" + ownReadout.ownCloakPatienceMillisLast() + " own_cloak_gap_restarts=" + ownReadout.ownCloakGapRestarts());
     }
 
     /**
@@ -8909,7 +8170,8 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
                 + " predict_own_flux_gap_max_frac=" + String.format(java.util.Locale.ROOT, "%.4f", ownFluxGapMaxFrac)
                 + " predict_own_flux_gap_mean_frac=" + String.format(java.util.Locale.ROOT, "%.4f",
                         ownFluxGapSamples == 0L ? 0.0 : ownFluxGapSumFrac / ownFluxGapSamples)
-                + " predict_own_overload_restart_suppressed=" + ownOverloadRestartSuppressed);
+                + " predict_own_overload_restart_suppressed=" + ownOverloadRestartSuppressed
+                + " predict_own_carrier_band_lifts=" + ownCarrierBandLift.lifts());
     }
 
     /**
@@ -9007,18 +8269,30 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
         if (OWN_ENGINE_METER) {
             PilotWatchLog.info("predict own-engine-meter [" + where + "]:"
                     + " mode=" + OWN_ENGINE_STATE_MODE
-                    + " predict_own_engine_carried=" + ownEngineFramesCarried
-                    + " predict_own_engine_missing=" + ownEngineFramesMissing
-                    + " predict_own_engine_agree=" + ownEngineAgree
-                    + " predict_own_engine_disagree=" + ownEngineDisagree
-                    + " predict_own_engine_apply_disables=" + ownEngineApplyDisables
-                    + " predict_own_engine_apply_repairs=" + ownEngineApplyRepairs
-                    + " own_engine_disable_deferred=" + ownEngineDisableDeferred
-                    + " own_engine_repair_ramp_deferred=" + ownEngineRepairRampDeferred
-                    + " own_engine_streaks=" + ownEngineStreaks
-                    + " own_engine_max_streak_ticks=" + ownEngineMaxStreakTicks
-                    + " own_engine_open_streak_ticks=" + (ownEngineStreakStartTick == Long.MIN_VALUE
-                            ? 0L : Math.max(0L, ownEngineStreakLastTick - ownEngineStreakStartTick)));
+                    + " predict_own_engine_carried=" + ownEngineLane.ownEngineFramesCarried
+                    + " predict_own_engine_missing=" + ownEngineLane.ownEngineFramesMissing
+                    + " predict_own_engine_agree=" + ownEngineLane.ownEngineAgree
+                    + " predict_own_engine_disagree=" + ownEngineLane.ownEngineDisagree
+                    + " predict_own_engine_apply_disables=" + ownEngineLane.ownEngineApplyDisables
+                    + " predict_own_engine_apply_repairs=" + ownEngineLane.ownEngineApplyRepairs
+                    + " own_engine_disable_deferred=" + ownEngineLane.ownEngineDisableDeferred
+                    + " own_engine_repair_ramp_deferred=" + ownEngineLane.ownEngineRepairRampDeferred
+                    + " own_engine_streaks=" + ownEngineLane.ownEngineStreaks
+                    + " own_engine_max_streak_ticks=" + ownEngineLane.ownEngineMaxStreakTicks
+                    + " own_engine_open_streak_ticks=" + (ownEngineLane.ownEngineStreakStartTick == Long.MIN_VALUE
+                            ? 0L : Math.max(0L, ownEngineLane.ownEngineStreakLastTick - ownEngineLane.ownEngineStreakStartTick))
+                    + " predict_own_flameout_forced=" + ownEngineLane.ownFlameoutForced
+                    + " predict_own_flameout_local_only=" + ownEngineLane.ownFlameoutLocalOnly
+                    // The charge resume's three counters
+                    + " predict_own_charge_resumed=" + ownEngineLane.ownChargeResumed
+                    + " predict_own_charge_released=" + ownEngineLane.ownChargeReleased
+                    + " predict_own_charge_capped=" + ownEngineLane.ownChargeCapped
+                    // The local ram roll guard's counters (LocalRamRollGuard)
+                    + " predict_own_ram_roll_cancelled=" + compDmgShield.ramRoll.ownCancelled
+                    + " predict_own_ram_roll_yielded=" + compDmgShield.ramRoll.ownYielded
+                    + " predict_foe_ram_roll_cancelled=" + compDmgShield.ramRoll.foeCancelled
+                    + " predict_ram_roll_missed=" + compDmgShield.ramRoll.missed
+                    + " predict_ram_roll_restore_failed=" + compDmgShield.ramRoll.restoreFailed);
         }
         beamPres.logMeter(where); // The beam-lane census (silent at off)
         // The own-ship reconcile residual census (D2's instrument).
@@ -9034,7 +8308,13 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
                 // excluded); haul = max su of own-pose correction per 0.5 s gliding window
                 // (the percept quantity — D-CAP bound ≈ 120 su/window + disclosed snaps).
                 + " own_recon_resid_max_settled=" + ownReconResidMaxSettled
-                + " own_haul_max_su_half_s=" + ownHaulMaxSuPerHalfS);
+                + " own_haul_max_su_half_s=" + ownHaulMaxSuPerHalfS
+                // The known-edge subset (OwnReconEdgeLaw); resid_su,
+                // the maxes, back_su/_max and the haul exclude it; frames, back_frames and snaps stay totals.
+                + " own_recon_edge_frames=" + ownReconEdgeFrames
+                + " own_recon_edge_snaps=" + ownReconEdgeSnaps
+                + " own_recon_edge_resid_max=" + ownReconEdgeResidMax
+                + " own_recon_edge_lpark_frames=" + ownReconEdgeLocalParkFrames);
         missileLane.logMeter(where); // The missile-lane census (silent at off)
         mtrack.logCensus(where);     // The mtrack census (silent at OFF)
         demLane.logMeter(where);     // The DEM-presenter census (silent at off)
@@ -9357,61 +8637,18 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
     }
 
     /**
-     * The census line (smoke row source): bound/unbound counts, kills, per-side local
-     * liveness ({@code isAlive}, the engine's own verdict). Bots shapes only. The PRIMARY emit is the
-     * render-side post-feed one in {@code advance()} (the stream closes long before the render
-     * thread consumes the tail, so a stream-end census reads stale kill/liveness numbers); the
-     * stream-end + teardown calls go through {@link #logRemoteCensusBackstop} and fire at most once.
-     * {@code remoteAiClass} is a diagnostic, not a pass key — {@code getShipAI()} returns an engine
-     * wrapper, so an {@code instanceof InertShipAI} probe is structurally false.
+     * The one-shot census line, forwarded to {@link RemoteEntityCensus#logRemoteCensus}; the post-feed
+     * primary emit in {@code advance()} calls it here.
+     *
      */
     private void logRemoteCensus(String where, boolean renderThread) {
-        if (!registryShape) {
-            return;
-        }
-        try {
-            int boundCount = 0;
-            int kills = 0;
-            int live0 = 0;
-            int live1 = 0;
-            String aiClass = "none";
-            for (RemoteEntity re : remoteEntities.values()) {
-                if (re.ship == null) {
-                    continue;
-                }
-                boundCount++;
-                if (re.killed) {
-                    kills++;
-                }
-                if (re.ship.isAlive()) {
-                    if (re.side == 0) { live0++; } else { live1++; }
-                    if ("none".equals(aiClass)) {
-                        aiClass = re.ship.getShipAI() == null ? "null"
-                                : re.ship.getShipAI().getClass().getSimpleName();
-                    }
-                }
-            }
-            PilotWatchLog.info("predict bots census: bound=" + boundCount + "/" + remoteEntities.size()
-                    + " unbound=" + remoteUnbound + " kills=" + kills + " reaped=" + remoteReaped
-                    + " respawns_own=" + ownRespawns + " refields_own=" + ownRefields
-                    + " respawns_remote=" + remoteRespawns
-                    + " liveRemote side0=" + live0 + " side1=" + live1
-                    + " remoteAiClass=" + aiClass
-                    + " ownAlive=" + (ownShip != null && ownShip.isAlive())
-                    + " where=" + where + " " + RemoteEntityCensus.breakdown(this, renderThread));
-        } catch (Throwable ignore) {
-            // census is diagnostic only; never break teardown
-        }
+        RemoteEntityCensus.logRemoteCensus(this, where, renderThread);
     }
 
-    /** Stream-end / teardown census backstop: emits only if no census fired yet (the post-feed
-     *  render-side emit is the primary and fires regardless of this flag). */
+    /** The stream-end / teardown census backstop, forwarded to {@link RemoteEntityCensus#logRemoteCensusBackstop};
+     *  the stream end and the static teardown call it here. */
     private void logRemoteCensusBackstop(String where) {
-        if (remoteCensusLogged || postFeedCensusLogged) {
-            return;
-        }
-        remoteCensusLogged = true;
-        logRemoteCensus(where, false); // may run on the net thread (streamEnd) — peek, never drain
+        RemoteEntityCensus.logRemoteCensusBackstop(this, where);
     }
 
     /** Stop the net thread and close the session of the currently-active plugin, if any. Idempotent. */

@@ -36,7 +36,7 @@ package cc.starsector.client;
  *       vent windows, freezing any vent-start velocity error until vent-end (observed live);
  *       venting writes no velocity at engine grade and real thrust during a vent
  *       still lands in bits 0&ndash;6 (constant doc); and</li>
- *   <li>the authoritative per-tick velocity step is QUIET ({@code <=} {@link #QUIET_AUTH_STEP_PER_TICK})
+ *   <li>the authoritative per-tick velocity step is QUIET ({@code <=} {@link #quietAuthStepPerTick()})
  *       — the server's copy is coasting too, so the latency tail of a just-released thrust (the
  *       server still integrating late intents) and every STEP-16 contact regime keep the gate
  *       CLOSED. {@code NaN} (no baseline yet) fails the comparison, so the gate starts closed.</li>
@@ -65,12 +65,28 @@ public final class VelocityGlideLaw {
 
     /**
      * Authoritative per-tick velocity step (u/s per sim tick) above which the server is NOT
-     * coasting and the gate stays closed. Pinned from the TD1 recording
-     * (4136 exchanges, replayed by the harness): deep-drift exchanges (mask idle &ge; 60 ticks)
-     * measured authStep p99.9 = 0 vs active-thrust steps up to ~3.5; STEP-16's contact threshold
-     * is 5. 0.5 sits an order of magnitude above drift noise and well under thrust/contact.
+     * coasting and the gate stays closed: 30 u/s^2 at every tick rate, i.e. 0.5 per tick at 60 Hz
+     * and 0.25 at 120 Hz (a per-tick rate scales by 60/tps, never tps/60). Pinned from a 60 Hz
+     * recording (4136 exchanges, replayed by the
+     * harness): deep-drift exchanges (mask idle &ge; 60 ticks) measured authStep p99.9 = 0 vs
+     * active-thrust steps up to ~3.5; STEP-16's contact threshold is 5. 0.5 per tick there sits an
+     * order of magnitude above drift noise and well under thrust/contact. Pure:
+     * {@code ticksPerSecond} in [10, 600] gives a positive finite bound in [0.05, 3.0]; the float
+     * form {@code 0.5f * 60f / tps} is exactly {@code 0.5f} at 60 ({@code 30f / 60f} is exact), so
+     * the 60 Hz gate is bit-identical to the retired 0.5f constant.
+     *
      */
-    public static final float QUIET_AUTH_STEP_PER_TICK = 0.5f;
+    public static float quietAuthStepPerTick(int ticksPerSecond) {
+        return 0.5f * 60f / ticksPerSecond;
+    }
+
+    /**
+     * {@link #quietAuthStepPerTick(int)} at the served rate, read per call (the
+     * {@link #escapeThresholdTicks} idiom) so the WELCOME-seeded rate is honored.
+     */
+    public static float quietAuthStepPerTick() {
+        return quietAuthStepPerTick(ServerTickRate.ticksPerSecond());
+    }
     /**
      * The intent bits the gate IGNORES (class doc): the semantic turn bits
      * ({@code BIT_TURN_LEFT}=3, {@code BIT_TURN_RIGHT}=4 in {@code PredictReconcileCombatPlugin}).
@@ -119,12 +135,12 @@ public final class VelocityGlideLaw {
      * mint (2026-07-17): counting it velocity-affecting would close the glide
      * gate for ENTIRE phase windows — the documented freeze class the vent
      * ({@link #VENT_BIT}) and shield ({@link #SHIELD_BIT}) state bits already exemplify. Under
-     * phased 3× dynamics the independent QUIET guard ({@link #QUIET_AUTH_STEP_PER_TICK} vs 3×-scaled
+     * phased 3× dynamics the independent QUIET guard ({@link #quietAuthStepPerTick()} vs 3×-scaled
      * auth steps) self-closes the gate whenever the hull is actually maneuvering, so the exemption
      * fights nothing; the residual — convergent undercorrection while phased-COASTING — is measured
      * at the Move-3 WATCH (glide/escape counters + a rubber-band feel item), not pre-tuned.
      * D-M3-4 pins ride here: NO threshold changes pre-measure (STEP_REBASE=5,
-     * {@code QUIET_AUTH_STEP_PER_TICK}=0.5, {@code ESCAPE_TICKS}≈60, {@code MAX_GAP}=40 untouched);
+     * {@code quietAuthStepPerTick()}=0.5 per tick at 60 Hz, {@code ESCAPE_TICKS}≈60, {@code MAX_GAP}=40 untouched);
      * and corrections are NEVER timeMult-scaled (the C6 double-count loop: server corrections
      * already reflect phase — the fix lane, if ever needed, is phase-aware threshold
      * normalization, not scaling).
@@ -176,9 +192,18 @@ public final class VelocityGlideLaw {
      * just-released thrust (turn-only exchanges right after release measured authStep up to ~2.9).
      */
     public static boolean gateOpen(int heldControls, float authStepPerTick) {
+        return gateOpen(heldControls, authStepPerTick, ServerTickRate.ticksPerSecond());
+    }
+
+    /**
+     * {@link #gateOpen(int, float)} at an explicit tick rate ({@code ticksPerSecond} in [10, 600]):
+     * the QUIET bound is {@link #quietAuthStepPerTick(int)}, 30 u/s^2 at every rate.
+     *
+     */
+    public static boolean gateOpen(int heldControls, float authStepPerTick, int ticksPerSecond) {
         return (heldControls & ~VELOCITY_NEUTRAL_MASK) == 0
                 && authStepPerTick >= 0f
-                && authStepPerTick <= QUIET_AUTH_STEP_PER_TICK;
+                && authStepPerTick <= quietAuthStepPerTick(ticksPerSecond);
     }
 
     /**

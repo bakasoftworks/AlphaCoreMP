@@ -720,6 +720,56 @@ public final class OpsPressSelftest {
                         + r.detail() + "' snap=" + (r.snap() != null) + " (flips if the calm overlay"
                         + " outlives this press's flight - a foreign crash painted calm STOPPED with"
                         + " its snapshot hidden)");
+        // (9) render-disk-refused-after-live: LIVE, then the writer dies and the supervisor's
+        // relaunch disk check refuses life 2 - both ops GUIs show that reason, never the plain
+        // "GONE without a final snapshot" detail. Its OWN dir (row (8) reuses run7).
+        Path run9 = dir.resolve("p9").resolve("run");
+        Path ops9 = run9.resolve("ops").resolve("ops-status.txt");
+        long pressed9 = System.currentTimeMillis();
+        Path pointer9 = writeFlightFixture(run9, "flight-20261007-101800",
+                "supervisor_pid=36535\nlife=1 pid=" + me + "\n", pressed9 + 1000);
+        FakeProcess launcher9 = new FakeProcess();
+        OpsWindowModel m9 = new OpsWindowModel(ops9, briefFile);
+        LaneFollow.LaneLaunch launch9 = new LaneFollow.LaneLaunch(ServerOpsCore.PUBLIC_LANE, ops9,
+                dir.resolve("p9.log").toString(), pressed9, launcher9, pointer9, null);
+        m9.follow(launch9);
+        writeSnap(ops9, pressed9 + 500, me, "run", 0, 600, List.of(), "off");
+        r = m9.tick(pressed9 + 1500);
+        check(r.state() == ServerState.RUN && m9.pendingLaunch() == null,
+                "SETUP-render-disk-refused-after-live: the fake writer never went LIVE (" + r.state() + ")");
+        writeSnap(ops9, jvmStart - 5000, me, "run", 0, 700, List.of(), "off");
+        r = m9.tick(pressed9 + 2500);
+        check(r.state() == ServerState.GONE,
+                "SETUP-render-disk-refused-after-live: a writer seen alive then dead is not GONE ("
+                        + r.state() + ")");
+        Files.writeString(run9.resolve("flight-20261007-101800").resolve(LaneFollow.RECEIPT_FILE),
+                "life=1 exit=1\nrecord_disk_refused=true lives=1\n", StandardCharsets.US_ASCII,
+                java.nio.file.StandardOpenOption.APPEND);
+        launcher9.exit = 1;
+        LaneFollow.TerminalRow term9 = LaneFollow.terminalRow(pointer9, pressed9);
+        LaneFollow.LifeFailure life9 = LaneFollow.lifeFailure(pointer9, pressed9);
+        check(term9 != null && term9.kind() == LaneFollow.Terminal.RECORD_DISK_REFUSED
+                && life9 != null && life9.diskRefused(),
+                "SETUP-render-disk-refused-after-live: the fixture receipt does not parse as a disk"
+                        + " refusal (terminal " + (term9 == null ? null : term9.kind()) + ", life "
+                        + (life9 != null) + ")");
+        r = m9.tick(pressed9 + 3500);
+        check(r.state() == ServerState.GONE
+                && r.detail().contains("not started again: too little free disk space to record")
+                && !r.detail().startsWith("server pid") && r.launchFailure() == null,
+                "render-disk-refused-after-live: got " + r.state() + " '" + r.headline() + "' / '"
+                        + r.detail() + "' / dialog " + (r.launchFailure() != null) + " (flips if the"
+                        + " post-LIVE render drops the RECORD_DISK_REFUSED branch - the detail reads"
+                        + " 'GONE without a final snapshot' with no reason - or the refusal pops a dialog)");
+        String webLive9 = OpsConsole.postLiveLaunchJsonOrNull(launch9, true);
+        String web9 = OpsConsole.postLiveLaunchJsonOrNull(launch9, false);
+        check(webLive9 == null && web9 != null && web9.contains("\"stateKey\":\"gone\"")
+                && web9.contains("\"headline\":\"" + OpsConsoleForms.jsonEscape(r.headline()) + "\"")
+                && web9.contains("\"terminal\":\"record_disk_refused=true lives=1\"")
+                && web9.contains("\"text\":\"" + OpsConsoleForms.jsonEscape(r.detail()) + "\""),
+                "render-disk-refused-after-live: web live=" + webLive9 + " dead=" + web9 + " (flips if"
+                        + " a live server gets a read / a member, the web answer goes back to null so"
+                        + " the page shows SERVER GONE, or its headline / text drifts from the Swing render)");
         System.out.println("ops-window launch-follow PASS");
     }
 

@@ -26,9 +26,48 @@ import cc.starsector.client.voice.VoiceClientSettings;
  */
 final class OwnReadoutLane {
     private final PredictReconcileCombatPlugin plugin;
+    /**
+     * The clock re-cut by main. The
+     * own-cloak disagree streak's clock ({@link OwnCloakPatienceLaw.Streak}; cleared whenever
+     * {@code plugin.ownCloakDisagreeStreak} restarts at 1, so every reset site of that meter resets the
+     * clock too), the streaks a link stall restarted (the teardown row's {@code own_cloak_gap_restarts}),
+     * and the last patience the law returned (ns; {@code -1} = never evaluated), the teardown row's
+     * {@code own_cloak_patience_ms} token ({@link #ownCloakPatienceMillisLast}).
+     */
+    private final OwnCloakPatienceLaw.Streak ownCloakStreak = new OwnCloakPatienceLaw.Streak();
+    private int ownCloakGapRestarts;
+    private long ownCloakPatienceNanosLast = -1L;
 
     OwnReadoutLane(PredictReconcileCombatPlugin plugin) {
         this.plugin = plugin;
+    }
+
+    /**
+     * The own-cloak force verdict for the current disagree streak:
+     * {@link OwnCloakPatienceLaw#forceDue} over the time since the streak's first sample, its sample count
+     * and the session's snap-echo round trip ({@code netPingMillis()}: ms, NaN before the first echo or on
+     * a transport that cannot measure it, so the law's cap applies). Records the patience it sized for the
+     * teardown row. Called only on a disagreeing fresh snapshot whose force is armed.
+     */
+    private boolean ownCloakForceDue(long nowNanos) {
+        double rttMillis = ownCloakRttMillis();
+        ownCloakPatienceNanosLast = OwnCloakPatienceLaw.patienceNanos(rttMillis);
+        return ownCloakStreak.forceDue(nowNanos, rttMillis);
+    }
+
+    /** Own-cloak disagree streaks a link stall restarted ({@link OwnCloakPatienceLaw#gapRestarts}); a count. */
+    int ownCloakGapRestarts() {
+        return ownCloakGapRestarts;
+    }
+
+    /** The round trip the own-cloak patience is sized from (ms; NaN = unmeasured): the one source of the force and of the dive guard's witness. */
+    private double ownCloakRttMillis() {
+        return plugin.session != null ? plugin.session.netPingMillis() : Double.NaN;
+    }
+
+    /** The last own-cloak force patience sized, whole milliseconds (floor); {@code -1} = never evaluated. */
+    long ownCloakPatienceMillisLast() {
+        return ownCloakPatienceNanosLast < 0L ? -1L : ownCloakPatienceNanosLast / 1_000_000L;
     }
 
 
@@ -121,6 +160,9 @@ final class OwnReadoutLane {
      */
     void maintainFluxReadout(ShipAPI own, ServerEntityPose ownPose, boolean freshSnapshot, boolean stale) {
         try {
+            if (!freshSnapshot) {
+                ownCloakStreak.staleFrame(); // an int bump, no clock read: OwnCloakPatienceLaw.gapRestarts' stall witness
+            }
             FluxTrackerAPI ft = own.getFluxTracker();
             if (ft == null) {
                 return;
@@ -195,7 +237,8 @@ final class OwnReadoutLane {
             // At 0.98.5a-RC4 the speed/accel mult ramps 1 + (mod - 1) * effectLevel (x1 with no
             // phase_cloak_speed/_accel modifier); the 0.98a-RC8 law mod * effectLevel was the
             // near-zero speed crush.
-            // Sub-state skew with agreeing ON-ness is RTT physics, never forced.
+            // Sub-state skew with agreeing ON-ness is RTT physics, never forced. "Persistent" = the
+            // round-trip-sized time patience of OwnCloakPatienceLaw over >= 3 disagreeing fresh snapshots.
             if (freshSnapshot && ownPose.hasPhaseCloakState() && !"off".equals(PredictKnobConfig.OWN_CLOAK_MODE)) {
                 ShipSystemAPI ownCloak = own.getPhaseCloak();
                 if (ownCloak != null) {
@@ -210,6 +253,20 @@ final class OwnReadoutLane {
                         } else {
                             plugin.ownCloakDisagree++;
                             plugin.ownCloakDisagreeStreak++;
+                            // ONE clock read per disagreeing fresh
+                            // snapshot (none on an agreeing one); the streak's first sample stamps its start.
+                            long disagreeNowNanos = System.nanoTime();
+                            if (plugin.ownCloakDisagreeStreak == 1) {
+                                ownCloakStreak.clear();
+                            }
+                            // A link stall restarts the clock, so the
+                            // patience never runs across time in which no echo could arrive. The
+                            // stall is sized in the serve's delivered stride: a
+                            // slow serve's healthy spacing is never one. One volatile read a sample.
+                            if (ownCloakStreak.disagree(disagreeNowNanos, plugin.lastSnapshotSimTick,
+                                    ClientWireKnobs.snapStrideTicksValue())) {
+                                ownCloakGapRestarts++;
+                            }
                             if (authCloakOn) {
                                 plugin.ownCloakDisagreeAuthOn++;
                             } else {
@@ -218,7 +275,7 @@ final class OwnReadoutLane {
                             boolean phaseOnBacked = !authCloakOn || ownPose.isPhasedBit();
                             if (plugin.phaseDive.guardOwnCloakDisagree(own, plugin.ownCloakDisagreeStreak,
                                     authCloakOn, PredictKnobConfig.OWN_CLOAK_APPLY && phaseOnBacked,
-                                    PredictKnobConfig.OWN_CLOAK_FORCE_PATIENCE_FRAMES,
+                                    ownCloakStreak.sinceNanos(), disagreeNowNanos, ownCloakRttMillis(),
                                     plugin.lastSnapshotSimTick)) {
                                 // The dive
                                 // playout owns a diving hull's cloak (forced IN) — never forced here;
@@ -226,7 +283,7 @@ final class OwnReadoutLane {
                                 // The guard call records the sample + the would-be streak first.
                                 plugin.ownCloakDisagreeStreak = 0;
                             } else if (PredictKnobConfig.OWN_CLOAK_APPLY && phaseOnBacked
-                                    && plugin.ownCloakDisagreeStreak >= PredictKnobConfig.OWN_CLOAK_FORCE_PATIENCE_FRAMES) {
+                                    && ownCloakForceDue(disagreeNowNanos)) {
                                 float progress = FoeStateLaneCoordinator.seedProgressFor(authCloak,
                                         ownPose.cloakEffectLevel(), ownPose.cloakCooldownRemaining(),
                                         ownCloak);

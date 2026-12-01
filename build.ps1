@@ -464,7 +464,9 @@ $fold = @(
     'cc\starsector\server\runtime\WireTextLaw.class',
     'cc\starsector\server\runtime\ClientPostureRegistry.class',
     'cc\starsector\server\runtime\WireKnob.class',
+    'cc\starsector\server\runtime\TickRecordCodec.class',
     'cc\starsector\server\runtime\TerrainStatLaw.class',
+    'cc\starsector\server\runtime\EngagedCarrierBandLaw.class',
     'cc\starsector\server\runtime\SnapDeflateCodec.class',
     # the match-document frame codec: its nested classes are named one by one, as the internal build's list names
     # them (the loop below copies them either way)

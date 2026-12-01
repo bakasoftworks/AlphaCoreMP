@@ -114,6 +114,9 @@ final class FighterWingHudLane implements OwnCarrierDrones.Roster {
     /** The panel's rate label, held across frames; {@code null} = re-find. */
     private LabelAPI rateLabel;
     private boolean deadLatch;
+    /** Set by {@link #sweepLeaderlessBeforeBayUnlock}: the window's bays are vanilla again from here, so the lane
+     *  registers and enrols nothing more (a record minted after the sweep would sit empty beside live FighterAIs). */
+    private boolean bayUnlocked;
 
     // meter (per round)
     private int registrations, reuses, wingsRegistered, enrolled, evicted, overrides, labelMisses, labelFinds;
@@ -128,7 +131,7 @@ final class FighterWingHudLane implements OwnCarrierDrones.Roster {
      *  carrier's wings registered (re-bound on identity change), override the rate label. */
     void advance() {
         fighterFx.advance(); // O(1) unless a fighter waits for its carrier's bind
-        if (!APPLY || deadLatch) {
+        if (!APPLY || deadLatch || bayUnlocked) {
             return;
         }
         try {
@@ -149,10 +152,43 @@ final class FighterWingHudLane implements OwnCarrierDrones.Roster {
      *  not ours (if we later pilot that carrier, {@link #registerCarrier}'s rescan enrols it). */
     void onRemoteBound(PredictReconcileCombatPlugin.RemoteEntity re) {
         fighterFx.onRemoteBound(re); // carrier-sourced writers, ANY carrier, before our gates
-        if (!APPLY || deadLatch || re.appendCarrierWireId == 0L || re.appendBayIndex == BAY_NONE) {
+        if (!APPLY || deadLatch || bayUnlocked || re.appendCarrierWireId == 0L || re.appendBayIndex == BAY_NONE) {
             return;
         }
         tryEnroll(re);
+    }
+
+    /**
+     * THE BAY-UNLOCK SWEEP: the cure for an engine Fatal at match end on a carrier seat.
+     * WHY: {@link EngineReach#registerWing} leaves an INERT record in the deployed set, and a record that never had a
+     * member answers {@code getLeader() == null}. Harmless while the served window
+     * holds the bay kill switch (no FighterAI that holds a wing exists: replicas run SubstepHoldAI). But teardown clears
+     * the switch on an engine that KEEPS ADVANCING (the registry-shape stream end, the combat-over seam): a vanilla bay
+     * then launches a real fighter, whose FighterAI spread pass walks its owner's deployed set and hands each wing's
+     * leader on with no null check = an engine
+     * NullPointerException, a Fatal at match end (3 of 30 fighter-carrying endings in the kit logs, v0.7.1 included).
+     * So, on the GAME THREAD, BEFORE the switch comes off, ONCE: every fighter-wing record still leaderless leaves the
+     * deployed set by identity ({@link DepartedBodyReleaseLane}'s verb, never {@code removeDeployed}: no fleet strength
+     * or control group moves); a record with members has its leader filled by the same {@code getLeader()} read
+     * (vanilla's lazy fill; the field stays non-null after) and is kept. Both sides: the pass reads the FIGHTER's
+     * owner's set. Fail-soft: a Throwable is logged and the teardown goes on. The watchdog teardowns (off the game
+     * thread) never call this, and their cover differs: the hold watchdog fires only with no session, so no record
+     * exists yet; a writer-watchdog teardown on a game thread that STALLED AND RESUMES is covered only by the stream-end
+     * seam of the first resumed frame (the net loop's {@code finally} sets the stream-ended flag; the plugin runs after
+     * that frame's bay advance and before the next frame's AI loop). Residual, unflown: a reader that has not exited by
+     * that frame.
+     */
+    void sweepLeaderlessBeforeBayUnlock(String where) {
+        if (!APPLY || bayUnlocked) {
+            return;
+        }
+        bayUnlocked = true;
+        try {
+            int[] n = EngineReach.sweepLeaderless();
+            PilotWatchLog.info("predict fighter-hud: bay-unlock sweep [" + where + "] removed=" + n[0] + " kept=" + n[1]);
+        } catch (Throwable t) {
+            PilotWatchLog.error("predict fighter-hud: bay-unlock sweep FAILED [" + where + "]", t);
+        }
     }
 
     /** Reap-site relay ({@code FoeStateLaneCoordinator.reapFlaggedRemotes}, BEFORE {@code re.ship=null}):
@@ -393,6 +429,34 @@ final class FighterWingHudLane implements OwnCarrierDrones.Roster {
             wing.setSourceShip(carrier);
             wing.setSourceBay(bay);
             return wing;
+        }
+
+        /** {@link FighterWingHudLane#sweepLeaderlessBeforeBayUnlock}'s engine half: {removed, kept} fighter-wing records
+         *  over both sides' LIVE deployed sets (the set {@link DepartedBodyReleaseLane} already edits by identity). */
+        static int[] sweepLeaderless() {
+            int[] n = new int[2];
+            for (int side = 0; side <= 1; side++) {
+                CombatFleetManager mgr = CombatEngine.getInstance().getFleetManager(side);
+                if (mgr == null) {
+                    continue;
+                }
+                java.util.function.Predicate<Object> leaderless = d -> {
+                    // API-typed on purpose: a `var` here types getLeader() on the engine's own class, one more engine
+                    // name for the Linux map to carry; DepartedBodyReleaseLane's form.
+                    FighterWingAPI wing = d instanceof CombatFleetManager.O0 ? ((CombatFleetManager.O0) d).getWingIfFighter() : null;
+                    if (wing == null) {
+                        return false;
+                    }
+                    if (wing.getLeader() != null) {
+                        n[1]++;
+                        return false;
+                    }
+                    n[0]++;
+                    return true;
+                };
+                mgr.getDeployed().removeIf(leaderless);
+            }
+            return n;
         }
 
         /** A held label is live while it still hangs off its panel: the wing panel re-mints its

@@ -64,6 +64,8 @@ public final class WireKnobState {
                 return "CC_MATCH_TERRAIN_LEVEL";
             case ASTEROIDS: //
                 return "CC_MATCH_ASTEROIDS";
+            case DEPARTED_BODY_RELEASE: //
+                return "CC_PREDICT_DEPARTED_BODY_RELEASE";
             default:
                 throw new IllegalStateException("unregistered wire knob " + knob);
         }
@@ -80,6 +82,8 @@ public final class WireKnobState {
                 return "match.terrainLevel";
             case ASTEROIDS: //
                 return "match.asteroids";
+            case DEPARTED_BODY_RELEASE: //
+                return "predict.departedBodyRelease";
             default:
                 throw new IllegalStateException("unregistered wire knob " + knob);
         }

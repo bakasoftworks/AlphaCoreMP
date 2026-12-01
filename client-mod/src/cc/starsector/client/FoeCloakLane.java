@@ -89,7 +89,7 @@ final class FoeCloakLane {
     }
 
     /** Fresh keyframes whose differing tier
-     *  state the twin HELD inside {@link CloakRepairLaw#LAG_WINDOW_TICKS} — the wire behind the
+     *  state the twin HELD inside {@link CloakRepairLaw#lagWindowTicks()} — the wire behind the
      *  local engine across a tier boundary, the rewind SKIPPED ({@link CloakRepairLaw#repairDue}).
      *  Export token (main wires it beside {@code predict_foe_cloak_seeds}):
      *  {@code predict_foe_cloak_kf_repair_lag_skips}. */
@@ -293,7 +293,7 @@ final class FoeCloakLane {
                 cloakKfRepairLagSkips++;
                 plugin.foeCloakLane.log("predict v10 foe-cloak SKIP kf-lag @tick=" + simTick
                         + " entity=" + pose.entityId() + " authState=" + auth
-                        + " localState=" + cloak.getState() + " window=" + CloakRepairLaw.LAG_WINDOW_TICKS);
+                        + " localState=" + cloak.getState() + " window=" + CloakRepairLaw.lagWindowTicks());
             }
             int action = cloakAction(tierFresh, repairDue, tierUsable, heldOn,
                     bitCarried, bit, priorBit, localOn);

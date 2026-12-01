@@ -108,8 +108,16 @@ final class CommandTransferLane {
     static final long SWAP_FORCE_MILLIS = 5000L;
     /** Trigger sent, neither BEGIN nor DENY back ⇒ fail-closed retarget home (see class doc). */
     static final long BEGIN_ACK_MILLIS = 4000L;
-    /** Frames to hunt the local vanilla pod after an own BEGIN before observer mode (~2 s). */
+    /** Render-frame bound of two retries: the own-BEGIN pod hunt's FRAME arm ({@link #adoptLocalPod} enters
+     *  observer mode past it) and, doubled, the strand exit's pose-absent / own-mint retries. The strand exit stays
+     *  on frames: it keeps the transit up, which holds the pilot capture neutral, so a time bound would lengthen
+     *  that hold on a fast client (240 frames = 0.44 s at 540 fps). */
     static final int POD_SEARCH_FRAME_BUDGET = 120;
+    /** The own-BEGIN pod hunt's TIME arm, seconds of engine
+     *  frame time since the hunt's first call ({@link #podHuntDelta}). The hunt ends at the FIRST of this or the
+     *  frame arm, so it never lengthens: 60 fps trips on call 121 either way, 30 fps after 2.0 s (was 4 s), 540 fps
+     *  on call 121 (0.22 s, as before). */
+    static final double POD_SEARCH_SEC = 2.0;
     /** W3-FIX stuck-B watchdog dwell — >> the 3.0 s landing anim + the 4 s ack window. */
     static final long STUCK_DWELL_MILLIS = 8000L;
 
@@ -210,6 +218,12 @@ final class CommandTransferLane {
     private boolean returning;
     private boolean landingPollNoted; // The once-per-transit "TO == own, not source" line
     private int podSearchFrames;
+    /** The pod hunt's TIME arm = the summed
+     *  {@link #podHuntDelta} of every hunt call after the first (the time since the hunt began; the first call's
+     *  delta is the frame before it). {@code podSearchFrames} keeps counting and printing beside it; all three reset
+     *  together. */
+    private double podSearchSec;
+    private boolean podSearchClockStarted;
 
     // ---- remote seats ----
     /** Seat ids whose pod is FLYING (remote BEGIN applied, no COMMIT / strand yet): the W3-P
@@ -255,6 +269,10 @@ final class CommandTransferLane {
             new java.util.IdentityHashMap<ClientCommandTransfer, long[]>();
     /** The park clocks' monotonic ms (nanoTime-based; any sign); package-private and settable so a row drives it. */
     java.util.function.LongSupplier ageClock = () -> System.nanoTime() / 1_000_000L;
+    /** The pod hunt's per-call frame delta in seconds = the
+     *  engine's own getElapsedInLastFrame (0 with no engine; the plugin's advance returns on pause before the hunt
+     *  runs, so it never ticks while paused); package-private and settable so a row drives it. */
+    java.util.function.DoubleSupplier podHuntDelta = this::engineFrameDelta;
     /** The per-round bound meters (cleared by
      *  {@link #resetRound} after its totals row prints them). Remote edges refused at the
      *  {@link #staged} occupancy cap ({@link RosterAppendLane#MAX_ROUND_ENTITIES}), parked edges
@@ -928,6 +946,8 @@ final class CommandTransferLane {
         sourceReHomed = false;
         localPod = null;
         podSearchFrames = 0;
+        podSearchSec = 0d;
+        podSearchClockStarted = false;
         sourceHull = plugin.ownShip; // re-homed under F at adopt (or removed on a RESUME)
         sourceIsClaimPlaceholder = plugin.claimPending(); // rider 7: a rejoin mid-transfer (R8)
         landingPollNoted = false;
@@ -1309,6 +1329,10 @@ final class CommandTransferLane {
 
     private void adoptLocalPod() {
         podSearchFrames++;
+        if (podSearchClockStarted) {
+            podSearchSec += huntFrameDelta();
+        }
+        podSearchClockStarted = true;
         // Vanilla made OUR pod the player ship at trigger — the unambiguous read;
         // remote seats' pod REPLICAS are never the player ship (bank d disambiguation).
         ShipAPI player = plugin.engine != null ? plugin.engine.getPlayerShip() : null;
@@ -1319,14 +1343,40 @@ final class CommandTransferLane {
                     + " (seat " + podWireId + "); AI kept, pose pinned to the S row");
             return;
         }
-        if (podSearchFrames > POD_SEARCH_FRAME_BUDGET) {
+        if (podSearchFrames > POD_SEARCH_FRAME_BUDGET || podSearchSec >= POD_SEARCH_SEC) {
             observerMode = true; // late-join / no-local-pod own BEGIN
             observerMintPending = true; // pinPump mints the cc_pod own body from the S row
             switchOwnOntoPod(null);
             PilotWatchLog.info("cc-transfer own BEGIN with NO local pod after " + podSearchFrames
                     + " frames -> OBSERVER (cc_pod own body mints from the S row next snapshot;"
-                    + " COMMIT applies instantly)");
+                    + " COMMIT applies instantly) huntMs=" + Math.round(podSearchSec * 1000d));
+            // Lens tick-wave-b F1: below 60 fps the hunt trips on its TIME arm with this
+            // counter under the frame budget (61 at 30 fps), and runStrandExit counts the SAME counter to 2x the
+            // budget. Floor it at the frame arm's own trip value AFTER the log (the line above prints the real
+            // count), so a strand exit after an observer trip holds ownTransit exactly as many snapshots as it did
+            // before the time arm existed (never lengthen a hold on the player's input).
+            podSearchFrames = Math.max(podSearchFrames, POD_SEARCH_FRAME_BUDGET + 1);
         }
+    }
+
+    /** One hunt call's {@link #podHuntDelta} in seconds;
+     *  a NaN, infinite or non-positive delta adds nothing, and a throw adds nothing and announces once (the frame
+     *  arm still bounds the hunt). */
+    private double huntFrameDelta() {
+        double d;
+        try {
+            d = podHuntDelta.getAsDouble();
+        } catch (Throwable t) {
+            FallbackAnnounce.announceOnce("transfer-pod-hunt-delta", "pod hunt frame delta threw "
+                    + t.getClass().getSimpleName() + " -> this call adds no hunt time (the frame bound holds)");
+            return 0d;
+        }
+        return d > 0d && d < Double.POSITIVE_INFINITY ? d : 0d;
+    }
+
+    /** The default {@link #podHuntDelta}: the engine's own last-frame delta, 0 with no engine. */
+    private double engineFrameDelta() {
+        return plugin.engine != null ? plugin.engine.getElapsedInLastFrame() : 0d;
     }
 
     /**
@@ -2213,6 +2263,8 @@ final class CommandTransferLane {
         strandPending = false;
         rowlessParkStartMillis = 0L;
         podSearchFrames = 0;
+        podSearchSec = 0d;
+        podSearchClockStarted = false;
         pendingOwnCommit = null;
         grantedTargetWireId = 0;
         retargetAckPending = false;
@@ -2412,6 +2464,8 @@ final class CommandTransferLane {
         podWireId = 0;
         rowlessParkStartMillis = 0L;
         podSearchFrames = 0;
+        podSearchSec = 0d;
+        podSearchClockStarted = false;
         lastSentTargetWireId = 0;
         grantedTargetWireId = 0;
         retargetAckPending = false;

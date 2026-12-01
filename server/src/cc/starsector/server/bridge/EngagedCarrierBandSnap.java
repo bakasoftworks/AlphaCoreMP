@@ -1,30 +1,38 @@
 package cc.starsector.server.bridge;
 
+import cc.starsector.server.runtime.EngagedCarrierBandLaw;
+
 import java.lang.reflect.Method;
 import java.util.List;
 
 /**
  * D-ZEROFLUX FIX — the server-side pre-frame snap that keeps an ENGAGED
  * carrier's zero-flux boost at the server's fixed 60 Hz exactly as a high-fps vanilla client keeps
- * it.
+ * it. This class is the server's
+ * reflective APPLIER only: the band law, its constants and the client's post-step twin have ONE
+ * home, {@link EngagedCarrierBandLaw} (folded into the mod jar), so the two JVMs cannot drift.
  *
- * <p><b>Engine law (every frame for a ship
+ *
+ * <p><b>Engine law (every step for a ship
  * with launch bays whose fighters are NOT pulled back and that is not overloaded/venting):</b>
  * {@code B = ZERO_FLUX_LEVEL·0.01·max + dt·diss + min(100, 0.01·max)}; iff {@code curr < B}:
  * {@code curr < 0.95·B} ⇒ {@code increaseFlux(3·dt·diss)} (a POSITIVE add — resets the elite
- * boost timer) else {@code setCurrFlux(B ± 3·rand)} (resets nothing).
- * Then {@code D.advance} dissipates {@code dt·diss}. After an in-band snap the next frame reads
- * {@code B − dt·diss}, which is BELOW the add line iff {@code dt·diss > 0.05·B} — true at
- * dt = 1/60 for any dissipation ≳ 870 (Astral-class: diss ≈ 1000 ⇒ 16.7 > 14.5), false at the
- * owner's 540 fps (1.9). So the vanilla law is frame-rate dependent (threshold ≈ 70 fps) and the
- * server sits on the no-boost side: an add every ~3 ticks, the elite timer never reaches 1 s,
- * {@code isEngineBoostActive} stays false while the client (its own engine at render dt + the
- * same 1 s timer) shows the boost — the equal-flux / opposite-verdict signature.
+ * boost timer) else
+ * {@code setCurrFlux(B ± 3·rand)} (resets nothing). Then the flux tracker dissipates
+ * {@code dt·diss}. After an in-band snap the next step reads {@code B − dt·diss}, which is BELOW
+ * the add line iff {@code dt·diss > 0.05·B} — true at dt = 1/60 for any dissipation above about
+ * 860 on an Astral-class floor (the live all-skills seat: diss about 1170-1185 ⇒ about 19.6 > 14.6),
+ * false at 540 fps (about 2.2). So the vanilla law is step-size dependent (threshold =
+ * 19·diss / floor steps a second, about 82 on that seat) and the server sits on the no-boost side:
+ * an add on most ticks, the elite timer never reaches 1 s, {@code isEngineBoostActive} stays false
+ * while a high-fps client (its own engine at render dt + the same 1 s timer) shows the boost
+ * (the equal-flux / opposite-verdict signature).
  *
  * <p><b>The fix = the dt→0 limit of the same law, applied by the server before each engine
  * frame:</b> a carrier that the engine snapped into the band last frame and whose dissipation
- * pulled it under the add line ({@code curr ∈ [B − dt·diss − margin, 0.95·B)}) is lifted to
- * {@link #preSnapValue} (mid-band) so the engine takes its OWN snap branch — no positive add, the
+ * pulled it under the add line ({@code curr ∈ [B − dt·diss − margin, 0.95·B)},
+ * {@link EngagedCarrierBandLaw#needsPreSnap}) is lifted to {@link EngagedCarrierBandLaw#preSnapValue}
+ * (mid-band) so the engine takes its OWN snap branch — no positive add, the
  * timer accumulates, the boost returns 1 s after the last real add exactly as at high fps. A ship
  * ramping up from far below (a fresh engage at low flux, post-vent) is left to the engine's own
  * add ramp — vanilla's ~1 s boost dropout on engage is preserved; weapon fire / damage adds still
@@ -43,44 +51,11 @@ import java.util.List;
  * absorbs small deltas only; carriers do not phase in the standing roster).
  */
 final class EngagedCarrierBandSnap {
-    /** Engine constant: below this fraction of the band the engine ADDS flux (resets the timer). */
-    static final float ADD_LINE_FRACTION = 0.95f;
-    /** Pre-snap lands here (fraction of B): inside {@code [0.95·B, B)} with ±2.5 % of B to spare. */
-    static final float PRE_SNAP_FRACTION = 0.975f;
-    /** Lower bound slack under {@code B − dt·diss}: the engine's ±3 snap jitter + 1 unit float. */
-    static final float BAND_EXIT_MARGIN = 4f;
-    /** Vanilla default of {@code Helmsmanship.ZERO_FLUX_LEVEL} (public static, read reflectively). */
-    static final float DEFAULT_ZERO_FLUX_LEVEL = 1.0f;
-
     private static Api api;
     private static boolean disarmed;
     private static long preSnaps;
 
     private EngagedCarrierBandSnap() {
-    }
-
-    // ---------------------------------------------------------------- pure law (contract-tested)
-
-    /** The engine's band B for one frame — same float order as {@code Ship.advance}. */
-    static float engageBand(float maxFlux, float dissipation, float dt, float zeroFluxLevel) {
-        float band = zeroFluxLevel * 0.01f * maxFlux;
-        float step = dt * dissipation + Math.min(100.0f, 0.01f * maxFlux);
-        return band + step;
-    }
-
-    /**
-     * True iff the engine would ADD this frame ({@code curr < 0.95·B}) although the ship was
-     * inside the band before this frame's dissipation ({@code curr ≥ B − dt·diss − margin}) —
-     * the frame-rate artefact, and nothing else.
-     */
-    static boolean needsPreSnap(float curr, float band, float dissipationStep) {
-        return curr < ADD_LINE_FRACTION * band
-                && curr >= band - dissipationStep - BAND_EXIT_MARGIN;
-    }
-
-    /** The lifted value: mid-band, so the engine's own snap branch ({@code setCurrFlux}) runs. */
-    static float preSnapValue(float band) {
-        return PRE_SNAP_FRACTION * band;
     }
 
     // ---------------------------------------------------------------- per-tick applier
@@ -123,9 +98,9 @@ final class EngagedCarrierBandSnap {
                     continue;
                 }
                 float diss = ((Number) api.statGetModifiedValue.invoke(dissStat)).floatValue();
-                float band = engageBand(max, diss, dt, api.zeroFluxLevel);
-                if (needsPreSnap(curr, band, dt * diss)) {
-                    api.fluxSetCurrFlux.invoke(ft, Float.valueOf(preSnapValue(band)));
+                float band = EngagedCarrierBandLaw.engageBand(max, diss, dt, api.zeroFluxLevel);
+                if (EngagedCarrierBandLaw.needsPreSnap(curr, band, dt * diss)) {
+                    api.fluxSetCurrFlux.invoke(ft, Float.valueOf(EngagedCarrierBandLaw.preSnapValue(band)));
                     preSnaps++;
                 }
             }
@@ -164,7 +139,7 @@ final class EngagedCarrierBandSnap {
             fluxIsOverloadedOrVenting = fluxApi.getMethod("isOverloadedOrVenting");
             statsFluxDissipation = statsApi.getMethod("getFluxDissipation");
             statGetModifiedValue = statApi.getMethod("getModifiedValue");
-            float zfl = DEFAULT_ZERO_FLUX_LEVEL;
+            float zfl = EngagedCarrierBandLaw.DEFAULT_ZERO_FLUX_LEVEL;
             try {
                 // API-side public static (= 1.0F); a
                 // mod could rebind it, so read the live value — fail-soft to the vanilla default.
@@ -175,8 +150,9 @@ final class EngagedCarrierBandSnap {
             }
             zeroFluxLevel = zfl;
             System.out.println("cc-zf-band ARMED zeroFluxLevel=" + zeroFluxLevel
-                    + " addLine=" + ADD_LINE_FRACTION + " preSnap=" + PRE_SNAP_FRACTION
-                    + " exitMargin=" + BAND_EXIT_MARGIN);
+                    + " addLine=" + EngagedCarrierBandLaw.ADD_LINE_FRACTION
+                    + " preSnap=" + EngagedCarrierBandLaw.PRE_SNAP_FRACTION
+                    + " exitMargin=" + EngagedCarrierBandLaw.BAND_EXIT_MARGIN);
         }
     }
 }

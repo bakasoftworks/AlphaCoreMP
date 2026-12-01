@@ -172,6 +172,7 @@ public final class ClientPostureRegistry {
             new Knob("cc.predict.intentSource", null, KnobClass.INSTRUMENT),
             new Knob("cc.predict.stallRead", null, KnobClass.INSTRUMENT),
             new Knob("cc.predict.stallWrite", null, KnobClass.INSTRUMENT),
+            new Knob("cc.predict.tickRecord", null, KnobClass.INSTRUMENT), // the tick recorder's off|auto|on
             new Knob("cc.predict.smProbePath", "CC_PREDICT_SM_PROBE_PATH", KnobClass.INSTRUMENT),
             new Knob("cc.mtrack.every", "CC_MTRACK_EVERY", KnobClass.INSTRUMENT),
             new Knob("cc.mtrack.predict", "CC_MTRACK_PREDICT", KnobClass.INSTRUMENT),

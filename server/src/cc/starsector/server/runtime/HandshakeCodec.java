@@ -141,11 +141,15 @@ public final class HandshakeCodec {
      * game version (every version-20 kit) bounces {@code kit_outdated} at HELLO whether or not the door
      * fingerprint is armed — its well-formed F1 (flag set frozen at {@code 0x3F}) earns the version-20-SHAPED
      * {@code kit_outdated} ({@link WelcomePayload#encodeRejectedKitOutdatedV20}).
+     * v22: the version-21 bytes unchanged; the bump gates wire knob 7, which a version-21 kit's posture reader refuses
+     * as an unknown id, so every version-21 kit bounces {@code kit_outdated} at HELLO whether or not the door
+     * fingerprint is armed — its well-formed F1 (flag set frozen at {@code 0x3F}) earns the version-21-SHAPED
+     * {@code kit_outdated} ({@link WelcomePayload#encodeRejectedKitOutdatedV21}).
      * A bump (always with {@link Handshake13#VERSION}, the byte heading every frozen hs-13 message)
      * re-mints the {@code Handshake13KatRows} K0..K7 goldens in the SAME commit (two temporary hex-print
      * passes, never committed); the 15 and 16 bumps both went red on it.
-     * v21 admit / v20..v1 bounce / garbage silent. */
-    public static final int HANDSHAKE_VERSION = 21;
+     * v22 admit / v21..v1 bounce / garbage silent. */
+    public static final int HANDSHAKE_VERSION = 22;
     /** HELLO v12 cookie tail cap (the door's {@code DoorCookie.BYTES} is 17; the cap leaves room
      * for a future shape without another bump). A longer tail REJECTS at decode, fail-closed. */
     public static final int HELLO_COOKIE_MAX_BYTES = 32;
@@ -873,6 +877,21 @@ public final class HandshakeCodec {
         public static byte[] encodeRejectedKitOutdatedV20(long nonceEcho, int startingRoundId,
                 int tickRate, long serverLife) {
             return frame(20, WELCOME_REJECTED, nonceEcho, 0L, startingRoundId,
+                    DoorRejectReasons.KIT_OUTDATED, 0L, tickRate, 0, serverLife,
+                    CUSTOM_TIER_STANDARD, 4, CUSTOM_S_MOD_CAP_ENGINE, 0);
+        }
+
+        /**
+         * The v21-SHAPED {@code kit_outdated} bounce: version byte <b>21</b>, the same REJECTED
+         * layout and values as {@link #encodeRejectedKitOutdatedV20} (a kit reads only a REJECT headed
+         * by its OWN version byte). A version-21 kit — the v0.7.0 and v0.7.1 joiner kits — at a version-22
+         * door reads "kit outdated", door fingerprint armed or not, before it can meet wire knob 7, which
+         * its posture reader refuses as an unknown id. 57 B payload: never larger than the 123 B F1 it
+         * answers.
+         */
+        public static byte[] encodeRejectedKitOutdatedV21(long nonceEcho, int startingRoundId,
+                int tickRate, long serverLife) {
+            return frame(21, WELCOME_REJECTED, nonceEcho, 0L, startingRoundId,
                     DoorRejectReasons.KIT_OUTDATED, 0L, tickRate, 0, serverLife,
                     CUSTOM_TIER_STANDARD, 4, CUSTOM_S_MOD_CAP_ENGINE, 0);
         }

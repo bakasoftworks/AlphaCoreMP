@@ -78,11 +78,16 @@ public final class Handshake13 {
      *
      * The move between two 0.98.5a release candidates (RC4 to RC7) kept 21: no version-21 kit for the older candidate
      * was published, and only an armed door fingerprint tells two candidates' kits apart.
+     * 22 = the version-21 bytes unchanged (no new F1 bit; {@link #FLAGS_DEFINED} stays {@code 0x3F}); the bump gates
+     * wire knob 7: the server always encodes the whole knob census and a version-21 kit's posture reader refuses an
+     * unknown knob id (its net loop ends), so a version-21 kit never opens at this door: its F1 meets the
+     * {@code HandshakeBounceLadder} v21 rung and reads {@code kit_outdated} at HELLO whether or not the door
+     * fingerprint is armed.
      * A bump re-mints the {@code Handshake13KatRows} K0..K7 goldens in the SAME commit (two temporary hex-print
      * passes, never committed): the byte heads every frozen message, so the 15 and 16 bumps both went red on it.
      *
      */
-    public static final int VERSION = 21;
+    public static final int VERSION = 22;
     /** The highest lawful {@code team} byte; a sealed 3..255 opens as {@code bodyOk == false}. */
     public static final int TEAM_MAX = 2;
     /** The sealed F2 body's trailing pilot keymap: one byte per {@link PilotIntentFrame#CONTROL_KEY_NAMES} entry. */

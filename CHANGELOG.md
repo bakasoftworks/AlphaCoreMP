@@ -2,6 +2,17 @@
 
 What changed in each AlphaCoreMP release, newest first. The downloads ride each release on its GitHub release page.
 
+## 0.7.3 - 2026-11-30
+
+- Burn Drive and rams: a ram no longer cuts a burn short on the server. When the server flames out your engines, your screen now does too, and a burn that was charging carries on.
+- Orion Device and phase cloak: your own ship is no longer pulled back just after a burst the server started a moment before your screen did, and your game waits about one round trip before correcting your cloak, so it no longer flips back and forth.
+- Carriers: your own carrier keeps its zero-flux speed boost on your screen while its fighters fight, as on the server, and a vent no longer re-triggers.
+- Carriers: the game no longer stops with a fatal error when a match ends while you fly a carrier (0.7.1 could do this too).
+- Servers set to a tick rate other than 60, and fast screens: the player's own timings now count in seconds, not ticks or frames, so systems and cloaks behave as they do at 60.
+- Memory: the player's game now frees ships, fighters and wrecks that leave the battle during the round, about a minute after they go, as the server does since 0.7.2. In a test carrier duel it held 66 ships in memory after a round change, down from 109; growth over hours has not been re-measured.
+- Hosts: when an automatic restart is refused (too little disk space with `record=full`, or too many failed starts), the ops GUI now says why even after the server had been running; 0.7.2 showed only SERVER GONE there, despite its notes.
+- Hosts and players update together: the 0.7.1 kit (also the 0.7.2 kit) cannot join a 0.7.3 server and is told it is outdated, and a 0.7.3 kit cannot join a 0.7.2 server.
+
 ## 0.7.2 - 2026-11-27
 
 - Server memory: ships, fighters and wrecks that leave the battle are now freed during the round, not at its end. In a heavy wave battle the server's memory grew about 30 MiB an hour, measured, down from about 290. The player's game does not have this fix yet.

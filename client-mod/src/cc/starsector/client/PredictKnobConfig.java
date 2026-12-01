@@ -62,8 +62,50 @@ final class PredictKnobConfig {
      */
     static final boolean STEP_REBASE_ENABLED = !"false".equals(System.getProperty("cc.predict.stepRebase"));
     static final float STEP_REBASE_THRESHOLD = 5f; // u/s per sim tick on the AUTHORITATIVE velocity
-    /** Per-event log cap (contacts measured rare — 17 frames >5 in a full WATCH; this only guards a misfire flood). */
+    /** Per-event log cap (contacts measured rare — 17 frames >5 in a full WATCH; this only guards a misfire flood).
+     *  A debug watch lifts it to whole-flight capture: the live cap is {@link #stepRebaseLogMax()}. */
     static final int STEP_REBASE_LOG_MAX = 50;
+    /**
+     *
+     * The live STEP-16 row cap, landed and SUPPRESSED rows alike: the shipped {@link #STEP_REBASE_LOG_MAX}, or the
+     * debug-watch lift ({@link PilotWatchLog#debugWatchShotLogLift}, set only by the WELCOME FLAG_CLIENT_DEBUG bit:
+     * server-settable, never kit-baked) when larger. Bit off = 50 (casual play unchanged); under the bit = 200,000.
+     */
+    static int stepRebaseLogMax() {
+        int lifted = PilotWatchLog.debugWatchShotLogLift();
+        return lifted > STEP_REBASE_LOG_MAX ? lifted : STEP_REBASE_LOG_MAX;
+    }
+    /**
+     * Bin edges of the STEP-16 authStep histograms, u/s per sim tick (the rows' unit): bin i = [E[i], E[i+1]), the
+     * last open-ended. E[0] = the detector threshold, so every event lands in a bin; the edges recover the 5-7 and
+     * 5-10 shares and the (5, 5.5) band the rows' integer authStep rounding hides. Never written after class init.
+     * Reader = the symptom-census tool, which mirrors these edges and raises on a bin-count mismatch.
+     *Delete with the STEP-16
+     * detector.
+     */
+    static final float[] STEP16_AUTHSTEP_BIN_EDGES = {STEP_REBASE_THRESHOLD, 5.5f, 6f, 7f, 8f, 10f, 15f, 20f, 40f, 80f};
+
+    /** The histogram bin of one STEP-16 authStep (u/s per sim tick): an index in [0, edges - 1]; a value below
+     *  E[0] or NaN (the detector's {@code perTick > threshold} gate excludes both) counts in bin 0, +Inf in the last. */
+    static int step16AuthStepBin(float perTick) {
+        int bin = 0;
+        while (bin + 1 < STEP16_AUTHSTEP_BIN_EDGES.length && perTick >= STEP16_AUTHSTEP_BIN_EDGES[bin + 1]) {
+            bin++;
+        }
+        return bin;
+    }
+
+    /** One histogram as a single log token value: the counts slash-joined in bin order, no spaces ({@code 3/0/1}). */
+    static String joinStep16Hist(int[] hist) {
+        StringBuilder sb = new StringBuilder(hist.length * 3);
+        for (int i = 0; i < hist.length; i++) {
+            if (i > 0) {
+                sb.append('/');
+            }
+            sb.append(hist[i]);
+        }
+        return sb.toString();
+    }
     /**
      * The own-system BURST-WINDOW EXEMPTION
      * (measured on a recorded run; law + full rationale: {@link BurstWindowLaw}). Kill switch
@@ -102,8 +144,9 @@ final class PredictKnobConfig {
      * position glide runs RATE-CAPPED ({@code OwnVelReconcileLaw#cappedGlideAlpha};
      * an earlier revision had extended the cap to ALL frames against the burst-end haul-back —
      * withdrawn to engaged-only, the felt cost outweighed it). Engage
-     * counting waits on the fly-in ARM latch, as later re-cut (THREE consecutive
-     * converged fresh frames — the single witness armed at the spawn instant).
+     * counting waits on the fly-in ARM latch, as later re-cut (three SIXTIETHS of consecutive
+     * converged fresh frames, {@code OwnVelReconcileLaw.ARM_SIXTIETHS}: 3 frames at 60 Hz, 6 at 120 Hz — the single
+     * witness armed at the spawn instant).
      * The 300-su hatch stays armed as last resort.
      */
     static final String OWN_VELRECON_MODE = PredictLane.parseMode(
@@ -209,8 +252,10 @@ final class PredictKnobConfig {
      * {@code apply}: additionally drive the carried per-engine disabled bits through the REAL
      * local mechanism — engine i server-disabled && !local.isDisabled() ⇒ {@code disable(perm)};
      * server-clear && local.isDisabled() && !local.isPermanentlyDisabled() ⇒ {@code repair()} —
-     * and let the local controller DERIVE flameout/recovery itself (NO {@code forceFlameout}:
-     * one-shot, recovery would not track). {@code off}: pre-v6 behavior.
+     * and let the local controller DERIVE flameout/recovery itself: a replica never gets
+     * {@code forceFlameout} (one-shot, recovery would not track). The one exception is
+     * the OWN ship's flameout START on the wire code's running-to-out edge, one engine call an edge,
+     * the end still riding these bits ({@link OwnFlameoutMirrorLaw}). {@code off}: pre-v6 behavior.
      * Invalid values THROW at class load (once silently tolerated — the one
      * knob that predated the knobs.md THROW discipline).
      */
@@ -523,11 +568,13 @@ final class PredictKnobConfig {
      * {@code phase_cloak_speed}/{@code _accel} modifier); the 0.98a-RC8 law
      * {@code mod * effectLevel} was the near-zero (×0.0116) speed crush. {@code meter}: the
      * pre-existing agree/disagree rider only (pre-build byte-for-byte). {@code apply}: when the ON-ness disagreement
-     * persists {@link #OWN_CLOAK_FORCE_PATIENCE_FRAMES} consecutive fresh frames (a genuine
-     * player press leads authority by ~RTT and reconverges well inside the window — never
-     * fought), {@code forceState} the own cloak to the authoritative state+progress, the
-     * {@code repairFoeCloakFromKeyframe} verb on the own body. Conditionality-safe: mirrors the wire truth,
-     * never assumes a hull lacks its cloak. Phase-ON forces additionally require the carried
+     * outlasts the force patience, {@code forceState} the own cloak to the authoritative state+progress, the
+     * {@code repairFoeCloakFromKeyframe} verb on the own body. That
+     * patience is a TIME sized from the round trip by {@link OwnCloakPatienceLaw}
+     * ({@code clamp(1.25 x RTT + 200 ms, 250 ms, 2500 ms)} over at least 3 consecutive disagreeing fresh
+     * snapshots; an unmeasured link waits the 2500 ms cap), so a genuine player press, which leads
+     * authority by about the round trip, reconverges inside it at any serve cadence and is never fought.
+     * Conditionality-safe: mirrors the wire truth, never assumes a hull lacks its cloak. Phase-ON forces additionally require the carried
      * {@code isPhasedBit} (the foe-lane at-cap gate).
      */
     static final String OWN_CLOAK_MODE = PredictLane.parseMode(
@@ -542,9 +589,6 @@ final class PredictKnobConfig {
     static final String OWN_DRONE_FACING_MODE = PredictLane.parseMode(
             "cc.predict.ownDroneFacing", System.getProperty("cc.predict.ownDroneFacing", "apply"));
     static final boolean OWN_CLOAK_APPLY = "apply".equals(OWN_CLOAK_MODE);
-    /** Fresh-frame persistence before an own-cloak force (≫RTT at any live snapshot cadence,
-     *  ≪ the seconds-scale felt defect). */
-    static final int OWN_CLOAK_FORCE_PATIENCE_FRAMES = 30;
     static final int OWN_CLOAK_FORCE_LOG_MAX = 20;
     /**
      * Overload base duration handed to {@code beginOverloadWithTotalBaseDuration} by BOTH slave

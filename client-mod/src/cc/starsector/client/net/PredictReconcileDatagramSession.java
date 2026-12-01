@@ -1,6 +1,8 @@
 package cc.starsector.client.net;
 
 import cc.starsector.client.FallbackAnnounce;
+import cc.starsector.client.InputEchoClock;
+import cc.starsector.client.TickRecordPort;
 import cc.starsector.client.voice.VoiceClient;
 import cc.starsector.server.runtime.DatagramFrameCodec;
 import cc.starsector.server.runtime.DatagramReliability;
@@ -439,6 +441,15 @@ public final class PredictReconcileDatagramSession implements PredictSession {
     /** Envelope roundId of the datagram being fed to the core — reader thread only, valid inside
      * the synchronous delivery callbacks (round-barrier gating; the core is roundId-blind). */
     private int readerRoundId;
+    /** The tick-record feed state. The generation moves with each
+     *  core mint (a re-admit restarts the UP seq at 1, so nothing pairs across it); lastUpSeq crosses to
+     *  the render thread's frame sample; the UP frame is the sendIntent caller's own; the SNAP hi +
+     *  arrival stash is the reader's, valid inside the delivery callbacks like readerRoundId. */
+    private volatile long recordGeneration;
+    private volatile long lastUpSeq;
+    private long upFrameIndex;
+    private long readerSnapHi;
+    private long readerSnapNanos;
 
     // ---- counters (volatile: reader-thread written; plain int: consumer/writer thread, the
     // TCP session's discipline) ----
@@ -1991,7 +2002,12 @@ public final class PredictReconcileDatagramSession implements PredictSession {
                 activeTubeOrdinal,
                 keyCodes, mouseButtons, controlKeys);
         byte[] bytes = PilotIntentWireCodec.encodeFrame(intent);
-        reliability.snapSend(bytes, nowMillis()); // UP = latest-wins SNAP; conflation is the contract
+        long upSeq = reliability.snapSend(bytes, nowMillis()); // UP = latest-wins SNAP; conflation is the contract
+        lastUpSeq = upSeq;
+        InputEchoClock echo = TickRecordPort.clock; // the send ring; the generation read AFTER the core's send
+        if (echo != null) {
+            echo.recordSend(recordGeneration, upSeq, System.nanoTime(), upFrameIndex);
+        }
         framesSent++;
     }
 
@@ -2346,6 +2362,26 @@ public final class PredictReconcileDatagramSession implements PredictSession {
     @Override
     public long reAdmits() {
         return reAdmits;
+    }
+
+    @Override
+    public long tickRecordGeneration() {
+        return recordGeneration;
+    }
+
+    @Override
+    public int tickRecordRound() {
+        return currentRoundId;
+    }
+
+    @Override
+    public long lastUpSeq() {
+        return lastUpSeq;
+    }
+
+    @Override
+    public void handOffUpFrame(long frameIndex) {
+        upFrameIndex = frameIndex;
     }
 
     /** The admission generation of the CTRL payload being routed
@@ -2735,6 +2771,8 @@ public final class PredictReconcileDatagramSession implements PredictSession {
                 // Stash the envelope roundId for the synchronous delivery callbacks (
                 // the core is roundId-blind; callbacks run on this thread inside onDatagram).
                 readerRoundId = frame.roundId();
+                readerSnapHi = frame.snapHiSeen(); // the tick ring's hi + receive-return stamp, for the SNAP callbacks
+                readerSnapNanos = returned;
                 reliability.onDatagram(channel, frame.seq(), frame.ctrlAck(), frame.ctrlAckBits(),
                         frame.snapHiSeen(), nowMillis(),
                         frame.payload().length == 0 ? null : frame.payload());
@@ -3192,6 +3230,10 @@ public final class PredictReconcileDatagramSession implements PredictSession {
                     broken));
             return;
         }
+        InputEchoClock echo = TickRecordPort.clock; // the tick ring: one volatile read + atomic stores
+        if (echo != null) {
+            echo.recordSnap(recordGeneration, frameRound, tick, readerSnapHi, readerSnapNanos);
+        }
         synchronized (lock) {
             if (freshness.deliverConflatedLocked(frameRound, currentRoundId, raw, tick)) {
                 lock.notifyAll();
@@ -3220,6 +3262,10 @@ public final class PredictReconcileDatagramSession implements PredictSession {
             failReader(new IOException("predict datagram SNAP payload corrupt: " + broken,
                     broken));
             return;
+        }
+        InputEchoClock echo = TickRecordPort.clock; // the tick ring: one volatile read + atomic stores
+        if (echo != null) {
+            echo.recordSnap(recordGeneration, frameRound, tick, readerSnapHi, readerSnapNanos);
         }
         synchronized (lock) {
             if (freshness.deliverStaleLocked(frameRound, currentRoundId, raw, tick)) {
@@ -3643,6 +3689,7 @@ public final class PredictReconcileDatagramSession implements PredictSession {
      * constructor; {@link #adoptWelcomeLocked}), so outside that race nothing changes.
      * */
     private DatagramReliability newReliabilityCore() {
+        recordGeneration = TickRecordPort.nextGeneration(); // before the core's publish: one per core
         final long mintedFor = sessionId;
         DatagramReliability.Sink sink = emission -> emitFromCore(emission, mintedFor);
         return freshness.staleFold()

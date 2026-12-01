@@ -15,21 +15,22 @@ import java.util.Locale;
  *
  * <p>Wire shape (schema 2): one {@code (u8 id, u8 value)} slot per knob inside a fixed
  * {@link #KNOB_SLOTS}-slot buffer; ids are 1-based ({@code 0} = never valid, the padding byte),
- * values are indexes into {@link #choices()}. Every violation is fail-closed at decode (unknown
- * id, value past the table, duplicate or unsorted ids, non-zero padding past {@code knobCount}).
- * The server ALWAYS encodes the whole census (no deviation bitset — six rows today; an earlier
+ * values are indexes into {@link #choices()}. Every violation is fail-closed at decode (value past
+ * the table, duplicate or unsorted ids, non-zero padding past {@code knobCount}; an unknown id too on
+ * the SERVER, while the kit's reader skips and counts one since handshake 22).
+ * The server ALWAYS encodes the whole census (no deviation bitset — seven rows today; an earlier
  * design critique's "only knobs that genuinely vary" holds by the census being this small), so a block
- * is the complete server-chosen set and the client holder needs no absent-knob semantics.
+ * is the complete set its server knows. Absent = a row newer than that server: the client holder keeps
+ * its value ({@link #DEPARTED_BODY_RELEASE} = on).
  *
  * <p>Adding a knob = ONE enum row here (ids strictly ascending, never reused) + its client
  * consumer + a {@code /knob} verb choice — or, for a DERIVED row ({@link #isDerived()}), the one
  * serve call that sets it ({@code WireKnobState.setDerived}): a derived row has no config key and
  * the verb only reads it. The frame width is pinned by {@link #KNOB_SLOTS}; a new
- * row does not re-version the schema, but it IS a kit re-roll: the client reader refuses unknown
- * ids ({@code ClientPostureBlockReader.knobPairsError}'s {@code WireKnob.byId(id)} null check
- * — the refusal {@code "unknown knob id"}),
- * and the armed door's fingerprint gate is what
- * protects old kits.
+ * row does not re-version the schema. A kit at handshake 22 or later SKIPS a row it does not know
+ * ({@code ClientPostureBlockReader.knobPairsError}, counted in {@code unknownKnobIdsSkipped()})
+ * and its holder keeps its own default; every handshake-21 kit REFUSED one
+ * ({@code "unknown knob id"}: its net loop ended), which is why knob 7 rode the 21 to 22 bump.
  *
  *
  *
@@ -105,7 +106,20 @@ public enum WireKnob {
      * by the serve from the resolved {@code net.downEveryTicks} ({@link #tickWireValue}), never by
      * config or {@code /knob} (the verb reads it only). The key is a log / dump label, not a config key.
      */
-    SNAP_STRIDE_TICKS(6, "cc.server.snapStrideWireTicks", "snapstride", tickWords(), 0, true);
+    SNAP_STRIDE_TICKS(6, "cc.server.snapStrideWireTicks", "snapstride", tickWords(), 0, true),
+
+    /**
+     * The departed-body release switch. WHY: the kit
+     * frees the ships and fighters that left play (read departed at two passes in a row) from the
+     * engine's all-ever list and from its own caches during the round. The wire contract for the
+     * client holder ({@code ClientWireKnobs}): {@code on} (the default) = release each departed
+     * body, {@code off} = keep every body for the session. One kit flies both, so the off / on
+     * proof needs no kit re-roll; a server-settable match behaviour, flipped mid-flight
+     * through the admin verb. Value domain: the choice index {@code 0..1} ({@code 0} = off,
+     * {@code 1} = on). Absent = on: a pre-knob-7 server's block has no row 7 and the client's admit
+     * reset holds ON, so such a server cannot switch it off.
+     */
+    DEPARTED_BODY_RELEASE(7, "cc.predict.departedBodyRelease", "bodyrelease", new String[] {"off", "on"}, 1);
 
     /** Fixed slot count of the schema-2 knob buffer — 2 bytes per slot (id, value). */
     public static final int KNOB_SLOTS = 8;

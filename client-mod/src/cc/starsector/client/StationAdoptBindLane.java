@@ -74,11 +74,14 @@ import java.util.Set;
 final class StationAdoptBindLane {
 
     /**
-     * How many drive frames a cluster may WAIT for its local children / the authority's module
-     * rows before the wait expires and logs. A wait is never a latch: an incomplete picture is
-     * "not yet", not a contract break (~10 s at 60 fps).
+     * How long a cluster may WAIT for its local children / the
+     * authority's module rows before the wait expires and logs, in seconds of the engine's frame time summed over
+     * the counted drive frames ({@link #frameSec}): 10 s at any frame rate (600 frames at 60 fps, ~5400 at 540 fps,
+     * 300 at 30 fps). A wait is never a latch: an incomplete picture is "not yet", not a contract break.
      */
-    private static final int MODULE_WAIT_FRAMES = 600;
+    private static final double MODULE_WAIT_SEC = 10.0;
+    /** This drive frame's engine delta in seconds, read once per {@link #maintain} ({@link #readFrameSec}). */
+    private double frameSec;
 
     private final PredictReconcileCombatPlugin plugin;
 
@@ -297,6 +300,7 @@ final class StationAdoptBindLane {
         if (refused || acceptedRows.isEmpty() || snapshot == null || plugin.engine == null) {
             return;
         }
+        frameSec = readFrameSec();
         for (Map.Entry<Long, String> row : acceptedRows.entrySet()) {
             Cluster cluster = clusters.get(row.getKey());
             if (cluster == null) {
@@ -311,6 +315,20 @@ final class StationAdoptBindLane {
                 // (inert + no binding) instead of retrying an unknown state every frame.
                 latch(cluster, "drive threw: " + t);
             }
+        }
+    }
+
+    /** The engine's own frame delta in seconds (the plugin's
+     *  advance returns on pause before this runs, so it never ticks while paused); a NaN, infinite or non-positive
+     *  delta reads 0, and a throw reads 0 and announces once. */
+    private double readFrameSec() {
+        try {
+            float d = plugin.engine.getElapsedInLastFrame();
+            return d > 0f && d < Float.POSITIVE_INFINITY ? d : 0d;
+        } catch (Throwable t) {
+            FallbackAnnounce.announceOnce("station-wait-frame-delta", "station wait frame delta threw "
+                    + t.getClass().getSimpleName() + " -> this frame adds no wait time");
+            return 0d;
         }
     }
 
@@ -395,7 +413,12 @@ final class StationAdoptBindLane {
             // failure the mission-side INFO skip cannot see. maintain() only runs with a live
             // snapshot, so these are FED frames without the base id — after the standard wait
             // that is "the server never fielded the fortress", not a pre-feed hold.
-            if (!cluster.noPoseLogged && ++cluster.poseWaitFrames >= MODULE_WAIT_FRAMES) {
+            // A counted fed frame adds its frame time; trips on TIME.
+            if (!cluster.noPoseLogged) {
+                cluster.poseWaitFrames++;
+                cluster.poseWaitSec += frameSec;
+            }
+            if (!cluster.noPoseLogged && cluster.poseWaitSec >= MODULE_WAIT_SEC) {
                 cluster.noPoseLogged = true;
                 PilotWatchLog.error("predict station_bind: ACCEPTED station row id="
                         + cluster.baseId + " variant=" + cluster.variantId + " has NO wire pose"
@@ -427,7 +450,11 @@ final class StationAdoptBindLane {
             return;
         }
         if (body == null) {
-            if (!cluster.noLocalBodyLogged && ++cluster.waitFrames >= MODULE_WAIT_FRAMES) {
+            if (!cluster.noLocalBodyLogged) { // counted like the pose wait above; trips on TIME
+                cluster.waitFrames++;
+                cluster.waitSec += frameSec;
+            }
+            if (!cluster.noLocalBodyLogged && cluster.waitSec >= MODULE_WAIT_SEC) {
                 cluster.noLocalBodyLogged = true;
                 PilotWatchLog.info("predict station_bind: base id=" + cluster.baseId + " is LIVE on"
                         + " the wire but no unclaimed local station body of variant "
@@ -439,6 +466,7 @@ final class StationAdoptBindLane {
         claimedBases.add(body);
         cluster.base = body;
         cluster.waitFrames = 0;
+        cluster.waitSec = 0d;
         re.ship = body;
         plugin.remoteUnbound--;
         basesAdopted++;
@@ -525,11 +553,13 @@ final class StationAdoptBindLane {
         if (!cluster.committed) {
             if (children.size() < declared || posed.isEmpty()) {
                 // (2) BOUNDED WAIT — never latch, never commit on an incomplete picture. The
-                // counter is the MODULE wait's own: adoptBaseFromWorld freezes waitFrames at the
-                // cap when it logs its one-shot, so a shared counter could start this wait already
-                // expired and >= (not ==) is what makes the verdict fire at all.
+                // counter is the MODULE wait's own: adoptBaseFromWorld freezes waitFrames / waitSec
+                // at the wait's end when it logs its one-shot, so a shared counter could start this
+                // wait already expired and >= (not ==) is what makes the verdict fire at all.
+                // The wait trips on its seconds twin.
                 cluster.moduleWaitFrames++;
-                if (cluster.moduleWaitFrames >= MODULE_WAIT_FRAMES && !cluster.moduleWaitLogged) {
+                cluster.moduleWaitSec += frameSec;
+                if (cluster.moduleWaitSec >= MODULE_WAIT_SEC && !cluster.moduleWaitLogged) {
                     cluster.moduleWaitLogged = true;
                     if (posed.isEmpty() && cluster.appended && !children.isEmpty()) {
                         // The APPENDED band skips the
@@ -1223,10 +1253,14 @@ final class StationAdoptBindLane {
         cluster.bandLow = Long.MAX_VALUE;
         cluster.bandHigh = Long.MIN_VALUE;
         cluster.committed = false;
+        // The seconds twins reset with their counters.
         cluster.waitFrames = 0;
+        cluster.waitSec = 0d;
         cluster.poseWaitFrames = 0;
+        cluster.poseWaitSec = 0d;
         cluster.noPoseLogged = false;
         cluster.moduleWaitFrames = 0;
+        cluster.moduleWaitSec = 0d;
         cluster.moduleWaitLogged = false;
         cluster.wireIdBySlot.clear();
         cluster.slotByWireId.clear();
@@ -1359,10 +1393,15 @@ final class StationAdoptBindLane {
         boolean corpseSkipLogged;
         boolean moduleWaitLogged;
         int waitFrames;
+        /** Each wait counter's seconds twin = the engine
+         *  frame time summed over the same counted frames; the wait trips on the twin, the counter keeps printing. */
+        double waitSec;
         /** Fed frames with NO wire pose for the base id (see {@code noPoseLogged}). */
         int poseWaitFrames;
+        double poseWaitSec;
         /** The MODULE wait's own counter — {@code waitFrames} is the base-adopt wait's (it freezes). */
         int moduleWaitFrames;
+        double moduleWaitSec;
         final Map<String, Long> wireIdBySlot = new HashMap<String, Long>();
         final Map<Long, String> slotByWireId = new HashMap<Long, String>();
         final Set<ShipAPI> boundChildren =
