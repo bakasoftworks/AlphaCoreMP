@@ -22,12 +22,18 @@ package cc.starsector.client;
  * <p><b>Only the start, only an edge.</b> The END keeps riding the per-engine repair edges, which
  * follow the server's own repair clock (its random repair factor cannot be derived locally). The
  * forced entry skips the re-flameout lockout, so a LEVEL retry could flame the ship out again and
- * again: one call an edge, never a retry, never the end, never a replica (a replica derives its
- * flameout from the bits alone). An
- * edge needs a KNOWN previous code: {@link #UNKNOWN} (no carried frame yet this round) is never an
- * edge, so a round start or a join inside a server flameout forces nothing. The spawn settle window
+ * again: one call an edge, never a retry, never the end.
+ * An edge needs a KNOWN previous code: {@link #UNKNOWN} (no carried frame yet this
+ * round) is never an edge, so a round start or a join inside a server flameout forces nothing. The spawn settle window
  * suppresses the call (a fresh hull at the same wire id must not inherit a residual code) while the
  * memory still advances, so the window's end never fires a late flameout.
+ *
+ * <p><b>Replicas: the same law.</b> A replica whose engine state the wire authors gets the same one
+ * call on the same edge ({@link ReplicaMemory}). The bits alone cannot flame out a burning replica (the
+ * same tracker guard and 0.99 threshold), and the local ram roll guard cancels the replica's OWN roll,
+ * so the wire's edge is the one source of the server's flameout there. No settle
+ * window exists for a replica; the edge memory is per hull identity instead, so a new hull at the same
+ * wire id (a respawn, a re-field) starts UNKNOWN.
  *
  * <p><b>Local-only flameouts.</b> The predicted own body collides and rolls its own copy of the ram
  * draw, so the client can flame out where the server did not. That is COUNTED, never acted on (the
@@ -73,6 +79,43 @@ public final class OwnFlameoutMirrorLaw {
      */
     public static int nextPrev(int wireCode) {
         return wireCode >= 0 && wireCode <= 2 ? wireCode : UNKNOWN;
+    }
+
+    /**
+     * The replica form of the edge memory: one per replica engine lane entry, advanced on every carried
+     * frame that has an engine controller (meter mode included). A hull identity other than the
+     * remembered one resets the previous code to {@link #UNKNOWN} FIRST (a respawn or re-field at the same
+     * wire id, a first sight inside a server flameout, a join: never an edge); then {@link #force} decides
+     * with no settle window; then the next memory is stored BEFORE the verdict returns, so a failure after
+     * the decision can never repeat the call. Per frame: one identity compare, the edge's int compares,
+     * one store; no allocation. It holds the last hull it saw (the lane entry already holds that hull).
+     *
+     */
+    public static final class ReplicaMemory {
+        private Object hull;
+        private int prev = UNKNOWN;
+
+        /** True on exactly the carried frame where the replica lane calls {@code forceFlameout()}. */
+        public boolean frame(Object hull, int wireCode, boolean localFlamedOut) {
+            if (hull != this.hull) {
+                this.hull = hull;
+                prev = UNKNOWN;
+            }
+            boolean force = force(prev, wireCode, localFlamedOut, false);
+            prev = nextPrev(wireCode);
+            return force;
+        }
+
+        /** The code the next carried frame's edge reads: 0..2, or {@link #UNKNOWN}. */
+        public int prev() {
+            return prev;
+        }
+
+        /** Forgets the memory (a round reset): the next carried frame is never an edge. */
+        public void reset() {
+            hull = null;
+            prev = UNKNOWN;
+        }
     }
 
     /**

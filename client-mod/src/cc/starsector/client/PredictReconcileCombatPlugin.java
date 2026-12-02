@@ -1331,6 +1331,9 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
          *  latch, D6 fence, D3 snap-only window, D4 heal debt); policy + meters live in
          *  {@link TeleportJumpLane}. */
         final TeleportJumpLane.JumpState jump = new TeleportJumpLane.JumpState();
+        /** this replica's flameout START edge memory (per hull
+         *  identity; {@link FoeStateLaneCoordinator#maintainRemoteEngineState}). */
+        final OwnFlameoutMirrorLaw.ReplicaMemory flameout = new OwnFlameoutMirrorLaw.ReplicaMemory();
         /** drone-replica collision gate, latched at mint (hull designation
          *  "Drone"): the engine's drone&lt;-&gt;mothership narrowphase exemption rides
          *  {@code getAI() instanceof DroneAI} (no setter), which the
@@ -3117,6 +3120,17 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
 
     volatile AgeStamp latestAges;
 
+    /**
+     * The frame's ONE read of {@link #latestAges}, taken right after the frame's {@link #latestSnapshot}
+     * read (and again where a round boundary re-reads the snapshot), so every reader in the frame sees the
+     * same stamp. The net loop publishes the ages BEFORE the frame, so this stamp is never OLDER than the
+     * frame's snapshot; a stamp of another tick is torn (newer) and its readers take no age from it.
+     * Render thread only.
+     */
+    AgeStamp frameAges;
+    /** Fresh frames whose {@link #frameAges} carried another tick than the frame's snapshot (torn: no age that frame). */
+    long foeAgeStampTorn;
+
     /** Last re-admission generation consumed by the net loop (net thread only) —
      * when the session's {@code reAdmits()} advances past this, the blocked take just returned
      * from a re-HELLO re-admission and the merger's partial state belongs to the DEAD session. */
@@ -3922,6 +3936,7 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
             }
         }
         ServerSnapshotFrame snapshot = latestSnapshot;
+        frameAges = latestAges; // the frame's one age-stamp read, AFTER the snapshot's (see frameAges)
         if (session == null || snapshot == null) {
             // NO-FEED CONTROL: no server (or no authoritative frame yet) — meter the engine's
             // own pacing under stock-equivalent load; the local engine free-runs untouched otherwise.
@@ -3968,6 +3983,7 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
         }
         if (pendingReset != null || pendingLifeReset) {
             snapshot = latestSnapshot;
+            frameAges = latestAges; // re-paired with the re-read snapshot, read after it
             applyMatchReset(snapshot);
             if (pendingReset != null || pendingLifeReset) {
                 // HOLD: the rebuild deferred — no post-reset frame carries a live own
@@ -3985,6 +4001,8 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
         // arrived for STALE_SNAPSHOT_NANOS of wall time — so the post-teardown frozen server pose stops
         // inflating the delta, at a window that does not shrink with render fps.
         boolean freshSnapshot = snapshot.simTick() != lastSnapshotSimTick;
+        // A stamp of another tick than this fresh frame's snapshot is torn: its readers take no age this frame.
+        if (freshSnapshot && frameAges != null && frameAges.simTick() != snapshot.simTick()) foeAgeStampTorn++;
         if (freshSnapshot) {
             lastSnapshotSimTick = snapshot.simTick();
             // The tick record of this delivered snapshot (main's join): on the render
@@ -4411,7 +4429,7 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
             // a mismatch or null stamp walks age-free, which the differ treats as unmeasured).
             cc.starsector.client.net.SnapshotChunkMerger.TierTicks ownAges = null;
             cc.starsector.client.net.SnapshotChunkMerger.TierTicks foeAges = null;
-            AgeStamp ages = latestAges;
+            AgeStamp ages = frameAges; // the frame's one stamp
             if (ages != null && ages.simTick() == snapshot.simTick()) {
                 ownAges = ownPose != null ? ages.byId(ownPose.entityId()) : null;
                 foeAges = ws != null && ws.id >= 0 ? ages.byId(ws.id) : null;
@@ -4975,7 +4993,7 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
                 foeSystemSeeded = foeState.seedFoeSystemState(foeShip, foePose, snapshot.simTick());
             }
             // The foe system-window lane (meter default; apply opt-in), fresh frames only.
-            foeState.maintainFoeSystemState(foeShip, foeSysServerOpen, foeSysOpenTick,
+            foeState.maintainFoeSystemState(foeShip, foePose, foeSysServerOpen, foeSysOpenTick,
                     foePose != null ? foePose.entityId() : -1L, freshSnapshot, snapshot.simTick(), true);
             // Consume a pending never-cycled heal where the pose scalars are at hand
             // (after the system lane, so an in-flight useSystem press had its chance first).
@@ -6813,6 +6831,7 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
                 re.sysOpenTick = FoeSystemWindowLaw.NO_WINDOW;
                 re.sysSeeded = false;
                 re.jump.reset(); // Fences/windows are round-local
+                re.flameout.reset(); // the flameout edge memory is round-local too: a round start is never an edge
                 re.ledger = null; // Ledgers are per-life — reseed from WIRE next round
                 // The server flies every DEPLOYABLE seat back in through
                 // midDeploySeat (FLY_IN_BURN_DUR; a not-yet-deployable seat flies in later through the
@@ -8291,6 +8310,24 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
                     + " predict_own_ram_roll_cancelled=" + compDmgShield.ramRoll.ownCancelled
                     + " predict_own_ram_roll_yielded=" + compDmgShield.ramRoll.ownYielded
                     + " predict_foe_ram_roll_cancelled=" + compDmgShield.ramRoll.foeCancelled
+                    // The replica mirror's yields and its edges (both modes)
+                    + " predict_foe_ram_roll_yielded=" + compDmgShield.ramRoll.foeYielded
+                    + " predict_foe_flameout_forced=" + foeState.foeFlameoutForced
+                    + " predict_foe_age_stamp_torn=" + foeAgeStampTorn // fresh frames whose one age stamp read torn
+                    // The replica charge resume and its CANCEL hold. resumed =
+                    // the writes that ran (WRITE outcomes less the spawn gate's refusals); released = the no-write
+                    // releases (the wire, a local activation, the spawn gate); so armed = resumed + released + capped
+                    // + disarmed + dropped + the arms still live.
+                    + " predict_foe_charge_armed=" + foeState.foeChargeResumeMeter.armed
+                    + " predict_foe_charge_resumed=" + (foeState.foeChargeResumeMeter.resumed
+                            - foeState.foeChargeResumeMeter.releasedGate)
+                    + " predict_foe_charge_released=" + (foeState.foeChargeResumeMeter.releasedWire
+                            + foeState.foeChargeResumeMeter.releasedLocal + foeState.foeChargeResumeMeter.releasedGate)
+                    + " predict_foe_charge_capped=" + foeState.foeChargeResumeMeter.capped
+                    + " predict_foe_charge_disarmed=" + foeState.foeChargeResumeMeter.disarmed
+                    + " predict_foe_charge_dropped=" + foeState.foeChargeResumeMeter.dropped
+                    + " predict_foe_system_cancel_held=" + foeState.foeChargeResumeMeter.cancelHeld
+                    + " predict_foe_system_cancel_wait=" + foeState.foeChargeResumeMeter.cancelWait
                     + " predict_ram_roll_missed=" + compDmgShield.ramRoll.missed
                     + " predict_ram_roll_restore_failed=" + compDmgShield.ramRoll.restoreFailed);
         }

@@ -10,8 +10,10 @@ package cc.starsector.client;
  * pressed, so it draws its own number, and a ship flamed out on the client where the server's did not (a
  * measured flight read 125 disagreeing own ticks with the wire at 0 throughout).
  * Randomness only the client drew must never author state the wire
- * owns: the server's own flameout still reaches the own ship through {@link OwnFlameoutMirrorLaw} and a
- * replica through the per-engine bits.
+ * owns: the server's own flameout still reaches the own ship and every replica whose engine state the wire
+ * authors through {@link OwnFlameoutMirrorLaw}'s one engine call on the wire's edge (with this guard on, that
+ * edge is the only source of a replica's ram flameout: the per-engine bits alone cannot flame out a burning
+ * replica).
  *
  * <p><b>The signature.</b> The roll makes two writes: the controller's one-shot flameout flag, and the burn
  * phase set to none; the phase is all the system's active read reports.
@@ -23,7 +25,7 @@ package cc.starsector.client;
  *
  * <p><b>The verdict on the edge</b> ({@link #onFrame}). OUR mirror armed the same one-shot since the
  * previous listener frame: {@link #YIELD}, touch nothing, the flag is the server's flameout now (the own
- * ship only; the server's phase is unset too). Else the controller's public disabled fraction is read: with
+ * lane's mirror or a replica lane's; the server's phase is unset too). Else the controller's public disabled fraction is read: with
  * the one-shot pending it clears the flag and returns 1; a second read
  * below 1 means the flag was the roll's and is gone before the controller advanced: {@link #CANCEL}.
  * Anything else is {@link #MISSED}: another reader took the flag first, or every engine really is out, so

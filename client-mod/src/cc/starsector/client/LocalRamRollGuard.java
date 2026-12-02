@@ -20,8 +20,8 @@ import java.util.List;
  * the collision pass that
  * rolls runs at the end of the PREVIOUS engine frame, after the plugins.
  * So the listener sees a roll
- * before anything of it is presented, and the own flameout mirror's call (made from the plugin pass, between
- * two listener frames) is noted here in between ({@link Book#noteOwnMirror}).
+ * before anything of it is presented, and a flameout mirror's call (the own lane's or a replica lane's, made
+ * from the plugin pass, between two listener frames) is noted here in between ({@link Book#noteMirror}).
  *
  * <p><b>Who is guarded.</b> A hull whose engine state the wire authors (installed beside the engine faces, under
  * their gates: {@code ReplicaCompDamageShield.ensureOwnEngineFace} / {@code ensureEngineFace}) AND whose system
@@ -48,6 +48,7 @@ final class LocalRamRollGuard implements AdvanceableListener, LocalRamRollLaw.Bo
         private final PredictReconcileCombatPlugin.PredictLane sink;
         long ownCancelled;
         long ownYielded;
+        long foeYielded;
         long foeCancelled;
         long missed;
         long restoreFailed;
@@ -69,13 +70,14 @@ final class LocalRamRollGuard implements AdvanceableListener, LocalRamRollLaw.Bo
         }
 
         /**
-         * The own flameout mirror just armed the controller's one-shot on {@code own}: that hull's guard
-         * YIELDs on its next edge (the flag is the server's flameout). The guard is looked up on the hull
-         * itself, once per mirrored flameout (never per frame), so no remembered pointer can miss it.
+         * A flameout mirror (the own engine lane's, or a replica engine lane's) just armed the controller's
+         * one-shot on {@code ship}: that hull's guard YIELDs on its next edge (the flag is the server's
+         * flameout). The guard is looked up on the hull itself, once per mirrored flameout (never per frame),
+         * so no remembered pointer can miss it.
          */
-        void noteOwnMirror(ShipAPI own) {
+        void noteMirror(ShipAPI ship) {
             try {
-                LocalRamRollGuard g = guardOn(own);
+                LocalRamRollGuard g = guardOn(ship);
                 if (g != null) {
                     g.memory.noteMirror();
                 }
@@ -188,8 +190,13 @@ final class LocalRamRollGuard implements AdvanceableListener, LocalRamRollLaw.Bo
         String state = String.valueOf(sys.getState());
         long tick = book.lastCarriedTick;
         if (verdict == LocalRamRollLaw.YIELD) {
-            book.ownYielded++;
-            book.log("predict ram-roll YIELD @tick=" + tick + " sysState=" + state);
+            // A replica's mirror yields too, so the count splits own / foe.
+            if (own) {
+                book.ownYielded++;
+            } else {
+                book.foeYielded++;
+            }
+            book.log("predict ram-roll YIELD @tick=" + tick + " who=" + who + " sysState=" + state);
         } else if (verdict == LocalRamRollLaw.CANCEL) {
             boolean restored = memory.lastRestored();
             if (own) {

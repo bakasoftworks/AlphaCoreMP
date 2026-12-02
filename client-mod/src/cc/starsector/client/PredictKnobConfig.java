@@ -427,6 +427,18 @@ final class PredictKnobConfig {
             "cc.predict.foeSystemState", System.getProperty("cc.predict.foeSystemState", "apply"));
     static final boolean FOE_SYSTEM_METER = !"off".equals(FOE_SYSTEM_STATE_MODE);
     static final boolean FOE_SYSTEM_APPLY = "apply".equals(FOE_SYSTEM_STATE_MODE);
+    /**
+     * The replica charge RESUME after a mirrored ram flameout ({@link ReplicaChargeResumeLaw}), default ON; kill
+     * switch {@code -Dcc.predict.foeChargeResume=false}. Why: on the server a ram flameout ends the drive's
+     * burning phase while its charge runs on to its natural end; on the replica our forced flameout collapses the
+     * charge, and the CANCEL twin would then fold what is left early (an early deactivate sound and cooldown).
+     * On, the replica's charge resumes after the engine's own collapse and its CANCEL press is held while a fresh
+     * server tier still reads charging. Gates BOTH the arm at the forced flameout and the CANCEL-twin hold; off =
+     * the replica's behaviour before the resume law. A client-local debug stop for this one seam, on the
+     * {@link #STEP_REBASE_ENABLED} pattern: no wire field.
+     *
+     */
+    static final boolean FOE_CHARGE_RESUME_ENABLED = !"false".equals(System.getProperty("cc.predict.foeChargeResume"));
     /** The foe system-state lane's rows carry {@code e=}
      *  and are budgeted PER ENTITY ({@link PerKeyLogBudget}): 40 rows each, 64 entities, 1500 in all
      *  (was one global 60 — a busy hull's per-frame rows starved every later window). */

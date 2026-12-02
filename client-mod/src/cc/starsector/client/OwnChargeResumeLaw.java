@@ -150,6 +150,24 @@ public final class OwnChargeResumeLaw {
         return WAIT;
     }
 
+    /**
+     * True on a read of the system's active state that is the second (or a later) consecutive false read:
+     * this read and the previous one both false.
+     *
+     * <p>Why two: the ram-roll listener reads the active state BEFORE the system advances inside the ship's
+     * advance, and this read is taken after both. On the frame
+     * the collapse's clamp nulls the phase this read is the first false one, while that frame's listener
+     * still read true. A write then puts the charge back to IN / ACTIVE before the listener has read the
+     * fall, so its next frame reads the fall at ACTIVE: a ram-roll edge with no mirror note, a false MISSED
+     * ({@link LocalRamRollLaw#edge}). By the second consecutive false read a listener frame has run after the
+     * first, so it has read the fall with the charge at COOLDOWN or IDLE, which is no edge. One read per
+     * frame in which the ship advanced (the plugin returns early on a paused frame); {@code prevActive} = the
+     * previous read, true at the arm (the arm needs an active read). Pure: one compare pair, no state.
+     */
+    public static boolean resumeReady(boolean prevActive, boolean nowActive) {
+        return !prevActive && !nowActive;
+    }
+
     /** The elapsed time the resume uses: the clock minus this frame's own dt, floored at 0 (never early). */
     public static float resumeElapsed(float clock, float frameDt) {
         return Math.max(0f, clock - frameDt);

@@ -166,12 +166,13 @@ address and the game has no place to type one. To play on your build,
 This is a pre-release, and a player will still see these:
 
 - Brief "ghost" bursts from your own autofire guns: shots the server did not fire.
-- Damage shown on the other player's ship that is then taken back (roughly one hit in seven).
+- Damage shown on an enemy that is then taken back: about a tenth of the damage shown on ships, more on fighters.
 - An occasional Breach missile flying off its line.
-- A ship's drive effect that lingers after the ship dies.
+- A ship flying into the battle can show its travel drive about a second too long.
+- Your own carrier's vent may start a second time on its own.
 - The `/help` overlay holds the ship keys until you press Esc or Tab.
-- The size cap on the client log is new and has not yet been exercised in a real match.
-- Voice chat works on PC (Windows) only.
+- On Linux, the voice chat's delay to the speaker has not been measured.
+- Over a long session, especially with carriers, the player's game can still grow in memory: 0.7.3 frees most ships that leave the battle, but growth over hours has not been re-measured.
 
 ## For mod authors: the pilot contract
 

@@ -1565,6 +1565,8 @@ final class CommandTransferLane {
         // ---- adopt: the target body becomes the OWN hull (OML transfer subset — no heal) ----
         plugin.unregisterReplayDriven(targetBody);
         plugin.forgetRemoteBodyTreatment(targetBody);
+        // a command transfer disarms the replica charge resume (the safe side): a live arm drops, no write
+        plugin.foeState.resetReplicaCharge(targetBody);
         plugin.ownLife.adoptOwnTransferHull(targetBody, targetVariant);
         // W3-J CLIENT ROOT: the adopted body was a client-local-AI-flown
         // replica — its LOCAL retreat leftovers (Ship flags + a possible task-manager RETREAT
@@ -1804,6 +1806,8 @@ final class CommandTransferLane {
             plugin.variantById.put(seatKey, targetVariant);
         }
         plugin.forgetRemoteBodyTreatment(targetBody);
+        // a command transfer disarms the replica charge resume: its ticks were the retired row's
+        plugin.foeState.resetReplicaCharge(targetBody);
         plugin.neutralizeRemoteBody(targetBody, rowA);
         String sourceCaptain = reHomeRemoteSource(e, rowA, sourceBody, seatVariant);
         commitsApplied++;

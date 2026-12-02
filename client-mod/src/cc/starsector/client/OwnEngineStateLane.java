@@ -69,11 +69,13 @@ final class OwnEngineStateLane {
      * The own charge resume's state ({@link OwnChargeResumeLaw}): the arm our forced flameout sets (its
      * snapshot tick, its age in advancing capture frames); the hold (the local state it saved, its frame
      * time and frame count); the charge clock with the dt it added on the latest capture frame; the
-     * previous capture frame's local state; the last wire state the verdict read; and the counters. The
+     * previous capture frame's local state; the last wire state the verdict read; the active read the
+     * verdict took on the hold's previous fresh frame (true until the hold's first: the resume's two-read
+     * wait, {@link OwnChargeResumeLaw#resumeReady}); and the counters. The
      * own-engine meter row prints three: resumed, released (by the server's own state, or by a fresh
      * local activation inside the hold) and capped. The fault count stays in memory; its first throw
      * logs once. The resets clear the rest, never the counters.
-     *
+     * The previous active read:
      */
     private boolean ownChargeArmed;
     private long ownChargeArmTick = OwnChargeResumeLaw.NO_TICK;
@@ -86,6 +88,7 @@ final class OwnEngineStateLane {
     private float ownChargeLastDt;
     private int ownChargePrevLocal = OwnChargeResumeLaw.UNKNOWN;
     private int ownChargeLastWire = OwnChargeResumeLaw.UNKNOWN;
+    private boolean ownChargePrevActive = true;
     int ownChargeResumed;
     int ownChargeReleased;
     int ownChargeCapped;
@@ -181,7 +184,7 @@ final class OwnEngineStateLane {
                 ownFlameoutForced++;
                 if (OWN_ENGINE_APPLY) {
                     ctrl.forceFlameout(); // the no-argument form: the engine's own "Flameout!" text shows
-                    plugin.compDmgShield.ramRoll.noteOwnMirror(own); // the ram roll guard YIELDs to this flag
+                    plugin.compDmgShield.ramRoll.noteMirror(own); // the ram roll guard YIELDs to this flag
                 }
                 ShipSystemAPI sys = own.getSystem();
                 // OUR forced call arms the charge resume
@@ -234,7 +237,7 @@ final class OwnEngineStateLane {
     }
 
     /**
-     * Clears the charge resume's arm, hold and clock: the transit and own-killed neutralizations, the
+     * Clears the charge resume's arm, hold (with its previous active read) and clock: the transit and own-killed neutralizations, the
      * round reset, and a frame with no own system. The counters persist like the meter's others.
      *
      */
@@ -250,6 +253,7 @@ final class OwnEngineStateLane {
         ownChargeLastDt = 0f;
         ownChargePrevLocal = OwnChargeResumeLaw.UNKNOWN;
         ownChargeLastWire = OwnChargeResumeLaw.UNKNOWN;
+        ownChargePrevActive = true;
     }
 
     /**
@@ -261,6 +265,13 @@ final class OwnEngineStateLane {
      * the system); remember the
      * local state. A paused frame changes nothing. Returns true while the hold keeps the system bit high.
      * Fail-soft: a throw logs once and leaves the hold as it was (the cap still ends it).
+     *
+     *
+     * <p>The resume's two-read wait ({@link #maintainOwnChargeResume}) is counted inside this same cap, never
+     * past it: the hold opens on a frame whose active read is still true, so the second consecutive inactive
+     * read lands on the hold's third frame at the earliest (every frame fresh). Above about 12 fps that fits
+     * the cap; at 12 fps or less the cap releases first with no write, the behaviour before the resume. A
+     * carried frame takes no read, so a wire slower than the frame rate stretches the wait toward the cap.
      *
      */
     boolean stepOwnCharge(ShipAPI own, ShipSystemAPI sys, float amount) {
@@ -283,6 +294,7 @@ final class OwnEngineStateLane {
                     ownChargeHeldSec = 0f;
                     ownChargeHeldFrames = 0;
                     ownChargeLastWire = OwnChargeResumeLaw.UNKNOWN;
+                    ownChargePrevActive = true;
                     plugin.weaponLane.log("predict own-charge HOLD @tick=" + plugin.lastSnapshotSimTick
                             + " state=" + PredictReconcileCombatPlugin.systemStateForCode(ownChargeSaved)
                             + " t=" + PredictReconcileCombatPlugin.fmt4(ownChargeClock)
@@ -319,10 +331,22 @@ final class OwnEngineStateLane {
     /**
      * The charge resume's verdict half ({@link OwnChargeResumeLaw}), right after the own-engine state
      * pass on the snapshot path: on a fresh snapshot while the hold is open, read the server's own system
-     * state and the tick its system tier was asserted (the merger's per-entity tier ages, tick-checked
-     * against this snapshot as the parity walk does: no stamp or a torn one = no tier), then WAIT, RELEASE
-     * or RESUME. A resume is consumed BEFORE its one engine call ({@code forceState}, the engine's own
-     * public mid-window seam), so a throw never retries it.
+     * state and the tick its system tier was asserted (the merger's per-entity tier ages off the frame's ONE
+     * age stamp, {@code plugin.frameAges}, tick-checked against this snapshot as the parity walk does: no
+     * stamp or a torn one = no tier), then WAIT, RELEASE or RESUME. A resume is consumed BEFORE its one
+     * engine call ({@code forceState}, the engine's own public mid-window seam), so a throw never retries it.
+     *
+     *
+     * <p>Two-read wait: each such frame first takes ONE active read of the system, whatever the verdict, and
+     * a RESUME writes only when this read and the previous one are both inactive
+     * ({@link OwnChargeResumeLaw#resumeReady}; the memory is true when the hold opens). Until then the
+     * verdict is not consumed: the hold stays open, the capture half keeps the system bit high and its cap
+     * still ends it. WHY: the ram-roll guard's listener reads the active state before the system advances in
+     * the ship's advance, so a write at the first inactive
+     * read makes the next listener frame see a fall with the state at ACTIVE and count a false ram-roll
+     * MISSED; the second consecutive inactive read proves a listener frame already saw the fall at COOLDOWN.
+     * The reads ride fresh frames only, a subset of the frames the ship advanced (the plugin returns early
+     * on a paused frame and runs this once a frame), so two reads always have a ship advance between them.
      *
      */
     void maintainOwnChargeResume(ShipAPI own, ServerEntityPose ownPose, boolean freshSnapshot,
@@ -336,10 +360,13 @@ final class OwnEngineStateLane {
                 resetOwnCharge();
                 return;
             }
+            boolean nowActive = sys.isActive();
+            boolean ready = OwnChargeResumeLaw.resumeReady(ownChargePrevActive, nowActive);
+            ownChargePrevActive = nowActive;
             boolean hasState = ownPose.hasSystemState();
             int wire = hasState ? ownPose.systemStateCode() : OwnChargeResumeLaw.UNKNOWN;
             long tierTick = OwnChargeResumeLaw.NO_TICK;
-            PredictReconcileCombatPlugin.AgeStamp ages = plugin.latestAges;
+            PredictReconcileCombatPlugin.AgeStamp ages = plugin.frameAges;
             if (ages != null && ages.simTick() == simTick) {
                 cc.starsector.client.net.SnapshotChunkMerger.TierTicks ownAges = ages.byId(ownPose.entityId());
                 if (ownAges != null
@@ -357,6 +384,9 @@ final class OwnEngineStateLane {
             }
             if (verdict != OwnChargeResumeLaw.RESUME) {
                 return;
+            }
+            if (!ready) {
+                return; // not yet two inactive reads in a row: wait, nothing consumed
             }
             ownChargePending = false;
             ownChargeResumed++;

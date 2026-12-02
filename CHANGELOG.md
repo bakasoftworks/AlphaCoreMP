@@ -2,6 +2,14 @@
 
 What changed in each AlphaCoreMP release, newest first. The downloads ride each release on its GitHub release page.
 
+## 0.7.4 - 2026-12-02
+
+- Rams: an enemy ship the server flames out now goes dark on your screen as soon as the server's update arrives, and its Burn Drive then normally ends with the server's instead of early; 0.7.3 could show that flameout late.
+- Burn Drive: an enemy still over its top speed after a burn (for example scraping along a station) should no longer get an extra burn drawn on your screen that costs it its next real one, and a burn right after another no longer starts a few frames late. 0.7.3 has both problems.
+- Both fixes were tested on a local connection only, not yet over the internet.
+- Correction to the 0.7.3 notes: they said a carrier's vent no longer re-triggers. That was not proven, and it may still happen.
+- Hosts and players update together: each server lets in only the kit it came with, so a 0.7.3 kit cannot join a 0.7.4 server and a 0.7.4 kit cannot join a 0.7.3 server.
+
 ## 0.7.3 - 2026-11-30
 
 - Burn Drive and rams: a ram no longer cuts a burn short on the server. When the server flames out your engines, your screen now does too, and a burn that was charging carries on.

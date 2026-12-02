@@ -111,6 +111,15 @@ final class FoeStateLaneCoordinator {
     /** APPLY presses suppressed on a system window's
      *  tail ({@link FoeSystemWindowLaw#SUPPRESS_REPRESS}). */
     long foeSystemRepressSuppressed;
+    /** Replica flameout START edges that met the mirror law
+     *  ({@link #mirrorReplicaFlameout}), both lanes, counted in meter and apply mode alike. */
+    long foeFlameoutForced;
+    /** The replica charge resume's counters ({@link ReplicaChargeResumeLaw.Meter}): one for the plugin, shared by
+     *  every hull's charge memory, persisting across rounds like the counters above.
+     * */
+    final ReplicaChargeResumeLaw.Meter foeChargeResumeMeter = new ReplicaChargeResumeLaw.Meter();
+    /** The 1v1 lane's flameout edge memory (the registry lane's lives on each entry). */
+    final OwnFlameoutMirrorLaw.ReplicaMemory foeFlameoutMemory = new OwnFlameoutMirrorLaw.ReplicaMemory();
     /** The REPLICA engine re-disable backstop. A
      *  SEPARATE instance from {@code plugin.engineRedisable} so the own meter
      *  ({@code predict_own_engine_redisable_backstopped}) and its confess flag stay own-only; its
@@ -140,6 +149,13 @@ final class FoeStateLaneCoordinator {
     private long foeSystemIdleRefused;
     /** The {@link #foeSystemIdleRefused} share whose press saw the replica's travel drive ON. */
     private long foeSystemIdleRefusedDrive;
+    /** Fresh frames on which a toggle's APPLY press was dropped by the wire tier ({@link FoeSystemWindowLaw#tierRule}):
+     *  the window read open, the copy inactive, and the server's own charge state read IDLE, OUT or COOLDOWN. Each is
+     *  also a {@code disagree} frame of the meter, which this counter explains. */
+    private long foeSystemPressTierVetoed;
+    /** APPLY presses whose copy was in COOLDOWN while the server's charge read on, so its cooldown was ended first
+     *  ({@link FoeSystemWindowLaw#TIER_LATE_START}). */
+    private long foeSystemLateStarts;
 
     /** The per-replica guard slots (created on first use). */
     private boolean[] guardMemoryFor(ShipAPI foe) {
@@ -170,7 +186,9 @@ final class FoeStateLaneCoordinator {
         return " predict_foe_system_repress_suppressed=" + foeSystemRepressSuppressed
                 + " predict_foe_system_carried_tail_presses=" + foeSystemCarriedTailPresses
                 + " predict_foe_system_idle_refused=" + foeSystemIdleRefused //
-                + " predict_foe_system_idle_refused_drive=" + foeSystemIdleRefusedDrive;
+                + " predict_foe_system_idle_refused_drive=" + foeSystemIdleRefusedDrive
+                + " predict_foe_system_press_tier_vetoed=" + foeSystemPressTierVetoed //
+                + " predict_foe_system_late_starts=" + foeSystemLateStarts;
     }
 
     /** Guard C token — beside
@@ -202,6 +220,7 @@ final class FoeStateLaneCoordinator {
         foeEngineRedisable.clear();
         foeGuardMemory.clear();
         foeSystemWindows.clear(); // The system-window records are per-round too
+        foeFlameoutMemory.reset(); // the 1v1 flameout edge memory is per-round: a round start is never an edge
         plugin.foeSystemLogBudget.resetKeys(); // the row budget's key table is per-round like the windows (ceiling stays per-combat with the lane's cap)
     }
 
@@ -330,7 +349,7 @@ final class FoeStateLaneCoordinator {
                     reconcileFoe(re.ship, pose, alpha,
                             plugin.teleportLane.snapOnly(re.ship, re.jump, snapshot.simTick()),
                             re.jump.fenceTick); // fence-aware seam (per-entity D6 fence)
-                    maintainRemoteEngineState(re.ship, pose, freshSnapshot, snapshot.simTick());
+                    maintainRemoteEngineState(re.ship, pose, freshSnapshot, snapshot.simTick(), re.flameout);
                 }
                 maintainWeaponState(re.ship, pose, freshSnapshot, snapshot.simTick(), "remote");
                 // per-entity one-shot mid-window system seed (no edge seen yet).
@@ -342,7 +361,7 @@ final class FoeStateLaneCoordinator {
                 // the whole reason graded_frames read 0. Both call sites grade, the
                 // shield/cloak-lane precedent; the registry/primary ship sets are
                 // disjoint so no double-count.
-                maintainFoeSystemState(re.ship, re.sysServerOpen, re.sysOpenTick, re.entityId,
+                maintainFoeSystemState(re.ship, pose, re.sysServerOpen, re.sysOpenTick, re.entityId,
                         freshSnapshot, snapshot.simTick(), true);
                 // Consume a pending never-cycled heal (pose scalars at hand; after
                 // the system lane, so an in-flight useSystem press had its chance first).
@@ -402,9 +421,11 @@ final class FoeStateLaneCoordinator {
      * guard would skip every entity after the first on the same tick, so this guard-free variant runs
      * the {@link #applyEngineState} apply directly (fresh frames only; carried/missing counters
      * shared with the 1v1 meter; the local-vs-auth disagree compare stays 1v1-only — per-entity
-     * compare noise would swamp the capped log).
+     * compare noise would swamp the capped log). The flameout START mirror runs here on every carried
+     * frame with a controller, between the engine face and the apply ({@link #mirrorReplicaFlameout}).
      */
-    void maintainRemoteEngineState(ShipAPI ship, ServerEntityPose pose, boolean freshSnapshot, long simTick) {
+    void maintainRemoteEngineState(ShipAPI ship, ServerEntityPose pose, boolean freshSnapshot, long simTick,
+            OwnFlameoutMirrorLaw.ReplicaMemory flameout) {
         if (!PredictKnobConfig.FOE_ENGINE_METER || !freshSnapshot || ship == null || !ship.isAlive()) {
             return;
         }
@@ -417,6 +438,9 @@ final class FoeStateLaneCoordinator {
             // wire-covered replica ⇒ local component-damage rolls yield authorship
             plugin.compDmgShield.ensureEngineFace(ship, pose, simTick);
             ShipEngineControllerAPI ctrl = ship.getEngineController();
+            if (ctrl != null) {
+                mirrorReplicaFlameout(ship, ctrl, pose, flameout, simTick);
+            }
             if (ctrl != null && PredictKnobConfig.FOE_ENGINE_APPLY) {
                 applyEngineState(ship, ctrl, pose, simTick, false);
             }
@@ -861,7 +885,8 @@ final class FoeStateLaneCoordinator {
      * snapshot-tick clock (the discipline). Meter: compare the LOCAL foe controller's
      * derived 3-state code ({@code flamingOut?1:disabled?2:0} — the server bridge's exact mapping)
      * against the carried authoritative {@code controllerState}. Apply (opt-in): hand the per-engine
-     * masks to {@link #applyEngineState} so the REAL local state machine derives flameout.
+     * masks to {@link #applyEngineState} so the REAL local state machine derives flameout; the
+     * flameout START itself rides {@link #mirrorReplicaFlameout} (before the apply), as on the registry lane.
      * Fail-soft like every reconcile lane.
      */
     void maintainFoeEngineState(
@@ -919,6 +944,7 @@ final class FoeStateLaneCoordinator {
                             + engineRiderTokens(foe, ctrl, localMask, wireMask));
                 }
             }
+            mirrorReplicaFlameout(foe, ctrl, foePose, foeFlameoutMemory, simTick);
             if (PredictKnobConfig.FOE_ENGINE_APPLY) {
                 applyEngineState(foe, ctrl, foePose, simTick, false);
             }
@@ -949,9 +975,11 @@ final class FoeStateLaneCoordinator {
      * {@link FoeSystemWindowLaw#NO_WINDOW} = no ON ever applied ⇒ "no window"); {@code entityId} =
      * the wire id every row carries as {@code e=} (signed; -1 = none), budgeted per entity by
      * {@code plugin.foeSystemLogBudget}.
+     * {@code pose} = this hull's pose in the frame's snapshot (nullable: the 1v1 call before a foe pose is
+     * seen); only the replica charge resume step reads it ({@link #stepReplicaCharge}).
      */
-    void maintainFoeSystemState(ShipAPI foe, Boolean serverOpen, long openTick, long entityId,
-            boolean freshSnapshot, long simTick, boolean meterCompare) {
+    void maintainFoeSystemState(ShipAPI foe, ServerEntityPose pose, Boolean serverOpen, long openTick,
+            long entityId, boolean freshSnapshot, long simTick, boolean meterCompare) {
         if (!PredictKnobConfig.FOE_SYSTEM_METER || !freshSnapshot || foe == null || !foe.isAlive()) {
             return;
         }
@@ -960,12 +988,22 @@ final class FoeStateLaneCoordinator {
             if (sys == null) {
                 return; // no primary system on this hull — nothing to reconcile
             }
+            // The window record is fetched ONCE, then the replica
+            // charge resume step runs before the local active read below (a resume write lands before
+            // this frame reads the state) and before the key check (a new key drops a live arm with no
+            // write). tierTick = this hull's tier tick off the frame's one age stamp as the step read it
+            // (TIER_UNREAD = not read this frame), so the stamp's linear scan runs at most once a frame
+            // per hull. A hull with no charge memory pays this one null check.
+            FoeSystemWindowLaw.Window win = windowFor(foe);
+            long tierTick = TIER_UNREAD;
+            if (win.charge != null) {
+                tierTick = stepReplicaCharge(sys, pose, win, openTick, entityId, simTick);
+            }
             boolean localActive = sys.isActive();
             // The window memory is KEYED by the ON
             // edge's simTick — a new key resets the latch and CARRIES a still-active previous-window
             // tail (it never latches; FoeSystemWindowLaw class javadoc). ONE row per window, exempt
             // from the per-entity 40 (its own bound = the 64-entity map + the global ceiling).
-            FoeSystemWindowLaw.Window win = windowFor(foe);
             if (win.rekey(openTick, localActive) && plugin.foeSystemLogBudget.admitExempt(entityId)) {
                 plugin.foeSystemLane.log("predict foe-system window-open e=" + entityId + " on=" + openTick
                         + " @tick=" + simTick + " localActive=" + localActive + " state=" + sys.getState()
@@ -1028,7 +1066,35 @@ final class FoeStateLaneCoordinator {
                     }
                 }
             } else if (sysAct == FoeSystemWindowLaw.PRESS) {
-                if (plugin.spawnGate.press(foe, sys, simTick, "APPLY")) { // Spawn family = wire-delivered
+                // The wire tier's say over this press (FoeSystemWindowLaw.tierRule): a toggle
+                // is not pressed while the server's own charge state reads IDLE / OUT / COOLDOWN under a window its
+                // isActive() still holds open, and a copy whose cooldown trails a server charge that reads on has
+                // that cooldown ended so the press takes. Read on PRESS frames only.
+                int tierRule = pressTierRule(sys, pose, win, toggle, tierTick, simTick);
+                if (tierRule == FoeSystemWindowLaw.TIER_VETO) {
+                    foeSystemPressTierVetoed++;
+                    if (!win.vetoRowLogged) {
+                        win.vetoRowLogged = true; // one row per window, never per frame
+                        if (plugin.foeSystemLogBudget.admitExempt(entityId)) {
+                            plugin.foeSystemLane.log("predict foe-system PRESS VETO e=" + entityId + " @tick=" + simTick
+                                    + " tier=" + pose.systemStateCode() + " state=" + sys.getState() + " key=" + win.key);
+                        }
+                    }
+                } else if (plugin.spawnGate.press(foe, sys, simTick, "APPLY")) { // Spawn family = wire-delivered
+                    if (tierRule == FoeSystemWindowLaw.TIER_LATE_START) {
+                        // The press above is only queued: the hull's next advance reads it, at IDLE.
+                        // forceState(IDLE) writes the state field alone,
+                        // so no script callback runs here.
+                        sys.forceState(ShipSystemAPI.SystemState.IDLE, 0f);
+                        foeSystemLateStarts++;
+                        if (!win.lateRowLogged) {
+                            win.lateRowLogged = true; // one row per window
+                            if (plugin.foeSystemLogBudget.admitExempt(entityId)) {
+                                plugin.foeSystemLane.log("predict foe-system LATE START e=" + entityId + " @tick=" + simTick
+                                        + " tier=" + pose.systemStateCode() + " key=" + win.key);
+                            }
+                        }
+                    }
                     plugin.localFire.onSystemPress(foe, simTick); // roll (I)(c): per-ship press stamp (upper-bound co-index)
                     plugin.foeSystemApplyPresses++;
                     if (sys.getState() == ShipSystemAPI.SystemState.IDLE) { // Graded next fresh frame
@@ -1044,7 +1110,10 @@ final class FoeStateLaneCoordinator {
                                 + " sysId=" + sys.getId() + " e=" + entityId);
                     }
                 }
-            } else if (PredictKnobConfig.FOE_SYSTEM_APPLY && Boolean.FALSE.equals(serverOpen) && sys.isOn()) {
+            } else if (PredictKnobConfig.FOE_SYSTEM_APPLY && Boolean.FALSE.equals(serverOpen) && sys.isOn()
+                    && gateReplicaCancel(sys, pose, win, tierTick, entityId, simTick) == ReplicaChargeResumeLaw.PRESS) {
+                // A ram-class hull's press is held (or waits) while the
+                // server's charge reads on (gateReplicaCancel).
                 // Cancel TWIN (mirror of the server's applySystemBit low-bit branch):
                 // the authoritative window is CLOSED but this replica's toggle system is still
                 // IN|ACTIVE (isOn) — press the engine's own useSystem() once per mismatched fresh
@@ -1923,6 +1992,264 @@ final class FoeStateLaneCoordinator {
             }
         } catch (Throwable ignore) {
             // presentation-side meter/apply; never break the watch
+        }
+    }
+
+    /**
+     * The replica flameout START mirror: the own mirror's law ({@link OwnFlameoutMirrorLaw}) on a replica
+     * whose engine state the wire authors. On the wire controller code's edge from running (0) to 1 or 2,
+     * with the local controller still running, ONE {@code forceFlameout()}: the bits alone cannot flame out
+     * a burning replica, and the local ram roll guard cancels the replica's own roll, so this edge is the
+     * one source of the server's flameout there. Runs after the engine face and before the per-engine
+     * apply (the own lane's order); the edge memory advances on every carried frame with a controller and
+     * is stored before the verdict returns (never a retry). Counted in meter and apply mode alike; the
+     * engine call and the guard note only under {@code FOE_ENGINE_APPLY}. The note makes the hull's ram
+     * roll guard YIELD to the flag (without it a same-frame local roll would cancel the server's flameout).
+     * Off the edge: one identity compare, the int compares and one store; the local controller is read
+     * only while the wire reads 1 or 2 (no edge is possible otherwise).
+     *
+     */
+    private void mirrorReplicaFlameout(ShipAPI ship, ShipEngineControllerAPI ctrl, ServerEntityPose pose,
+            OwnFlameoutMirrorLaw.ReplicaMemory memory, long simTick) {
+        if (memory == null) {
+            return;
+        }
+        int wire = pose.engineControllerState();
+        boolean localOut = (wire == 1 || wire == 2) && (ctrl.isFlamingOut() || ctrl.isDisabled());
+        if (!memory.frame(ship, wire, localOut)) {
+            return;
+        }
+        ShipSystemAPI sys = ship.getSystem(); // read once: the charge arm and the FORCE row
+        foeFlameoutForced++;
+        if (PredictKnobConfig.FOE_ENGINE_APPLY) {
+            ctrl.forceFlameout(); // the no-argument form: the engine's own "Flameout!" text
+            plugin.compDmgShield.ramRoll.noteMirror(ship);
+            armReplicaCharge(ship, sys, pose, simTick);
+        }
+        plugin.foeEngineLane.log("predict v6 engine-state FORCE flameout ship=" + pose.entityId() + " @tick=" + simTick
+                + " auth=" + wire + " sysActive=" + (sys != null && sys.isActive())
+                + " sysState=" + (sys != null ? String.valueOf(sys.getState()) : "none")
+                + " applied=" + PredictKnobConfig.FOE_ENGINE_APPLY);
+    }
+
+    /**
+     * Arms the hull's replica charge memory at our forced flameout ({@link ReplicaChargeResumeLaw#arms},
+     * {@link ReplicaChargeResumeLaw#arm}) when every arm term holds: the seam's switch, the engine and system apply
+     * modes, a system that can roll a ram flameout (its flameout-on-impact chance above 0) and the local system
+     * reading IN or ACTIVE with an active read. Read right after the force: the engine collapses the charge on
+     * its next advance, not inside the call. The arm tick = this snapshot's tick ({@code simTick} >= 0); the
+     * step on later fresh frames ({@link #stepReplicaCharge}) resumes or releases it. Runs only on a FORCE edge
+     * under the engine apply mode; the memory is minted on the first arm ({@link #chargeMemory}). One row per arm
+     * on the FORCE row's lane: the wire id (signed), the tick and the local state's enum name.
+     *
+     */
+    private void armReplicaCharge(ShipAPI ship, ShipSystemAPI sys, ServerEntityPose pose, long simTick) {
+        if (!PredictKnobConfig.FOE_CHARGE_RESUME_ENABLED || sys == null) {
+            return;
+        }
+        if (!ReplicaChargeResumeLaw.arms(PredictKnobConfig.FOE_CHARGE_RESUME_ENABLED,
+                PredictKnobConfig.FOE_ENGINE_APPLY, PredictKnobConfig.FOE_SYSTEM_APPLY, flameoutChance(sys),
+                OwnEngineStateLane.ownChargeCode(sys), sys.isActive())) {
+            return;
+        }
+        ReplicaChargeResumeLaw.arm(chargeMemory(windowFor(ship)), simTick);
+        plugin.foeEngineLane.log("predict foe-charge ARM e=" + pose.entityId() + " @tick=" + simTick
+                + " state=" + sys.getState());
+    }
+
+    /** The system spec's flameout-on-impact chance (0..1; no spec = 0, so no ram can roll on it).
+     * */
+    private static float flameoutChance(ShipSystemAPI sys) {
+        com.fs.starfarer.api.combat.ShipSystemSpecAPI spec = sys.getSpecAPI();
+        return spec != null ? spec.getFlameoutOnImpactChance() : 0f;
+    }
+
+    /**
+     * The CANCEL twin's hold for a replica charge the server still runs ({@link ReplicaChargeResumeLaw#gate}), on
+     * a mismatch frame (the wire window reads closed, the copy reads on): {@link ReplicaChargeResumeLaw#PRESS} =
+     * the cancel press runs as before this law; {@link ReplicaChargeResumeLaw#HELD} = no press, a good tier read
+     * says the server's charge reads on (or did within FRESH); {@link ReplicaChargeResumeLaw#WAIT} = no press yet,
+     * no information since the close and the close within FRESH. A resumed copy reads on (IN / ACTIVE) with the
+     * window closed on every such frame, so this hold is what keeps it charging.
+     *
+     * <p>The class term is tested first, from two switches and the spec getter: outside it the verdict is PRESS
+     * with no memory minted and no tier read. The law's switch input = the seam's switch AND the event replay
+     * switch: with event replay off there is no age stamp, so the cancel presses as before. Inside the class the
+     * hull's memory is minted once ({@link #chargeMemory}; the law needs it) and the tier tick is the frame's
+     * ONE read: {@code tierTick} as the step left it, read here only while still {@link #TIER_UNREAD} and only
+     * when the pose carries a system state (no state = PRESS). The good-read test takes the frame's one stamp
+     * ({@code plugin.frameAges}). The law counts HELD and WAIT in the meter and keeps the hold memory (a good
+     * not-charging read clears it). One row per hold, on the hold's first HELD (the hold memory empty before
+     * the call), on the CANCEL row's lane behind its per-entity budget: ids, ticks and the wire state code.
+     *
+     */
+    private int gateReplicaCancel(ShipSystemAPI sys, ServerEntityPose pose, FoeSystemWindowLaw.Window win,
+            long tierTick, long entityId, long simTick) {
+        boolean knob = PredictKnobConfig.FOE_CHARGE_RESUME_ENABLED && PredictReconcileCombatPlugin.EVENT_REPLAY_ENABLED;
+        boolean engineApply = PredictKnobConfig.FOE_ENGINE_APPLY;
+        float chance = knob && engineApply ? flameoutChance(sys) : 0f;
+        if (!ReplicaChargeResumeLaw.gateClass(knob, engineApply, chance)) {
+            return ReplicaChargeResumeLaw.PRESS;
+        }
+        ReplicaChargeResumeLaw.Memory m = chargeMemory(win);
+        boolean hasState = pose != null && pose.hasSystemState();
+        int wire = OwnChargeResumeLaw.UNKNOWN;
+        long tier = OwnChargeResumeLaw.NO_TICK;
+        boolean good = false;
+        if (hasState) {
+            wire = pose.systemStateCode();
+            tier = tierTick != TIER_UNREAD ? tierTick : readTierTick(pose, simTick);
+            PredictReconcileCombatPlugin.AgeStamp ages = plugin.frameAges;
+            good = ReplicaChargeResumeLaw.goodRead(ages != null ? ages.simTick() : OwnChargeResumeLaw.NO_TICK,
+                    simTick, tier);
+        }
+        long priorHold = m.holdTick;
+        int verdict = ReplicaChargeResumeLaw.gate(m, knob, engineApply, chance, hasState, good, wire, tier, simTick);
+        if (verdict == ReplicaChargeResumeLaw.HELD && priorHold == OwnChargeResumeLaw.NO_TICK
+                && plugin.foeSystemLogBudget.admit(entityId)) {
+            plugin.foeSystemLane.log("predict foe-system CANCEL HELD e=" + entityId + " @tick=" + simTick
+                    + " tier=" + wire + " tierTick=" + tier);
+        }
+        return verdict;
+    }
+
+    /**
+     * No tier tick read yet this frame for this hull: differs from {@link OwnChargeResumeLaw#NO_TICK} (read,
+     * no information) and from every real tick (server sim ticks are non-negative).
+     */
+    private static final long TIER_UNREAD = Long.MIN_VALUE + 1L;
+
+    /**
+     * The replica charge resume's step on one fresh frame of a hull whose charge memory was minted
+     * ({@link ReplicaChargeResumeLaw#step}, read at the served tick rate per call): an arm taken at our
+     * forced flameout waits for the engine's own collapse, then for the server's tier to read the charge
+     * on past the arm and for the SECOND consecutive inactive read, and resumes the server's charge with
+     * ONE {@code forceState(target, p)}. Every release writes nothing: the wire reading OUT / IDLE /
+     * COOLDOWN, the cap since the arm, a fresh local activation, or the spawn gate refusing the write (an
+     * IN / ACTIVE force would run a spawn script). The law consumes the memory BEFORE the write, so a
+     * throw never retries it; the caller's catch logs it once.
+     *
+     * <p>A key that differs from the window's (a new wire window, or its reset, this frame) skips the
+     * step: the key check that follows resets the memory, so a live arm is dropped with no write. The tier
+     * is read only when the pending rules can run this step (PENDING, or ARMED reading COOLDOWN / IDLE,
+     * the collapse step the law falls through on), at most once a frame. Value domains: {@code entityId}
+     * signed (-1 = no pose on the 1v1 call); ticks = snapshot sim ticks; the written progress is the
+     * law's (IN = the wire's effect level clamped to [0, 1], NaN = 0; ACTIVE = 0).
+     *
+     *
+     * @return the tier tick read this step ({@link OwnChargeResumeLaw#NO_TICK} = no information), or
+     *         {@link #TIER_UNREAD} when the step did not read it
+     */
+    private long stepReplicaCharge(ShipSystemAPI sys, ServerEntityPose pose, FoeSystemWindowLaw.Window win,
+            long openTick, long entityId, long simTick) {
+        ReplicaChargeResumeLaw.Memory m = win.charge;
+        if (m.phase == ReplicaChargeResumeLaw.UNARMED || openTick != win.key) {
+            return TIER_UNREAD;
+        }
+        int localCode = OwnEngineStateLane.ownChargeCode(sys);
+        boolean localActive = sys.isActive();
+        long tierTick = TIER_UNREAD;
+        if (m.phase == ReplicaChargeResumeLaw.PENDING || OwnChargeResumeLaw.holdKept(localCode)) {
+            tierTick = readTierTick(pose, simTick);
+        }
+        long stepTier = tierTick == TIER_UNREAD ? OwnChargeResumeLaw.NO_TICK : tierTick;
+        boolean hasState = pose != null && pose.hasSystemState();
+        int wire = hasState ? pose.systemStateCode() : OwnChargeResumeLaw.UNKNOWN;
+        long armTick = m.armTick;
+        int out = ReplicaChargeResumeLaw.step(m, localCode, localActive,
+                hasState && stepTier != OwnChargeResumeLaw.NO_TICK, wire, stepTier, simTick);
+        if (out == ReplicaChargeResumeLaw.RELEASE_WIRE) {
+            logChargeRelease(entityId, simTick, "wire");
+        } else if (out == ReplicaChargeResumeLaw.RELEASE_CAP) {
+            logChargeRelease(entityId, simTick, "cap");
+        } else if (out == ReplicaChargeResumeLaw.RELEASE_LOCAL) {
+            logChargeRelease(entityId, simTick, "local");
+        } else if (out == ReplicaChargeResumeLaw.WRITE) {
+            int code = ReplicaChargeResumeLaw.writeState(wire);
+            ShipSystemAPI.SystemState target = PredictReconcileCombatPlugin.systemStateForCode(code);
+            if (target == null) {
+                return tierTick; // a RESUME verdict reads the wire IN or ACTIVE, so the law never writes another state
+            }
+            if (plugin.spawnGate.gatesSeed(sys, target)) {
+                m.meter.releasedGate++;
+                logChargeRelease(entityId, simTick, "gate");
+                return tierTick;
+            }
+            float p = ReplicaChargeResumeLaw.writeProgress(code, pose.systemEffectLevel());
+            sys.forceState(target, p);
+            plugin.foeEngineLane.log("predict foe-charge RESUME e=" + entityId + " @tick=" + simTick
+                    + " state=" + target + " p=" + PredictReconcileCombatPlugin.fmt4(p)
+                    + " src=" + (code == OwnChargeResumeLaw.IN ? "tier" : "zero") + " wire=" + wire
+                    + " tierTick=" + stepTier + " armTick=" + armTick);
+        }
+        return tierTick;
+    }
+
+    /** The release row: ids, ticks and the release cause only (wire, cap, local, gate).
+     * */
+    private void logChargeRelease(long entityId, long simTick, String why) {
+        plugin.foeEngineLane.log("predict foe-charge RELEASE e=" + entityId + " @tick=" + simTick + " why=" + why);
+    }
+
+    /**
+     * This hull's system tier tick off the frame's one age stamp ({@code plugin.frameAges}): the tick the
+     * server last asserted its system tier, or {@link OwnChargeResumeLaw#NO_TICK} for no information (no
+     * pose, no stamp, a stamp of another tick than this snapshot's = torn, the hull absent from the stamp,
+     * or its tier never asserted). One linear scan of the stamp ({@code AgeStamp.byId}).
+     *
+     */
+    private long readTierTick(ServerEntityPose pose, long simTick) {
+        PredictReconcileCombatPlugin.AgeStamp ages = plugin.frameAges;
+        if (pose == null || ages == null || ages.simTick() != simTick) {
+            return OwnChargeResumeLaw.NO_TICK;
+        }
+        cc.starsector.client.net.SnapshotChunkMerger.TierTicks t = ages.byId(pose.entityId());
+        return t != null && t.systemTick() != cc.starsector.client.net.SnapshotChunkMerger.NEVER_ASSERTED
+                ? t.systemTick() : OwnChargeResumeLaw.NO_TICK;
+    }
+
+    /**
+     * The wire tier's say over a PRESS verdict on this fresh frame ({@link FoeSystemWindowLaw#tierRule}; the WHY and
+     * the measured case are its javadoc). The hull's tier tick is read off the frame's one age stamp only when the
+     * charge step has not read it ({@link #TIER_UNREAD}), so the stamp's scan still runs at most once a frame per
+     * hull, and only on a frame that would press. No pose, no system state on it, no stamp or a torn one = no
+     * information: {@link FoeSystemWindowLaw#TIER_NONE}, and the press runs as it did before this rule.
+     *
+     */
+    private int pressTierRule(ShipSystemAPI sys, ServerEntityPose pose, FoeSystemWindowLaw.Window win, boolean toggle,
+            long tierTick, long simTick) {
+        if (pose == null || !pose.hasSystemState()) {
+            return FoeSystemWindowLaw.TIER_NONE;
+        }
+        long tier = tierTick != TIER_UNREAD ? tierTick : readTierTick(pose, simTick);
+        PredictReconcileCombatPlugin.AgeStamp ages = plugin.frameAges;
+        boolean good = ReplicaChargeResumeLaw.goodRead(ages != null ? ages.simTick() : OwnChargeResumeLaw.NO_TICK,
+                simTick, tier);
+        return FoeSystemWindowLaw.tierRule(FoeSystemWindowLaw.PRESS, toggle, good, tier, win.key, pose.systemStateCode(),
+                OwnEngineStateLane.ownChargeCode(sys),
+                win.charge == null || win.charge.phase == ReplicaChargeResumeLaw.UNARMED);
+    }
+
+    /**
+     * The hull's replica charge memory, minted on the first call (never per frame), counting into
+     * {@link #foeChargeResumeMeter}.
+     */
+    private ReplicaChargeResumeLaw.Memory chargeMemory(FoeSystemWindowLaw.Window win) {
+        if (win.charge == null) {
+            win.charge = new ReplicaChargeResumeLaw.Memory(foeChargeResumeMeter);
+        }
+        return win.charge;
+    }
+
+    /**
+     * Drops the hull's live replica charge arm with no write and clears its CANCEL-gate memory
+     * ({@link ReplicaChargeResumeLaw#reset}): the safe side when command of the hull transfers. A hull with
+     * no window record or no charge memory is left as it is.
+     */
+    void resetReplicaCharge(ShipAPI hull) {
+        FoeSystemWindowLaw.Window win = hull != null ? foeSystemWindows.get(hull) : null;
+        if (win != null && win.charge != null) {
+            ReplicaChargeResumeLaw.reset(win.charge);
         }
     }
 

@@ -23,9 +23,9 @@ import java.util.Objects;
  * engines carries its first 32 (fail-soft). {@code controllerState} ({@code 0}
  * ACTIVE / {@code 1} FLAMING_OUT / {@code 2} FLAMED_OUT) is carried for
  * METERS/validation and is never force-applied as a LEVEL, to any ship. The one exception:
- *on the OWN ship, the code's {@code 0} to {@code 1}/{@code 2} EDGE makes the
+ *the code's {@code 0} to {@code 1}/{@code 2} EDGE makes the
  * client call the engine's own one-shot {@code forceFlameout()} (the call the server's engine made at
- * a Burn Drive ram; the client's {@code OwnFlameoutMirrorLaw}), because a live local burn makes the
+ * a Burn Drive ram; the client's {@code OwnFlameoutMirrorLaw} and its {@code ReplicaMemory}), because a live local burn makes the
  * engine refuse the last per-engine disable; the END still rides the per-engine bits. Keyed by {@code entityId} to the
  * same stable network identity as the ship's {@link AuthoritativeEntitySnapshot};
  * like the other snapshot tiers it carries only scalar, version-independent state and
