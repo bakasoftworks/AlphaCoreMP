@@ -2,6 +2,15 @@
 
 What changed in each AlphaCoreMP release, newest first. The downloads ride each release on its GitHub release page.
 
+## 0.7.5 - 2026-12-02
+
+- Your own vent: the server now starts one vent per press. The 0.7.4 server kept re-pressing for as long as your screen still showed the vent, so any flux the ship gained in that time started a second vent.
+- If your shield was up when you vented, the 0.7.4 server could also raise it for single frames. It now stays down while your own vent lasts.
+- Your own Burn Drive: the server now takes a press as soon as the drive is ready, even while the ship is still over its top speed. The 0.7.4 server waited for the ship to slow down first, 5 seconds in the test. The same goes for the other systems that boost speed; only Burn Drive was tested.
+- After a vent, weapons you hold fire on now fire on the server as soon as its vent ends; the 0.7.4 server kept them blocked until your own vent ended.
+- Still possible: a vent pressed with almost no flux on the server can start again if the ship gains flux while your screen still shows the vent.
+- All of this is the server's side, measured on the real game engine in a scripted test. Your screen's side and a played match are not tested yet.
+
 ## 0.7.4 - 2026-12-02
 
 - Rams: an enemy ship the server flames out now goes dark on your screen as soon as the server's update arrives, and its Burn Drive then normally ends with the server's instead of early; 0.7.3 could show that flameout late.

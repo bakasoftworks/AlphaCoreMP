@@ -143,6 +143,12 @@ public final class PilotApplyState {
     private final int retryBudgetTicks;
     private final int declaredFireTimeoutTicks;
     boolean prevVentBit; // pkg-private: EngineCombatBinding reads it (former nestmate)
+    /**
+     * Set once this bit-8 hold has read the server hull venting; cleared on a low bit, on a rising edge and at
+     * hull loss. While set, the bit-8 mismatch re-press is off for the rest of the hold (the law and its
+     * residual: {@code PilotCommandApplier.applyVentBit}).
+     */
+    boolean ventSeenThisHold;
     boolean prevRetreatBit; // pkg-private: EngineCombatBinding reads it (former nestmate) // retreat bit-9 edge memory (the prevVentBit idiom)
     boolean retreatRearmPending; // pkg-private: EngineCombatBinding reads it (former nestmate) // set at hull loss — a held-TRUE bit-9 (sampled off the PRE-loss body, e.g. a client mid ghost-dive) is ignored until one bit-false frame proves the client samples its fresh hull (fly_in t22096 → HULL_DEPARTED t22097)
     long shieldHoldTicks; // pkg-private: EngineCombatBinding reads it (former nestmate) // ticks the bit-10 hold replay issued TOGGLE_SHIELD_OR_PHASE_CLOAK
@@ -1068,6 +1074,7 @@ public final class PilotApplyState {
         // class — the next applied frame inits the seq, never arms). The refield gate itself is
         // armed by the fly-in seam (armRefieldGateIfPending), which knows the fly-in tick.
         prevVentBit = false;
+        ventSeenThisHold = false;
         fireEdge.lastFireEdgeSeq = -1;
         fireEdge.latchArmed = false;
         fireEdge.latchSawLostTap = false;

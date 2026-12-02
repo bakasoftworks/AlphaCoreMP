@@ -565,6 +565,30 @@ final class PilotCommandApplier {
      * accept row and leaves the hold un-accepted. IN / ACTIVE / OUT and an unreadable state record nothing:
      * a replayed toggle press there would fold a live system.
      *
+     *
+     * <p><b>A readable IDLE outranks {@code isActive()}:</b> a true {@code isActive()} counts as an engaged hold
+     * (no press, the hold accepted, the {@code canAct=n/a-active} edge row) only while the charge state does
+     * NOT read IDLE; a non-IDLE or unreadable state keeps that early return. Active with a readable IDLE takes
+     * the state gate's IDLE path (the {@code canBeActivated} guard, then the press, with its rows and accept logic).
+     * Why: the engine's charge tracker takes a use-press at IDLE on its own state and the system's
+     * {@code canBeActivated()} and never reads {@code isActive()},
+     * while a system class may hold its own {@code isActive()} true past the cycle: Burn
+     * Drive's post-burn clamp is set on the OUT to COOLDOWN step and stays set until the hull is back under its
+     * top speed, which can outlast the cooldown. Under that
+     * clamp the held bit sat IDLE with no press where the engine takes one.
+     * The state is read once per tick, before the
+     * {@code isActive()} branch.
+     *
+     * <p><b>No activation under a held vent bit:</b> while its own body vents, the client holds the system bit at
+     * its pre-vent level, and
+     * its engine refuses a system press on a venting body (the activation's flux raise fails while venting) while
+     * the vent's first advance forces an engaged system out:
+     * beside a high vent bit, a high system bit is never a
+     * press the client's engine took. Once the server's own vent had ended, that bit met an IDLE server system and
+     * started it where the client's never started. So under
+     * it the IDLE (or unreadable-state) path presses nothing and reads no {@code canBeActivated}, the COOLDOWN branch
+     * records no shim-only press, and the hold stays un-accepted; the engaged returns above that point and the bit-LOW
+     * cancel mirror are unchanged.
      */
     private boolean applySystemBit(Object ship, int held, long simTick, long wireId,
             PilotApplyState state) {
@@ -609,6 +633,7 @@ final class PilotCommandApplier {
             }
             return false; // a cancel press is metered, never reported as an activation
         }
+        boolean ventHeld = (held & (1 << WIRE_BIT_VENT_FLUX)) != 0; // read once: no activation under it (javadoc)
         Object sys = invoke(shipGetSystem, ship, "ShipAPI.getSystem");
         if (sys == null) {
             return false; // no primary system on this ship
@@ -628,22 +653,23 @@ final class PilotCommandApplier {
             return false;
         }
         boolean active = Boolean.TRUE.equals(invoke(systemIsActive, sys, "ShipSystemAPI.isActive"));
-        if (active) {
+        String sysState = readSystemStateName(sys); // read once: a readable IDLE outranks isActive() (javadoc)
+        if (active && !"IDLE".equals(sysState)) {
             state.sysHoldAccepted = true; // engaged during this hold — not a dead press
             if (pressEdge) {
                 sysintRow(state, "edge", simTick, wireId, ship, sys, " canAct=n/a-active");
             }
             return false; // already engaged — let it run; the held bit re-arms after it ends + cooldown
         }
-        String sysState = readSystemStateName(sys);
         if (sysState != null) {
             if (!"IDLE".equals(sysState)) {
                 if ("IN".equals(sysState) || "ACTIVE".equals(sysState) || "OUT".equals(sysState)) {
                     state.sysHoldAccepted = true; // engaged by state though isActive() reads false
                 } else if ("COOLDOWN".equals(sysState)) {
-                    // Fast-time shim only: no pass-1 press, no accept row, still a dead hold (javadoc).
-                    state.sysShimOnlyPress = systemCanBeActivated == null || Boolean.TRUE.equals(
-                            invoke(systemCanBeActivated, sys, "ShipSystemAPI.canBeActivated"));
+                    // Fast-time shim only: no pass-1 press, no accept row, still a dead hold; none under a held
+                    // vent bit (javadoc).
+                    state.sysShimOnlyPress = !ventHeld && (systemCanBeActivated == null || Boolean.TRUE.equals(
+                            invoke(systemCanBeActivated, sys, "ShipSystemAPI.canBeActivated")));
                 }
                 if (pressEdge) {
                     sysintRow(state, "edge", simTick, wireId, ship, sys, " canAct=n/a-state");
@@ -656,6 +682,12 @@ final class PilotCommandApplier {
                 sysintRow(state, "edge", simTick, wireId, ship, sys, " canAct=n/a-on");
             }
             return false;
+        }
+        if (ventHeld) {
+            if (pressEdge) {
+                sysintRow(state, "edge", simTick, wireId, ship, sys, " canAct=n/a-vent");
+            }
+            return false; // the client's pre-vent level beside its own vent: never a press its engine took (javadoc)
         }
         boolean canActivate = systemCanBeActivated == null
                 || Boolean.TRUE.equals(invoke(systemCanBeActivated, sys, "ShipSystemAPI.canBeActivated"));
@@ -778,10 +810,10 @@ final class PilotCommandApplier {
     /**
      * Vent mismatch law. KEEPS the rising-edge press (issue VENT_FLUX once on a
      * fresh press; the engine's {@code ventFlux()} self-guards; counted {@code state.ventsIssued}),
-     * and ADDS a mismatch re-press: while bit 8 is HELD and the server hull is NOT venting
-     * ({@code getFluxTracker().isVenting()}), press once per tick (counted
-     * {@code state.ventRePresses}). Why: the client's bit mirrors its own engine's ACCEPTED vent
-     * state, so a held bit with a non-venting server hull means the server's press was eaten (or a
+     * and ADDS a mismatch re-press: while bit 8 is HELD, the server hull is NOT venting
+     * ({@code getFluxTracker().isVenting()}) and this hold has not yet SEEN it venting (the seen-vent latch
+     * below), press once per tick (counted {@code state.ventRePresses}). Why: the client's bit mirrors its
+     * own engine's ACCEPTED vent state, so a held bit with a non-venting server hull means the server's press was eaten (or a
      * refused first press) — the re-press is vanilla key-mash and converges when the engine's own
      * gate opens. <b>Observed in play: a vent works during phase,
      * but it takes the ship out of phase cloak</b> — the player lane vents while phased
@@ -795,6 +827,20 @@ final class PilotCommandApplier {
      * = rising-edge only (external meters/asserts keep meaning); re-presses live in the state
      * counters only. Flux handles null (fakes without flux seams) ⇒ fall back to today's pure
      * rising-edge law — fail-open to the proven behavior, byte-identity kept.
+     *
+     * <p><b>Seen-vent latch:</b> {@code state.ventSeenThisHold} is set on a held tick that reads
+     * {@code isVenting()} true and cleared on a LOW bit, on the rising edge (before its press) and at hull loss.
+     * Once set, a held bit with a non-venting hull presses nothing more for that hold. Why: the bit is the
+     * client's own vent level, and the client's vent outlasts the server's whenever its local flux sits above the
+     * server's; every tick of that tail would otherwise start a NEW real server vent, because {@code ventFlux()}
+     * starts one at any flux, zero included. A refused
+     * or eaten first press never reads venting, so the re-press still converges when the engine's gate opens:
+     * an overload, a zero vent rate, a one-frame command
+     * block. Residual, unchanged from before the latch: a press
+     * at a server flux within one frame's vent amount starts and ends its vent inside ONE engine advance
+     * ({@code ventFlux()} from the command loop, then the flux advance ends it at zero),
+     * so no read between advances sees it
+     * venting and that hold keeps the per-tick re-press.
      */
     private boolean applyVentBit(Object ship, int held, PilotApplyState state) {
         if (weaponCommandVent == null) {
@@ -802,6 +848,9 @@ final class PilotCommandApplier {
         }
         boolean ventBit = (held & (1 << WIRE_BIT_VENT_FLUX)) != 0;
         boolean issued = false;
+        if (!ventBit || !state.prevVentBit) {
+            state.ventSeenThisHold = false; // a low bit or a fresh hold: no vent seen in it yet
+        }
         if (ventBit && !state.prevVentBit) {
             invoke(playerShipGiveCommand, ship, "ShipAPI.giveCommand(VENT_FLUX)", weaponCommandVent, null, 0);
             state.ventsIssued++;
@@ -810,7 +859,9 @@ final class PilotCommandApplier {
             Object tracker = invoke(shipGetFluxTracker, ship, "ShipAPI.getFluxTracker");
             Boolean venting = tracker == null ? null
                     : asBoolean(invoke(fluxIsVenting, tracker, "FluxTrackerAPI.isVenting"));
-            if (Boolean.FALSE.equals(venting)) {
+            if (Boolean.TRUE.equals(venting)) {
+                state.ventSeenThisHold = true; // this hold's vent ran on the server: never re-press it
+            } else if (Boolean.FALSE.equals(venting) && !state.ventSeenThisHold) {
                 invoke(playerShipGiveCommand, ship, "ShipAPI.giveCommand(VENT_FLUX)",
                         weaponCommandVent, null, 0);
                 state.ventRePresses++;
@@ -957,7 +1008,7 @@ final class PilotCommandApplier {
      * FLIPS desired, command-free ticks KEEP state, and raises
      * start only from IDLE (mid-retraction presses are swallowed while
      * the unfold fraction stays frozen). Press iff
-     * {@code bit ? (!isOn() && getActiveArc()==0f) : isOn()} — raise only at idle (idle ⇔ that
+     * {@code bit ? (!isOn() && getActiveArc()==0f) : isOn()} (save the vent-bit rule below) — raise only at idle (idle ⇔ that
      * exact predicate: unfold is 0 only at IDLE, frozen &gt;0 through the 0.35 s retraction),
      * lower only while on, NEVER press mid-retraction — the vanilla shield AI's own gating
      * driven by the wire bit. A press eaten by the
@@ -975,6 +1026,13 @@ final class PilotCommandApplier {
      * (shieldless hull) is skipped so {@code shieldHoldTicks} stays an issue meter. Unbound seams
      * = no-op byte-identical; an unavailable phase-cloak, isOn, or getActiveArc read FAILS CLOSED
      * (without them the lane could toggle a cloak hull or flip-cancel a mid-retraction shield).
+     *
+     * <p><b>No raise under a held vent bit:</b> a high bit 10 beside a high bit 8 in the same frame presses nothing.
+     * The client keeps sending its pre-vent shield level while its own body vents (its lockout mask),
+     * and a venting body has no shield, so
+     * that bit is never a live shield; once the server's own vent ends, and the seen-vent latch no longer re-presses
+     * it, a raise here would put up a shield the client never had. A low bit 10 still lowers a raised shield exactly
+     * as before, and the cloak lane is untouched.
      */
     private void applyShieldBit(
             Object ship, int held, cc.starsector.server.runtime.PilotIntentFrame frame,
@@ -1006,6 +1064,9 @@ final class PilotCommandApplier {
         }
         boolean issue;
         if (bit) {
+            if ((held & (1 << WIRE_BIT_VENT_FLUX)) != 0) {
+                return; // the client's pre-vent level beside its own vent: never a live shield, never a raise
+            }
             // Raise gate: only from IDLE (idle ⇔ !isOn && activeArc==0 — the unfold fraction
             // stays frozen >0 through the 0.35s retraction, where a press flip-cancels desired).
             Object arcValue = invoke(shieldGetActiveArc, shield, "ShieldAPI.getActiveArc");
@@ -1056,6 +1117,15 @@ final class PilotCommandApplier {
      * (same-tick semantics aligned). Meter: {@code state.cloakToggleTicks} (round line
      * {@code cloak_toggles=}); {@link PilotApplyResult} NOT widened. A latched
      * dive FREEZES the lane (no toggle, mismatch withheld): {@link PilotApplyState#noteCloakDiveFreeze}.
+     *
+     * <p>No raise under a held vent bit: while its own body vents the client holds bit 11 at its pre-vent
+     * level (its vent lockout mask), and its engine refuses every cloak raise on a venting body and forces an
+     * up cloak OUT on the first venting advance, so beside the vent bit a high cloak bit is never a raise that
+     * engine took. Pressed anyway, it would raise the server's cloak on the first tick after the server's own
+     * vent ends, phasing on hard flux through a window the client never cloaked in. The drop direction stays live
+     * under the vent bit, and a withheld raise is not a dive freeze.
+     *
+     *
      */
     private void applyCloakBit(
             Object ship, int held, cc.starsector.server.runtime.PilotIntentFrame frame,
@@ -1070,6 +1140,9 @@ final class PilotCommandApplier {
         boolean bit = (held & (1 << WIRE_BIT_PHASE_CLOAK)) != 0;
         if (bit == on) {
             return;
+        }
+        if (bit && (held & (1 << WIRE_BIT_VENT_FLUX)) != 0) {
+            return; // the client's pre-vent level beside its own vent: never a live cloak, never a raise
         }
         // the bit-9 freeze's sibling — a dive owns the cloak.
         if (state.noteCloakDiveFreeze()) {

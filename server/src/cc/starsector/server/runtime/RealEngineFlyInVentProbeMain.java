@@ -58,16 +58,20 @@ import java.util.TreeSet;
  * nothing) / {@code GATE_FAILED} / infra; 2 = boot / fly-in / step threw (stack printed).
  * A wrapper script runs it. NEVER calls {@code getPlayerShip()}.
  * Pure probe, no product code touched.
+ *
+ * <p>Shared, never copied: {@link #boot}, {@link #quietOthers}, the frame builders, the rig and the
+ * context are package-private so {@link RealEngineHeldBitProbeMain} drives the same boot and the
+ * same frames.
  */
 public final class RealEngineFlyInVentProbeMain {
 
-    private static final String SHIP_API = "com.fs.starfarer.api.combat.ShipAPI";
-    private static final String FLUX_TRACKER_API = "com.fs.starfarer.api.combat.FluxTrackerAPI";
+    static final String SHIP_API = "com.fs.starfarer.api.combat.ShipAPI";
+    static final String FLUX_TRACKER_API = "com.fs.starfarer.api.combat.FluxTrackerAPI";
     private static final String LWJGL_VECTOR2F_CLASS = "org.lwjgl.util.vector.Vector2f";
 
     private static final String P = "flyin-vent-probe";
-    private static final long SEAT_WIRE_ID = 1L;
-    private static final int SEAT_ID = 1;
+    static final long SEAT_WIRE_ID = 1L;
+    static final int SEAT_ID = 1;
     private static final float AIM_AHEAD_SU = 1000f;
     /** The drive must read off this many consecutive ticks before an arm ends. */
     private static final int OFF_SETTLE_TICKS = 30;
@@ -76,7 +80,7 @@ public final class RealEngineFlyInVentProbeMain {
     private RealEngineFlyInVentProbeMain() {
     }
 
-    private static final class Rig {
+    static final class Rig {
         Object engine;
         Method getObjects;
         Method repoGetList;
@@ -100,7 +104,7 @@ public final class RealEngineFlyInVentProbeMain {
         Field vecY;
     }
 
-    private static final class Ctx {
+    static final class Ctx {
         Rig rig;
         EngineCombatBinding binding;
         EngineBackedCombatStepBoundary step;
@@ -202,7 +206,7 @@ public final class RealEngineFlyInVentProbeMain {
 
     // ---------------------------------------------------------------- boot + rig
 
-    private static void boot(Ctx c) throws Exception {
+    static void boot(Ctx c) throws Exception {
         EngineCombatBinding binding = RealEngineCombatBindingFactory.create(new TreeSet<Integer>());
         EngineBackedCombatWorldState world = new EngineBackedCombatWorldState(binding);
         c.binding = binding;
@@ -253,7 +257,7 @@ public final class RealEngineFlyInVentProbeMain {
     }
 
     /** Kill-free rig: every non-seat hull loses its AI + holds fire (idempotent per fly-in). */
-    private static void quietOthers(Ctx c) throws Exception {
+    static void quietOthers(Ctx c) throws Exception {
         List<?> ships = (List<?>) c.rig.repoGetList.invoke(c.rig.getObjects.invoke(c.rig.engine),
                 c.rig.shipClass);
         for (Object s : new ArrayList<Object>(ships)) {
@@ -376,13 +380,22 @@ public final class RealEngineFlyInVentProbeMain {
     }
 
     private static PilotIntentFrame frame(Ctx c, int echo, int held) throws Exception {
+        return frame(c, echo, held, false);
+    }
+
+    /**
+     * A frame for the seat hull: cursor and facing on its own facing, aim {@link #AIM_AHEAD_SU}
+     * ahead, weapon group 0 selected, {@code fireHeld} as given (the held-bit probe's fire arm).
+     *
+     */
+    static PilotIntentFrame frame(Ctx c, int echo, int held, boolean fireHeld) throws Exception {
         float facing = (Float) c.rig.shipGetFacing.invoke(c.ship);
         facing = ((facing % 360f) + 360f) % 360f;
         Object loc = c.rig.shipGetLocation.invoke(c.ship);
         double rad = Math.toRadians(facing);
         float aimX = c.rig.vecX.getFloat(loc) + (float) (Math.cos(rad) * AIM_AHEAD_SU);
         float aimY = c.rig.vecY.getFloat(loc) + (float) (Math.sin(rad) * AIM_AHEAD_SU);
-        return new PilotIntentFrame(SEAT_WIRE_ID, Math.max(0, echo), facing, held, false, 0,
+        return new PilotIntentFrame(SEAT_WIRE_ID, Math.max(0, echo), facing, held, fireHeld, 0,
                 facing, aimX, aimY, 0, PilotIntentFrame.TARGET_ABSENT, 0,
                 PilotIntentFrame.TUBE_ORDINAL_ABSENT);
     }
@@ -437,7 +450,7 @@ public final class RealEngineFlyInVentProbeMain {
         return null;
     }
 
-    private static Throwable unwrap(Throwable t) {
+    static Throwable unwrap(Throwable t) {
         Throwable cause = t;
         while (cause instanceof InvocationTargetException && cause.getCause() != null) {
             cause = cause.getCause();
@@ -445,7 +458,7 @@ public final class RealEngineFlyInVentProbeMain {
         return cause;
     }
 
-    private static String f1(float f) {
+    static String f1(float f) {
         return String.format(Locale.ROOT, "%.1f", f);
     }
 

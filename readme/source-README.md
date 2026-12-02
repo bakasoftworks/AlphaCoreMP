@@ -169,7 +169,7 @@ This is a pre-release, and a player will still see these:
 - Damage shown on an enemy that is then taken back: about a tenth of the damage shown on ships, more on fighters.
 - An occasional Breach missile flying off its line.
 - A ship flying into the battle can show its travel drive about a second too long.
-- Your own carrier's vent may start a second time on its own.
+- A vent pressed with almost no flux on the server may start a second time on its own.
 - The `/help` overlay holds the ship keys until you press Esc or Tab.
 - On Linux, the voice chat's delay to the speaker has not been measured.
 - Over a long session, especially with carriers, the player's game can still grow in memory: 0.7.3 frees most ships that leave the battle, but growth over hours has not been re-measured.
