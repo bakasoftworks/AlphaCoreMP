@@ -471,6 +471,35 @@ public final class ServerOpsCoreSelftest {
             check(lifeFailure(pointer, 0L) == null, "a pointer off the flight-<stamp> shape = null");
             check(firstExceptionLine(flight.resolve("lives").resolve("life-9.err.log")).isEmpty(),
                     "missing err log = no exception line");
+            // A long-failing Start's receipt passes 16 KiB (about 100 B a
+            // refunded life); both ops GUI receipt readers read its TAIL, so the terminal row and the LATEST life
+            // failure are seen past where a 16 KiB head stops.
+            Path longRun = lane.resolve("long");
+            Path longFlight = longRun.resolve("flight-20260830-002700");
+            Files.createDirectories(longFlight.resolve("lives"));
+            StringBuilder longRows = new StringBuilder("supervisor_pid=4242\n");
+            for (int i = 1; i <= 200; i++) {
+                longRows.append("life=").append(i).append(" pid=").append(10_000 + i).append('\n')
+                        .append("life=").append(i).append(" timer_optout=0\n")
+                        .append("life=").append(i).append(" exit=").append(i == 200 ? 3 : 1).append('\n');
+                if (i < 200) {
+                    longRows.append("life=").append(i).append(" budget_refunded=true ran_s=601\n");
+                }
+            }
+            longRows.append("relaunch_budget_exhausted=true lives=200\n");
+            Files.writeString(longFlight.resolve(RECEIPT_FILE), longRows.toString(), StandardCharsets.UTF_8);
+            Path longPointer = Files.writeString(longRun.resolve("latest.txt"), "flight-20260830-002700\n",
+                    StandardCharsets.UTF_8);
+            check(Files.size(longFlight.resolve(RECEIPT_FILE)) > 16_384, "receipt-tail fixture: the receipt is "
+                    + Files.size(longFlight.resolve(RECEIPT_FILE)) + " B, not past the 16 KiB window");
+            LaneFollow.TerminalRow longTerm = LaneFollow.terminalRowOf(longFlight);
+            check(longTerm != null && longTerm.kind() == LaneFollow.Terminal.BUDGET_EXHAUSTED && longTerm.lives() == 200,
+                    "receipt-tail: a 16 KiB+ receipt's terminal row reads " + longTerm + " (flips if terminalRowOf"
+                            + " reads the receipt's head again: the row lies past it)");
+            LifeFailure longLife = lifeFailure(longPointer, Files.getLastModifiedTime(longPointer).toMillis() - 5_000L);
+            check(longLife != null && longLife.life() == 200 && longLife.exitCode() == 3 && longLife.exhausted(),
+                    "receipt-tail: a 16 KiB+ receipt's life failure reads " + longLife + " (flips if lifeFailure reads"
+                            + " the head again: an older life, no exhausted budget)");
             // A premain refusal ends the JVM in the agent; its row,
             // ahead of the JVM's trace, reaches the host in words with the remedy for its family.
             Path refusedErr = Files.writeString(flight.resolve("lives").resolve("life-2.err.log"),

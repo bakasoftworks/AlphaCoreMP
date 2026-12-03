@@ -752,7 +752,9 @@ public final class PilotIntentCombatServerMain {
      * {@code SeatRebind.mountStationModule}/{@code dismountStationModule}
      * (MOUNT-EXISTING re-key + its dismount reverse). Re-throws as {@code IOException} (the
      * hook-layer idiom, the seatSuicide twin) — an engine re-key failure is fatal, never
-     * per-session.
+     * per-session. The one exception is a mount's
+     * {@code ModuleMountRefused} (the claimed slot's module is gone), passed through UNWRAPPED so
+     * {@code ModuleMountHook.mountOrStale} reads it as a stale claim, never a serve end.
      */
     private static ModuleMountHook buildModuleMountHook() {
         return new ModuleMountHook() {
@@ -762,6 +764,8 @@ public final class PilotIntentCombatServerMain {
                 try {
                     return SeatRebind.mountStationModule(
                             seatId, seatWireId, slotId, expectedModuleVariantId);
+                } catch (cc.starsector.server.bridge.ModuleMountRefused refused) {
+                    throw refused;
                 } catch (RuntimeException mountFailure) {
                     throw new IOException("module mount failed: "
                             + mountFailure.getMessage(), mountFailure);

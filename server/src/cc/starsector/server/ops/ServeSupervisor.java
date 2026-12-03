@@ -30,7 +30,8 @@ import cc.starsector.server.platform.ActivationGate;
  * {@code relaunch_budget_exhausted=}) reads a Java-written receipt unchanged:
  * {@code supervisor_pid=<pid>} (first), then on a packed start that swept old flight folders
  * {@code retention kept=<k> removed=<n> failed=<f> freed_mib=<m>} ({@link ServeRetention.Result#receiptRow}, handed in
- * through {@link #rowAfterPid}), per life {@code life=N pid=<pid>},
+ * through {@link #rowAfterPid}), per life {@code life=N pid=<pid>}, {@code life=N start_ms=<epoch ms>} (the process's
+ * own start instant, omitted where the platform reports none; {@code ServerOpsKill} binds its life guard to it),
  * {@code life=N timer_optout=<rc>} ({@link TimerOptOut}), {@code life=N exit=<code>}, then on a failed life (not
  * 0, not 78, not stopped mid-life) {@code life=N budget_refunded=true ran_s=<whole seconds>} (it ran at least the
  * refund threshold and no stop is seen, below) and {@code life=N out_of_memory=true} (below); terminal
@@ -281,6 +282,17 @@ public final class ServeSupervisor {
                 code = -1;
             } else {
                 appendRow(receipt, "life=" + life + " pid=" + p.pid(), console);
+                // The life's own start instant. A Kill ends a receipt life only when the live process under
+                // its pid started then, never a later process wearing a recycled pid (ServerOpsKill.lifeStartFits).
+                long startMs;
+                try {
+                    startMs = p.info().startInstant().map(java.time.Instant::toEpochMilli).orElse(-1L);
+                } catch (RuntimeException unreadable) {
+                    startMs = -1L; // no row: a Kill then keeps its weaker flight window
+                }
+                if (startMs >= 0L) {
+                    appendRow(receipt, "life=" + life + " start_ms=" + startMs, console);
+                }
                 // The ONE host-facing line of a healthy life (the serve's own output goes to the log)
                 ServeLauncher.say(console, "serve-launcher: life " + life + " started (pid " + p.pid()
                         + (bindPort > 0 ? ", port " + bindPort : "") + "), output in " + outLog);

@@ -267,7 +267,7 @@ public final class LaneFollow {
     /**
      * THIS launch's terminal row — {@link #lifeFailure}'s
      * pointer law ({@link #flightDir}: mtime ≥ press − {@link #POINTER_SLACK_MS}, the
-     * {@code flight-<stamp>} shape) then {@link #parseTerminalRow} over the receipt's first 16 KB.
+     * {@code flight-<stamp>} shape) then {@link #parseTerminalRow} over the receipt's last 16 KB.
      * Anything missing = {@code null}; a read that throws = {@code null}, uncounted (there is no
      * counter; {@link #lifeFailure}'s read was never counted either).
      */
@@ -281,7 +281,7 @@ public final class LaneFollow {
      * uncounted like {@link #lifeFailure}'s read (the render falls back to the snapshot). */
     public static TerminalRow terminalRowOf(Path flightDir) {
         try {
-            return parseTerminalRow(readHead(flightDir.resolve(RECEIPT_FILE), 16_384).lines().toList());
+            return parseTerminalRow(receiptTailLines(flightDir.resolve(RECEIPT_FILE), 16_384));
         } catch (RuntimeException e) {
             return null;
         }
@@ -498,8 +498,7 @@ public final class LaneFollow {
             if (dir == null) {
                 return null;
             }
-            LifeFailure f = parseLifeFailure(
-                    readHead(dir.resolve(RECEIPT_FILE), 16_384).lines().toList());
+            LifeFailure f = parseLifeFailure(receiptTailLines(dir.resolve(RECEIPT_FILE), 16_384));
             if (f == null) {
                 return null;
             }
@@ -541,6 +540,55 @@ public final class LaneFollow {
             return new String(buf, 0, n, StandardCharsets.UTF_8);
         } catch (IOException | RuntimeException e) {
             return "";
+        }
+    }
+
+    /**
+     * A supervisor receipt's LAST {@code maxBytes} as its COMPLETE lines (UTF-8, bounded by
+     * construction: at most {@code maxBytes} + 1 bytes are read). WHY: a long-failing Start refunds
+     * its relaunch budget after every long life, so one flight's receipt grows without bound (about
+     * 100 B a refunded life), while every verdict its readers need (the terminal row, the latest
+     * life's pid and exit rows) sits at its END; a head read goes blind once the file passes the cap.
+     * Two cut lines are DROPPED: the window's first line when the window starts inside it (the byte
+     * before the window is read to tell), and a final line with no line break (the supervisor may be
+     * mid-append: a {@code life=N pid=123} cut from {@code 12345} still parses as a pid). A file
+     * inside the cap = every complete line. Missing / unreadable / {@code maxBytes <= 0} = empty;
+     * never throws.
+     *
+     */
+    static List<String> receiptTailLines(Path file, int maxBytes) {
+        try {
+            if (maxBytes <= 0 || file == null || !Files.isRegularFile(file)) {
+                return List.of();
+            }
+            try (java.nio.channels.SeekableByteChannel ch = Files.newByteChannel(file)) {
+                long size = ch.size();
+                long from = Math.max(0L, size - maxBytes);
+                long readFrom = from > 0L ? from - 1L : 0L;
+                java.nio.ByteBuffer buf = java.nio.ByteBuffer.allocate((int) (size - readFrom));
+                ch.position(readFrom);
+                while (buf.hasRemaining() && ch.read(buf) > 0) {
+                    // fill
+                }
+                byte[] b = buf.array();
+                int n = buf.position();
+                int start = 0;
+                if (from > 0L) {
+                    // byte 0 is the one before the window: the window's first line is whole only when it is a break
+                    while (start < n && b[start] != '\n') {
+                        start++;
+                    }
+                    start++;
+                }
+                int end = n;
+                while (end > start && b[end - 1] != '\n') {
+                    end--;
+                }
+                return end <= start ? List.of()
+                        : new String(b, start, end - start, StandardCharsets.UTF_8).lines().toList();
+            }
+        } catch (IOException | RuntimeException e) {
+            return List.of();
         }
     }
 

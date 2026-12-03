@@ -1437,6 +1437,7 @@ public final class RealEngineDemoRoster {
                                     + " guaranteed mid-round roster-bound kill");
                 }
                 List<String> moduleStableIds = new ArrayList<>(children.size());
+                List<String> childSlotIds = new ArrayList<>(children.size());
                 for (int m = 0; m < children.size(); m++) {
                     Object child = children.get(m);
                     if (child == null || !shipClass.isInstance(child)) {
@@ -1451,11 +1452,16 @@ public final class RealEngineDemoRoster {
                                         + " (getParentStation mismatch) — a detached module"
                                         + " would replicate as a free-floating hull");
                     }
-                    if (shipGetStationSlot.invoke(child) == null) {
+                    Object childSlot = shipGetStationSlot.invoke(child);
+                    if (childSlot == null) {
                         throw new RealEngineDemoRosterException(
                                 "station module " + m + " carries a null station slot — the"
                                         + " client's spec+slot-position module bind has no key");
                     }
+                    // The module mount's own slot read (getStationSlot().getId()); a non-String id
+                    // matches no census slot there, so it is gathered as null.
+                    Object childSlotId = childSlot.getClass().getMethod("getId").invoke(childSlot);
+                    childSlotIds.add(childSlotId instanceof String ? (String) childSlotId : null);
                     if (!Boolean.TRUE.equals(isShipAlive.invoke(engine, child))) {
                         throw new RealEngineDemoRosterException(
                                 "station module " + m + " is not engine-alive at deploy");
@@ -1471,6 +1477,27 @@ public final class RealEngineDemoRoster {
                                         + " hull the client already has");
                     }
                     moduleStableIds.add(moduleStable);
+                }
+                // LOUD, NEVER FATAL. WHY: a mod or a hand edit that re-cuts
+                // a station variant's modules leaves a census slot with no single child,
+                // and failing the deploy on it refused EVERY start of that host's server (the
+                // binding is built before the door opens: six lives, then the give-up) where 0.7.5
+                // played. The claim path degrades by itself: mountStationModule refuses such a
+                // claim (ModuleMountRefused no_child), the slot deadens for the round and the
+                // claimant flies a hull. The drift is told once per deploy, one row a slot, and the
+                // station_deploy row below drops its GREEN census word, which run-fortress-rig.ps1
+                // F-DEPLOY reads: drift in OUR OWN census data still reds a rig.
+                List<String> censusSlotIds = new ArrayList<>();
+                for (MatchDescriptors.ModuleSeat seat
+                        : MatchDescriptors.moduleSeatCensus(stationVariantId)) {
+                    censusSlotIds.add(seat.slotId());
+                }
+                int driftedSlots = 0;
+                for (String censusSlotId : censusSlotIds) {
+                    if (firstUnresolvedCensusSlot(List.of(censusSlotId), childSlotIds) != null) {
+                        driftedSlots++;
+                        System.out.println(censusDriftRow(stationVariantId, censusSlotId));
+                    }
                 }
                 // Growth known-keys seed: the modules are DEPLOY-lane hulls (the engine
                 // mints them inside the station's own spawn), so they must be seeded — else the
@@ -1542,7 +1569,10 @@ public final class RealEngineDemoRoster {
                         + " modules=" + moduleStableIds.size()
                         + " repo_ships=" + repoShips.size()
                         + " ledger_hulls=" + deployedShips.size()
-                        + " (census + F3 id readback + repo-membership asserts GREEN)");
+                        + (driftedSlots == 0
+                                ? " (census + F3 id readback + repo-membership asserts GREEN)"
+                                : " (F3 id readback + repo-membership asserts GREEN; module-seat"
+                                        + " census DRIFT slots=" + driftedSlots + ")"));
             }
             deployedHullStableIds = Collections.unmodifiableList(allHullStableIds);
             deployedSeatShipIds = seatWireIds;
@@ -1573,6 +1603,50 @@ public final class RealEngineDemoRoster {
                             + (cause.getMessage() == null ? "" : cause.getMessage()),
                     cause);
         }
+    }
+
+    /**
+     * The station deploy's census law: the first module-seat
+     * census slot id that does NOT resolve to exactly one child slot id (no child, or two or
+     * more), or null when every census slot resolves once. WHY: the module mount finds a claim's
+     * child by its station slot id, and a census slot no child carries reads at claim time as a
+     * liveness refusal, so census/engine drift would show as a destroyed module, so the deploy
+     * tells it LOUD (censusDriftRow), never fatal. Pure (no engine): the deploy readback hands
+     * it the children's slot ids.
+     *
+     * @param censusSlotIds the census slot ids in census order (empty = nothing to check)
+     * @param childSlotIds one slot id per deployed child (null = an id that matches nothing)
+     * @return the first offending census slot id, or null
+     */
+    public static String firstUnresolvedCensusSlot(List<String> censusSlotIds,
+            List<String> childSlotIds) {
+        for (String slotId : censusSlotIds) {
+            int matches = 0;
+            for (String childSlotId : childSlotIds) {
+                if (slotId.equals(childSlotId)) {
+                    matches++;
+                }
+            }
+            if (matches != 1) {
+                return slotId;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * LOUD, not fatal. The row of a module-seat census slot that does not
+     * resolve to exactly one deployed child: the deploy goes on, a claim on the slot is refused at
+     * the mount.
+     * Row law: a constant head, the station variant id (one of MatchDescriptors' own three), the
+     * census slot id quoted (OUR constant; it holds a space). No engine text, no player text.
+     */
+    public static String censusDriftRow(String stationVariantId, String censusSlotId) {
+        return "real-engine-demo-roster station_census_drift variant=" + stationVariantId
+                + " slot=" + cc.starsector.server.ops.PeerText.quote(censusSlotId)
+                + " (LOUD, not fatal: no single module sits in this module seat's slot, so a claim"
+                + " on it is refused at the respawn and the claimant flies a hull; a station"
+                + " variant a mod or an edit changed reads so)";
     }
 
     /**

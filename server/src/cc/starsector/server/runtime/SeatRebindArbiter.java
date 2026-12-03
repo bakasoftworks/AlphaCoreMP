@@ -830,8 +830,14 @@ public final class SeatRebindArbiter {
      * Fly-in drain re-check — CONSUMES the seat's claim either way (a stale claim never
      * survives to a later fly-in): exactly one of {@code token} (mount this slot) or
      * {@code staleReason} (LOUD line, then hull fly-in fallback) is non-null.
+     *
+     * <p>{@code logReason} is the stale reason as the host log
+     * row prints it, non-null exactly when {@code staleReason} is: the same words, with the other
+     * seat's INT id in place of its label. WHY: a seat label is a player-chosen name that may hold a
+     * double quote, so inside the row's quoted reason it could forge the row's own words; the
+     * claimant's chat line keeps the label. The destroyed variant is byte-same in both.
      */
-    public record ClaimTake(String token, String staleReason) {}
+    public record ClaimTake(String token, String staleReason, String logReason) {}
 
     /** Null when the seat has no pending claim; else the consumed {@link ClaimTake}. */
     public synchronized ClaimTake takeClaim(int seatId) {
@@ -840,14 +846,16 @@ public final class SeatRebindArbiter {
             return null;
         }
         if (deadTokens.contains(claimed)) {
-            return new ClaimTake(null, "module " + claimed + " destroyed - normal respawn");
+            String destroyed = "module " + claimed + " destroyed - normal respawn";
+            return new ClaimTake(null, destroyed, destroyed);
         }
         Integer pilot = mountedSeatByToken.get(claimed);
         if (pilot != null && pilot != seatId) {
             return new ClaimTake(null, "module " + claimed + " taken by " + seatLabel(pilot)
-                    + " - normal respawn");
+                    + " - normal respawn",
+                    "module " + claimed + " taken by seat " + pilot + " - normal respawn");
         }
-        return new ClaimTake(claimed, null);
+        return new ClaimTake(claimed, null, null);
     }
 
     /**

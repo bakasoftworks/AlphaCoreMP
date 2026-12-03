@@ -2,6 +2,14 @@
 
 What changed in each AlphaCoreMP release, newest first. The downloads ride each release on its GitHub release page.
 
+## 0.7.6 - 2026-12-02
+
+- Fortress matches: through 0.7.5, a player whose `/module` claim was on a station module that was already destroyed or removed ended the match for everyone at their next respawn. The server now turns that claim down: the player comes back in their own ship and the match goes on.
+- Still open: that player is not told why, and `/module` can list a destroyed module as free until a claim on it is turned down.
+- The same goes for a station a mod has changed: a claim on a module that is no longer there is turned down, where 0.7.5 ended the match. Not fixed yet: a claim on a module a mod has swapped for a different one still ends the match.
+- The ops GUI's "Kill (fallback)": after hundreds of failed restarts in one run (a day or more) it could force-end another program that had been given an old server's process number. It now reads the latest restart and checks the process's start time first; the stop reason shown is the latest one too.
+- Tested in scripted runs, not in a played match. On the real game engine: a removed module ended the 0.7.5 server and plays on now, and a claim on a destroyed module is turned down. No mod-changed station has been run: that case and the Kill change are covered by automated tests only.
+
 ## 0.7.5 - 2026-12-02
 
 - Your own vent: the server now starts one vent per press. The 0.7.4 server kept re-pressing for as long as your screen still showed the vent, so any flux the ship gained in that time started a second vent.

@@ -570,15 +570,19 @@ public final class SeatRebind {
                         break;
                     }
                 }
+                // The three LIVENESS checks (a child in the
+                // slot, parented to this round's base, engine-alive) throw ModuleMountRefused — a
+                // stale claim for the caller, never a serve end. All three run BEFORE the first
+                // engine mutation (the AI yield below), so a refusal leaves nothing half-mounted.
                 if (module == null) {
-                    throw new RealEngineDemoRosterException(
+                    throw new ModuleMountRefused(ModuleMountRefused.Kind.NO_CHILD,
                             "mountStationModule(seat=" + seatId + "): no live child module in slot '"
-                                    + slotId + "' — the module died/detached since the claim (the"
-                                    + " drain's stale re-check should have caught this)");
+                                    + slotId + "' — the module died or detached after the claim was"
+                                    + " taken (a stale claim)");
                 }
                 if (shipClass.getMethod("getParentStation").invoke(module)
                         != RealEngineDemoRoster.stationBaseShip) {
-                    throw new RealEngineDemoRosterException(
+                    throw new ModuleMountRefused(ModuleMountRefused.Kind.NOT_PARENTED,
                             "mountStationModule(seat=" + seatId + "): slot '" + slotId + "' module is"
                                     + " not parented to this round's station base");
                 }
@@ -586,7 +590,7 @@ public final class SeatRebind {
                 Object alive = engineClass.getMethod("isShipAlive", shipApiClass)
                         .invoke(engine, module);
                 if (!Boolean.TRUE.equals(alive)) {
-                    throw new RealEngineDemoRosterException(
+                    throw new ModuleMountRefused(ModuleMountRefused.Kind.NOT_ALIVE,
                             "mountStationModule(seat=" + seatId + "): slot '" + slotId
                                     + "' module is not engine-alive");
                 }
@@ -667,6 +671,8 @@ public final class SeatRebind {
                         DescriptorLayout.crPerMille(cr));
             } catch (RealEngineDemoRosterException e) {
                 throw e;
+            } catch (ModuleMountRefused refused) {
+                throw refused;
             } catch (Throwable t) {
                 Throwable cause = RealEngineDemoRoster.unwrap(t);
                 throw new RealEngineDemoRosterException(

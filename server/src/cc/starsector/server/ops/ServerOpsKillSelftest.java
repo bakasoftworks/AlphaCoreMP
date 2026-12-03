@@ -68,6 +68,7 @@ final class ServerOpsKillSelftest {
             killOrderRows(dir.resolve("kill-rows"));
             realChildRow(dir.resolve("run").resolve("ops").resolve("ops-status.txt"));
             knownLauncherRows(dir.resolve("known-rows"));
+            receiptTailRows(dir.resolve("tail-rows"));
         } finally {
             deleteTree(dir);
         }
@@ -215,23 +216,26 @@ final class ServerOpsKillSelftest {
         System.out.println("  PASS " + r3);
 
         // (3b) a running-life pid the lifeKillable guard refuses (the real wiring's
-        // start-time rule: a recycled pid) is SAID and left alone; the other life and THEN the launcher still go
+        // start-time rule: a recycled pid) is SAID and left alone; THEN the launcher still goes. The receipt's one
+        // candidate is its LAST life: the exited life 1 is never ended
         String r3b = "kill-order-life-guard";
         long lifeRecycled = 5_005L;
         Path stop3b = root.resolve("k3b").resolve("run").resolve("stop");
         java.util.Set<Long> alive3b = new java.util.HashSet<>(List.of(launcher, lifeRunning, lifeRecycled));
         List<Long> kills3b = new java.util.ArrayList<>();
-        List<String> receipt3b = List.of("supervisor_pid=" + launcher, "life=1 pid=" + lifeRunning,
+        List<String> receipt3b = List.of("supervisor_pid=" + launcher, "life=1 pid=" + lifeRunning, "life=1 exit=1",
                 "life=2 pid=" + lifeRecycled);
         ServerOpsKill.Outcome o3b = ServerOpsKill.killOrder(stop3b, 0L, launcher, alive3b::contains,
-                pid -> pid != lifeRecycled, pid -> {
+                (pid, recordedStartMs) -> pid != lifeRecycled, pid -> {
                     kills3b.add(pid);
                     alive3b.remove(pid);
                 }, () -> receipt3b, ms -> { }, 1_000L, 2_000L);
-        row(r3b, o3b.livesKilled().equals(List.of(lifeRunning)) && kills3b.equals(List.of(lifeRunning, launcher))
-                && alive3b.contains(lifeRecycled) && o3b.text().contains("pid " + lifeRecycled + " left alone"),
+        row(r3b, o3b.livesKilled().isEmpty() && kills3b.equals(List.of(launcher))
+                && alive3b.contains(lifeRecycled) && alive3b.contains(lifeRunning)
+                && o3b.text().contains("pid " + lifeRecycled + " left alone"),
                 "livesKilled " + o3b.livesKilled() + " kills " + kills3b + " text " + o3b.text()
-                        + " - flips if the guard-refused life is ended or unsaid, or the launcher is skipped / not last");
+                        + " - flips if the guard-refused life is ended or unsaid, an exited life is ended, or the"
+                        + " launcher is skipped / not last");
         System.out.println("  PASS " + r3b);
 
         // (3c) the writer ended at step 3 is ALSO a receipt life with no exit row (the supervisor
@@ -459,6 +463,299 @@ final class ServerOpsKillSelftest {
         List<String> orphan = new ServerOpsKill.FlightReceipt(pointer, 0L).get();
         row(r, orphan.size() == 2, "a no-launcher order was handed " + orphan + " - flips if the gate also swallows the"
                 + " receipt of an orphaned serve (pid 0 = no launcher known)");
+        System.out.println("  PASS " + r);
+    }
+
+    // ------------------------------------------------------------------ Receipt tail rows
+    // a long-failing Start's receipt grows past Kill's 64 KiB window
+    // (about 100 B a refunded life). FlightReceipt hands the TAIL, step (6)'s one candidate is the LAST life, a
+    // cut row is never a candidate, and the real guard binds a life to its recorded start. Temp dirs only; the
+    // one real child is ended in finally, never by an order here (its kills are recorded).
+
+    /** The receipt-tail rows, in this order (a head-read regression flips the first). */
+    private static void receiptTailRows(Path root) throws Exception {
+        longReceiptLastLifeRow(root.resolve("t1").resolve("run"));
+        longReceiptTerminalRow(root.resolve("t2").resolve("run"));
+        cutRowRow(root.resolve("t3"));
+        startBoundRow(root.resolve("t4"));
+        oneCandidateRow(root.resolve("t5"));
+    }
+
+    /** The head Kill once read: 64 KiB from byte 0. */
+    private static final int OLD_HEAD_BYTES = 65_536;
+    /** Exited refunded lives in the long fixtures (about 92 KB of CRLF rows, past the 64 KiB window). */
+    private static final int LONG_LIVES = 900;
+
+    /** Life i's pid (i in 1..lives): a {@code 5 + extra}-digit number unique per life; lives 1..60 take up to 2
+     * extra digits each until {@code shift} are spent (real pids vary in width; the shift moves where a fixed
+     * byte offset falls among the rows). */
+    private static long[] lifePids(int lives, int shift) {
+        long[] pids = new long[lives + 1];
+        for (int i = 1; i <= lives; i++) {
+            int extra = i <= 60 ? Math.min(2, Math.max(0, shift - 2 * (i - 1))) : 0;
+            long base = 1L;
+            for (int d = 1; d < 5 + extra; d++) {
+                base *= 10L;
+            }
+            pids[i] = base + i;
+        }
+        return pids;
+    }
+
+    /** Appends exited, refunded life {@code i} in the supervisor's Windows shape (CRLF rows). */
+    private static void exitedLife(StringBuilder sb, int i, long pid) {
+        sb.append("life=").append(i).append(" pid=").append(pid).append("\r\n")
+                .append("life=").append(i).append(" timer_optout=0\r\n")
+                .append("life=").append(i).append(" exit=1\r\n")
+                .append("life=").append(i).append(" budget_refunded=true ran_s=601\r\n");
+    }
+
+    /** Every pid in {@code pids[1..]} plus {@code launcher}: a fake world where each old pid is worn again. */
+    private static java.util.Set<Long> allAlive(long[] pids, long launcher) {
+        java.util.Set<Long> alive = new java.util.HashSet<>();
+        for (int i = 1; i < pids.length; i++) {
+            alive.add(pids[i]);
+        }
+        alive.add(launcher);
+        return alive;
+    }
+
+    /**
+     * Row {@code kill-order-long-receipt-last-life}: {@link #LONG_LIVES} - 1 exited lives, the last one running,
+     * and life K's pid row inside the OLD 64 KiB head with its exit row past it (the pid widths are steered until
+     * one life straddles; none = SETUP). Every old pid is alive in the fake world: ONLY the last life's pid is
+     * ended, then the launcher.
+     */
+    private static void longReceiptLastLifeRow(Path run) {
+        String r = "kill-order-long-receipt-last-life";
+        long launcher = 6_006L;
+        String[] text = new String[1];
+        long[][] pidsOut = new long[1][];
+        int[] straddle = {-1};
+        setup(r, () -> {
+            for (int shift = 0; shift <= 120 && straddle[0] < 0; shift++) {
+                long[] pids = lifePids(LONG_LIVES, shift);
+                StringBuilder sb = new StringBuilder("supervisor_pid=" + launcher + "\r\n");
+                int k = -1;
+                for (int i = 1; i < LONG_LIVES; i++) {
+                    int pidEnd = sb.length() + ("life=" + i + " pid=" + pids[i] + "\r\n").length();
+                    int exitTokenEnd = pidEnd + ("life=" + i + " timer_optout=0\r\n").length()
+                            + ("life=" + i + " exit=").length();
+                    if (k < 0 && pidEnd <= OLD_HEAD_BYTES && exitTokenEnd > OLD_HEAD_BYTES) {
+                        k = i;
+                    }
+                    exitedLife(sb, i, pids[i]);
+                }
+                sb.append("life=").append(LONG_LIVES).append(" pid=").append(pids[LONG_LIVES]).append("\r\n")
+                        .append("life=").append(LONG_LIVES).append(" timer_optout=0\r\n");
+                if (k > 0) {
+                    straddle[0] = k;
+                    pidsOut[0] = pids;
+                    text[0] = sb.toString();
+                }
+            }
+            if (straddle[0] < 0) {
+                throw new IllegalStateException("no pid layout puts a life across the old 64 KiB head");
+            }
+            writeFlight(run, java.time.LocalDateTime.now(), text[0]);
+        });
+        long[] pids = pidsOut[0];
+        long last = pids[LONG_LIVES];
+        long early = pids[straddle[0]];
+        java.util.Set<Long> alive = allAlive(pids, launcher);
+        List<Long> kills = new ArrayList<>();
+        ServerOpsKill.FlightReceipt receipt = new ServerOpsKill.FlightReceipt(run.resolve(ServeLauncher.POINTER_FILE),
+                launcher);
+        ServerOpsKill.Outcome o = ServerOpsKill.killOrder(run.resolve("stop"), 0L, launcher, alive::contains,
+                (pid, recordedStartMs) -> true, kills::add, receipt, ms -> { }, 1_000L, 0L);
+        row(r, o.terminalRow() == null && o.livesKilled().equals(List.of(last)) && kills.equals(List.of(last, launcher))
+                && !kills.contains(early), "livesKilled " + o.livesKilled() + " kills " + kills + " want [" + last
+                + ", " + launcher + "]; life " + straddle[0] + " (pid " + early + ") straddles the old head - flips if"
+                + " the receipt's head is read again (that exited life reads as running) or an earlier life is a"
+                + " candidate beside the last");
+        System.out.println("  PASS " + r);
+    }
+
+    /** Row {@code kill-order-long-receipt-terminal}: a receipt past 64 KiB ENDING in its terminal row: the row is
+     * seen, no life and no launcher is ended (every old pid alive in the fake world). */
+    private static void longReceiptTerminalRow(Path run) {
+        String r = "kill-order-long-receipt-terminal";
+        long launcher = 6_006L;
+        long[] pids = lifePids(LONG_LIVES, 0);
+        StringBuilder sb = new StringBuilder("supervisor_pid=" + launcher + "\r\n");
+        for (int i = 1; i <= LONG_LIVES; i++) {
+            exitedLife(sb, i, pids[i]);
+        }
+        String terminal = "stopped=true lives=" + LONG_LIVES;
+        sb.append(terminal).append("\r\n");
+        setup(r, () -> {
+            Path file = writeFlight(run, java.time.LocalDateTime.now(), sb.toString());
+            if (Files.size(file) <= ServerOpsKill.RECEIPT_TAIL_BYTES) {
+                throw new IllegalStateException("the fixture is only " + Files.size(file) + " B");
+            }
+        });
+        java.util.Set<Long> alive = allAlive(pids, launcher);
+        List<Long> kills = new ArrayList<>();
+        ServerOpsKill.FlightReceipt receipt = new ServerOpsKill.FlightReceipt(run.resolve(ServeLauncher.POINTER_FILE),
+                launcher);
+        ServerOpsKill.Outcome o = ServerOpsKill.killOrder(run.resolve("stop"), 0L, launcher, alive::contains,
+                (pid, recordedStartMs) -> true, kills::add, receipt, ms -> { }, 1_000L, 0L);
+        row(r, terminal.equals(o.terminalRow()) && kills.isEmpty() && o.livesKilled().isEmpty() && !o.launcherKilled(),
+                "terminal " + o.terminalRow() + " kills " + kills + " - flips if the terminal row past the first 64 KiB"
+                        + " is not seen (a head read) and the order ends a life or the launcher of a stopped serve");
+        System.out.println("  PASS " + r);
+    }
+
+    /** Row {@code kill-order-cut-row}: a final {@code life=N pid=} row with no line break (the supervisor
+     * mid-append: {@code 123} of a longer pid) is not a candidate; the shared reader drops a window's cut first
+     * line, keeps a first line the window starts exactly on, and hands every complete line of a file inside it. */
+    private static void cutRowRow(Path root) {
+        String r = "kill-order-cut-row";
+        long launcher = 8_008L;
+        long cut = 123L;
+        Path run = root.resolve("run");
+        setup(r, () -> writeFlight(run, java.time.LocalDateTime.now(), "supervisor_pid=" + launcher
+                + "\r\nlife=1 pid=11111\r\nlife=1 timer_optout=0\r\nlife=1 exit=1\r\nlife=2 pid=" + cut));
+        java.util.Set<Long> alive = new java.util.HashSet<>(List.of(launcher, cut, 11_111L));
+        List<Long> kills = new ArrayList<>();
+        ServerOpsKill.FlightReceipt receipt = new ServerOpsKill.FlightReceipt(run.resolve(ServeLauncher.POINTER_FILE),
+                launcher);
+        ServerOpsKill.Outcome o = ServerOpsKill.killOrder(run.resolve("stop"), 0L, launcher, alive::contains,
+                (pid, recordedStartMs) -> true, kills::add, receipt, ms -> { }, 1_000L, 0L);
+        row(r, o.livesKilled().isEmpty() && kills.equals(List.of(launcher)), "livesKilled " + o.livesKilled()
+                + " kills " + kills + " - flips if a final row with no line break is handed (the cut pid " + cut
+                + " reads as the running life and is ended)");
+        Path file = root.resolve("tail.txt");
+        setup(r, () -> Files.writeString(file, "life=7 exit=1\r\nlife=8 pid=55\r\n", StandardCharsets.US_ASCII));
+        List<String> midLine = LaneFollow.receiptTailLines(file, 13);
+        List<String> onLine = LaneFollow.receiptTailLines(file, 15);
+        List<String> midFirst = LaneFollow.receiptTailLines(file, 20);
+        List<String> whole = LaneFollow.receiptTailLines(file, 4_096);
+        List<String> missing = LaneFollow.receiptTailLines(root.resolve("no-such.txt"), 4_096);
+        row(r, midLine.isEmpty() && onLine.equals(List.of("life=8 pid=55")) && midFirst.equals(List.of("life=8 pid=55"))
+                && whole.equals(List.of("life=7 exit=1", "life=8 pid=55")) && missing.isEmpty(), "window 13 B "
+                + midLine + ", 15 B " + onLine + ", 20 B " + midFirst + ", whole " + whole + ", missing " + missing
+                + " - flips if a window's cut first line is handed, a whole first line is dropped, or a short file"
+                + " loses a complete line");
+        System.out.println("  PASS " + r);
+    }
+
+    /** One order through the REAL guard ({@link ServerOpsKill#lifeGuard}) over the flight {@code rows} stamped
+     * {@code stamp}: the launcher alive in the fake world, the child REALLY alive; kills recorded, never done. */
+    private static ServerOpsKill.Outcome guardedOrder(String r, Path run, java.time.LocalDateTime stamp, String rows,
+            long launcher, Process child, List<Long> kills) {
+        setup(r, () -> writeFlight(run, stamp, rows));
+        ServerOpsKill.FlightReceipt receipt = new ServerOpsKill.FlightReceipt(run.resolve(ServeLauncher.POINTER_FILE),
+                launcher);
+        long orderStartMs = System.currentTimeMillis();
+        return ServerOpsKill.killOrder(run.resolve("stop"), 0L, launcher,
+                pid -> pid == launcher || (pid == child.pid() && child.isAlive()),
+                ServerOpsKill.lifeGuard(receipt, orderStartMs), kills::add, receipt, ms -> { }, 1_000L, 0L);
+    }
+
+    /**
+     * Row {@code kill-order-start-bound}: the running life is a REAL child JVM. With the life's {@code start_ms=}
+     * row 5 s off the child's real start it is LEFT ALONE and said, though the flight window would pass it; with
+     * its real start it is ended; with no start row the flight window stands (a flight stamped before the child
+     * = ended, one stamped an hour after = left alone); an unreadable start is never a match.
+     */
+    private static void startBoundRow(Path root) {
+        String r = "kill-order-start-bound";
+        Process[] kid = new Process[1];
+        long[] startMs = new long[1];
+        try {
+            setup(r, () -> {
+                kid[0] = spawnChild();
+                startMs[0] = kid[0].info().startInstant()
+                        .orElseThrow(() -> new IllegalStateException("the child's start instant is unreadable"))
+                        .toEpochMilli();
+            });
+            Process child = kid[0];
+            long pid = child.pid();
+            long launcher = 7_007L;
+            java.time.ZoneId zone = java.time.ZoneId.systemDefault();
+            java.time.LocalDateTime before = java.time.LocalDateTime.ofInstant(
+                    java.time.Instant.ofEpochMilli(startMs[0] - 60_000L), zone);
+            java.time.LocalDateTime hourAfter = java.time.LocalDateTime.ofInstant(
+                    java.time.Instant.ofEpochMilli(startMs[0] + 3_600_000L), zone);
+            String rows = "supervisor_pid=" + launcher + "\r\nlife=1 pid=99\r\nlife=1 exit=1\r\nlife=2 pid=" + pid
+                    + "\r\n";
+            List<Long> offKills = new ArrayList<>();
+            ServerOpsKill.Outcome off = guardedOrder(r, root.resolve("off").resolve("run"), before,
+                    rows + "life=2 start_ms=" + (startMs[0] + 5_000L) + "\r\n", launcher, child, offKills);
+            row(r, off.livesKilled().isEmpty() && offKills.equals(List.of(launcher))
+                    && off.text().contains("server life pid " + pid + " left alone"), "kills " + offKills + " text '"
+                    + off.text() + "' - flips if a live process whose start is 5 s off the life's recorded start is"
+                    + " ended (the start bound dropped: the flight window alone passes it) or is left alone unsaid");
+            List<Long> matchKills = new ArrayList<>();
+            ServerOpsKill.Outcome match = guardedOrder(r, root.resolve("match").resolve("run"), before,
+                    rows + "life=2 start_ms=" + startMs[0] + "\r\n", launcher, child, matchKills);
+            row(r, match.livesKilled().equals(List.of(pid)) && matchKills.equals(List.of(pid, launcher)),
+                    "kills " + matchKills + " - flips if the life whose live start equals its recorded start is not"
+                            + " ended (the bound refuses its own process)");
+            List<Long> windowKills = new ArrayList<>();
+            guardedOrder(r, root.resolve("window").resolve("run"), before, rows, launcher, child, windowKills);
+            List<Long> lateKills = new ArrayList<>();
+            guardedOrder(r, root.resolve("late").resolve("run"), hourAfter, rows, launcher, child, lateKills);
+            row(r, windowKills.equals(List.of(pid, launcher)) && lateKills.equals(List.of(launcher)),
+                    "no start row: kills " + windowKills + " (flight before the child) and " + lateKills
+                            + " (flight an hour after) - flips if a receipt with no start row loses the flight window"
+                            + " (either never killable or killable from any flight)");
+            java.time.Instant at = java.time.Instant.ofEpochMilli(2_000L);
+            row(r, !ServerOpsKill.lifeStartFits(startMs[0], null, 0L, Long.MAX_VALUE)
+                    && !ServerOpsKill.lifeStartFits(ServerOpsKill.NO_START_ROW, null, 0L, Long.MAX_VALUE)
+                    && ServerOpsKill.lifeStartFits(1_000L, at, Long.MAX_VALUE, 0L)
+                    && !ServerOpsKill.lifeStartFits(999L, at, 0L, Long.MAX_VALUE),
+                    "flips if an unreadable start instant becomes killable, or the bound is not 1 s inclusive"
+                            + " (or a start row still consults the flight window)");
+            // With no start row the flight window's UPPER edge is the
+            // order's start - a live process that began after the order began is never the receipt's life
+            String up = "kill-order-no-start-row-upper";
+            Path upRun = root.resolve("upper").resolve("run");
+            setup(up, () -> writeFlight(upRun, before, rows));
+            ServerOpsKill.FlightReceipt upReceipt = new ServerOpsKill.FlightReceipt(
+                    upRun.resolve(ServeLauncher.POINTER_FILE), launcher);
+            List<Long> upKills = new ArrayList<>();
+            ServerOpsKill.Outcome upper = ServerOpsKill.killOrder(upRun.resolve("stop"), 0L, launcher,
+                    p -> p == launcher || (p == pid && child.isAlive()),
+                    ServerOpsKill.lifeGuard(upReceipt, startMs[0] - 1L), upKills::add, upReceipt, ms -> { }, 1_000L, 0L);
+            row(up, upper.livesKilled().isEmpty() && upKills.equals(List.of(launcher))
+                    && upper.text().contains("server life pid " + pid + " left alone"), "kills " + upKills + " text '"
+                    + upper.text() + "' - flips if a receipt with no start row passes a live process that started"
+                    + " after the order began (the flight window's upper bound dropped)");
+            System.out.println("  PASS " + up);
+        } finally {
+            destroyAll(kid[0]);
+        }
+        System.out.println("  PASS " + r);
+    }
+
+    /**
+     * Row {@code kill-order-one-candidate}: life 1's pid row has NO exit row (its supervisor never wrote it) and
+     * life 2 runs after it; both pids are alive and the injected guard passes both. Only the receipt's LAST life is
+     * a candidate: life 1's pid is never handed to the kill. It runs last, so when only this law regresses every row
+     * before it still reads PASS.
+     *
+     */
+    private static void oneCandidateRow(Path root) {
+        String r = "kill-order-one-candidate";
+        long launcher = 8_008L;
+        long lifeUnexited = 8_101L;
+        long lifeLast = 8_202L;
+        java.util.Set<Long> alive = new java.util.HashSet<>(List.of(launcher, lifeUnexited, lifeLast));
+        List<Long> kills = new ArrayList<>();
+        List<String> receipt = List.of("supervisor_pid=" + launcher, "life=1 pid=" + lifeUnexited,
+                "life=1 start_ms=1000", "life=1 timer_optout=0", "life=2 pid=" + lifeLast, "life=2 start_ms=2000");
+        ServerOpsKill.Outcome o = ServerOpsKill.killOrder(root.resolve("run").resolve("stop"), 0L, launcher,
+                alive::contains, (pid, recordedStartMs) -> true, pid -> {
+                    kills.add(pid);
+                    alive.remove(pid);
+                }, () -> receipt, ms -> { }, 1_000L, 0L);
+        row(r, o.terminalRow() == null && o.livesKilled().equals(List.of(lifeLast))
+                && kills.equals(List.of(lifeLast, launcher)) && alive.contains(lifeUnexited),
+                "livesKilled " + o.livesKilled() + " kills " + kills + " want [" + lifeLast + ", " + launcher
+                        + "] - flips if an earlier life with no exit row is a candidate beside or instead of the last"
+                        + " (a pid that life once held is ended)");
         System.out.println("  PASS " + r);
     }
 

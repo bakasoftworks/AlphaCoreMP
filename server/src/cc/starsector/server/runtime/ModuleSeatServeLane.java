@@ -25,7 +25,9 @@ import java.util.Map;
  * <p>Constructed only when the serve armed the arbiter ({@code stationRowPresent} and a bound
  * mount hook), so {@code moduleSeats}/{@code mountHook} are never null here. A mount/dismount
  * THROW is serve-fatal by design (an engine re-key failure is never per-session — the
- * fly-in/wave-spawn law).
+ * fly-in/wave-spawn law). The one exception is a mount's LIVENESS refusal (the claimed slot's
+ * module is gone): {@link ModuleMountHook#mountOrStale} turns it into a stale claim — the slot
+ * deadened, the LOUD stale line, the hull fly-in.
  */
 final class ModuleSeatServeLane {
 
@@ -117,8 +119,9 @@ final class ModuleSeatServeLane {
 
     /**
      * The fly-in drain's pre-mint claim consume: returns true when a valid claim
-     * MOUNT-EXISTING replaced the hull deploy (the caller skips its mint path); a stale claim
-     * prints LOUD and returns false — hull fly-in fallback, never silent.
+     * MOUNT-EXISTING replaced the hull deploy (the caller skips its mint path); a stale claim —
+     * the arbiter's re-check, or the engine refusing a slot whose module is gone — prints LOUD
+     * and returns false: hull fly-in fallback, never silent.
      */
     boolean tryMountClaim(int seatId, long tick) throws IOException {
         SeatRebindArbiter.ClaimTake take = moduleSeats.takeClaim(seatId);
@@ -126,15 +129,25 @@ final class ModuleSeatServeLane {
             return false;
         }
         if (take.staleReason() != null) {
+            // The row prints the take's log reason (census
+            // token, constants, the other seat's int id), never its chat reason, which can carry
+            // a player-chosen seat name.
             System.out.println("npeer-serve module_claim_stale seat=" + seatId
-                    + " reason=\"" + take.staleReason() + "\""
+                    + " reason=\"" + take.logReason() + "\""
                     + " round=" + round + " tick=" + tick);
             return false;
         }
         MatchDescriptors.ModuleSeat seatRow = censusRowFor(take.token(), stationVariantId);
         long wireId = seatWireIdBySeatId.get(seatId);
-        SeatRebind.ModuleMountResult mount =
-                mountHook.mount(seatId, wireId, seatRow.slotId(), seatRow.moduleVariantId());
+        // An engine refusal of a slot whose module is gone
+        // returns null (the seam deadened the slot and printed the stale line) BEFORE any re-key;
+        // the hull fly-in follows.
+        SeatRebind.ModuleMountResult mount = ModuleMountHook.mountOrStale(mountHook, moduleSeats,
+                seatId, wireId, take.token(), seatRow.slotId(), seatRow.moduleVariantId(), round,
+                tick, System.out::println);
+        if (mount == null) {
+            return false;
+        }
         // Re-key: the module's above-band first-seen id retires; the module now IS the
         // seat's fixed wire id. Then the fly-in family's fire resets on that id — the corpse's
         // baselines/mask must never survive onto the module body.
