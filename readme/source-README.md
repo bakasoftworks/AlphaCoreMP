@@ -170,7 +170,8 @@ This is a pre-release, and a player will still see these:
 - An occasional Breach missile flying off its line.
 - A ship flying into the battle can show its travel drive about a second too long.
 - A vent pressed with almost no flux on the server may start a second time on its own.
-- In a fortress match, `/module` can list a destroyed station module as free; a player who claims it comes back in their own ship and is not told why.
+- In a fortress match, `/module` may still list a station module destroyed in battle as free: the fix is covered by automated tests only.
+- With a mod that changes a fortress station's modules, `/module` can list a changed module as free until a claim on it is turned down at the claimant's next respawn, then as destroyed. Covered by automated tests only.
 - The `/help` overlay holds the ship keys until you press Esc or Tab.
 - On Linux, the voice chat's delay to the speaker has not been measured.
 - Over a long session, especially with carriers, the player's game can still grow in memory: 0.7.3 frees most ships that leave the battle, but growth over hours has not been re-measured.

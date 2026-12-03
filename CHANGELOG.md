@@ -2,6 +2,13 @@
 
 What changed in each AlphaCoreMP release, newest first. The downloads ride each release on its GitHub release page.
 
+## 0.7.7 - 2026-12-03
+
+- Fortress matches: a player whose `/module` claim is turned down at their respawn now gets one line from the server saying why. In 0.7.6 they were not told.
+- `/module` now shows the modules of a station the host removed as destroyed and turns a new claim on one down at once. In 0.7.6 each could list as free until a claim on it was turned down.
+- A claim on a module a mod has swapped for a different one is now turned down, where 0.7.6 ended the match. A module a mod has dropped from the station now shows as destroyed from the start.
+- Tested in scripted runs, not in a played match. On the real game engine: a station removed by the admin command, with a claim made before and after it. A module destroyed in battle is covered by automated tests only; a mod-swapped module has not been run.
+
 ## 0.7.6 - 2026-12-02
 
 - Fortress matches: through 0.7.5, a player whose `/module` claim was on a station module that was already destroyed or removed ended the match for everyone at their next respawn. The server now turns that claim down: the player comes back in their own ship and the match goes on.

@@ -1482,9 +1482,11 @@ public final class RealEngineDemoRoster {
                 // a station variant's modules leaves a census slot with no single child,
                 // and failing the deploy on it refused EVERY start of that host's server (the
                 // binding is built before the door opens: six lives, then the give-up) where 0.7.5
-                // played. The claim path degrades by itself: mountStationModule refuses such a
-                // claim (ModuleMountRefused no_child), the slot deadens for the round and the
-                // claimant flies a hull. The drift is told once per deploy, one row a slot, and the
+                // played. The claim path degrades by itself: a slot NO child
+                // carries never mounts (the serve's round mint deadens it, and a claim that still
+                // reaches the respawn is refused there, no_child), so its claimant flies a hull; a
+                // slot TWO children carry mounts the first the engine lists, it is not refused.
+                // The drift is told once per deploy, one row a slot, and the
                 // station_deploy row below drops its GREEN census word, which run-fortress-rig.ps1
                 // F-DEPLOY reads: drift in OUR OWN census data still reds a rig.
                 List<String> censusSlotIds = new ArrayList<>();
@@ -1496,7 +1498,8 @@ public final class RealEngineDemoRoster {
                 for (String censusSlotId : censusSlotIds) {
                     if (firstUnresolvedCensusSlot(List.of(censusSlotId), childSlotIds) != null) {
                         driftedSlots++;
-                        System.out.println(censusDriftRow(stationVariantId, censusSlotId));
+                        System.out.println(censusDriftRow(stationVariantId, censusSlotId,
+                                Collections.frequency(childSlotIds, censusSlotId)));
                     }
                 }
                 // Growth known-keys seed: the modules are DEPLOY-lane hulls (the engine
@@ -1636,17 +1639,26 @@ public final class RealEngineDemoRoster {
 
     /**
      * LOUD, not fatal. The row of a module-seat census slot that does not
-     * resolve to exactly one deployed child: the deploy goes on, a claim on the slot is refused at
-     * the mount.
+     * resolve to exactly one deployed child: the deploy goes on. With NO child a claim on the slot
+     * never mounts and the claimant flies a hull; with two or more, a claim mounts the first child
+     * the engine lists, the one the mount's slot match meets first.
      * Row law: a constant head, the station variant id (one of MatchDescriptors' own three), the
-     * census slot id quoted (OUR constant; it holds a space). No engine text, no player text.
+     * census slot id quoted (OUR constant; it holds a space), the child count. No engine text, no
+     * player text.
+     *
+     * @param children how many deployed children carry the slot id (0, or 2 and more)
      */
-    public static String censusDriftRow(String stationVariantId, String censusSlotId) {
+    public static String censusDriftRow(String stationVariantId, String censusSlotId,
+            int children) {
         return "real-engine-demo-roster station_census_drift variant=" + stationVariantId
                 + " slot=" + cc.starsector.server.ops.PeerText.quote(censusSlotId)
-                + " (LOUD, not fatal: no single module sits in this module seat's slot, so a claim"
-                + " on it is refused at the respawn and the claimant flies a hull; a station"
-                + " variant a mod or an edit changed reads so)";
+                + " children=" + children
+                + (children == 0
+                        ? " (LOUD, not fatal: no module sits in this module seat's slot, so a claim"
+                                + " on it never mounts and the claimant flies a hull;"
+                        : " (LOUD, not fatal: more than one module sits in this module seat's slot,"
+                                + " so a claim on it mounts the first the engine lists;")
+                + " a station variant a mod or an edit changed reads so)";
     }
 
     /**

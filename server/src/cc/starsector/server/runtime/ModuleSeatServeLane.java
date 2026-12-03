@@ -6,6 +6,7 @@ import cc.starsector.server.match.MatchDescriptors;
 import cc.starsector.server.match.MatchSeatAuthority;
 import cc.starsector.server.match.WaveSchedule;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
@@ -18,15 +19,17 @@ import java.util.Map;
  * row; the {@code ServeBootWarm} precedent: extract the actual growth). One lane object per
  * ROUND (every field is round- or serve-scoped there), so the serve loop keeps thin call sites:
  * {@link #drainVacatesAndDismounts} pre-advance beside the (c) seat drain, {@link #tryMountClaim}
- * at the top of each fly-in. The arbitration LAW lives in {@link SeatRebindArbiter}; the engine
+ * at the top of each fly-in, {@link #mintModuleDeathMap} at the round mint and
+ * {@link #noteNonSeatDespawn} in the despawn pass. The arbitration LAW lives in
+ * {@link SeatRebindArbiter}; the engine
  * verbs live in {@code SeatRebind} behind {@link ModuleMountHook}; this class is the
  * decided ORDERING of existing seams and the W3 rebind's future extension point.
  *
  * <p>Constructed only when the serve armed the arbiter ({@code stationRowPresent} and a bound
  * mount hook), so {@code moduleSeats}/{@code mountHook} are never null here. A mount/dismount
  * THROW is serve-fatal by design (an engine re-key failure is never per-session — the
- * fly-in/wave-spawn law). The one exception is a mount's LIVENESS refusal (the claimed slot's
- * module is gone): {@link ModuleMountHook#mountOrStale} turns it into a stale claim — the slot
+ * fly-in/wave-spawn law). The one exception is a mount's refusal (the claimed slot's module is
+ * gone, or carries another variant than the census row): {@link ModuleMountHook#mountOrStale} turns it into a stale claim — the slot
  * deadened, the LOUD stale line, the hull fly-in.
  */
 final class ModuleSeatServeLane {
@@ -49,6 +52,8 @@ final class ModuleSeatServeLane {
     private final int round;
     /** The DEPLOYED station variant id — the per-family census key. */
     private final String stationVariantId;
+    /** Module stable id → census token (at most 6), set once a round by {@link #mintModuleDeathMap}. */
+    private Map<String, String> moduleTokenByStable = Map.of();
 
     ModuleSeatServeLane(SeatRebindArbiter moduleSeats, ModuleMountHook mountHook,
             PilotIntentDatagramServer door, MatchSeatAuthority authority,
@@ -74,6 +79,40 @@ final class ModuleSeatServeLane {
         this.roundRosterAppendFrames = roundRosterAppendFrames;
         this.round = round;
         this.stationVariantId = stationVariantId;
+    }
+
+    /**
+     * The round mint's module-death map: ONE live station
+     * walk a round ({@code censusHook}'s census, the walk the transfer census runs), called after
+     * the arbiter's round reset and the station redeploy; a census slot with no module is
+     * deadened here ({@link ModuleMountHook#mintModuleTokens}). A null hook (contract fakes)
+     * walks nothing and keeps the map empty: a module's death then reads only at a refused mount.
+     * A reflective failure throws like the transfer census's own walk (wiring, never a race).
+     */
+    void mintModuleDeathMap(TransferRekeyHook censusHook, long tick) throws IOException {
+        if (censusHook == null) {
+            return;
+        }
+        List<MatchDescriptors.ModuleSeat> census =
+                MatchDescriptors.moduleSeatCensus(stationVariantId);
+        List<String> slotIds = new ArrayList<>(census.size());
+        for (MatchDescriptors.ModuleSeat seat : census) {
+            slotIds.add(seat.slotId());
+        }
+        moduleTokenByStable = ModuleMountHook.mintModuleTokens(census,
+                censusHook.stationModuleCensus(slotIds), moduleSeats, round, tick,
+                System.out::println);
+    }
+
+    /**
+     * The despawn pass's no-seat branch (sim thread): a
+     * despawned id that is a mapped module's CURRENT wire id deadens its slot at the death tick
+     * ({@link ModuleMountHook#noteModuleDespawn}). Per call: at most 6 registry lookups, no
+     * engine read; it runs once a despawn no seat owns, never per tick.
+     */
+    void noteNonSeatDespawn(long despawnWireId, long tick) {
+        ModuleMountHook.noteModuleDespawn(moduleTokenByStable, stableIdRegistry, moduleSeats,
+                despawnWireId, round, tick, System.out::println);
     }
 
     /**
@@ -128,13 +167,16 @@ final class ModuleSeatServeLane {
         if (take == null) {
             return false;
         }
-        if (take.staleReason() != null) {
-            // The row prints the take's log reason (census
-            // token, constants, the other seat's int id), never its chat reason, which can carry
-            // a player-chosen seat name.
-            System.out.println("npeer-serve module_claim_stale seat=" + seatId
-                    + " reason=\"" + take.logReason() + "\""
-                    + " round=" + round + " tick=" + tick);
+        // BOTH stale paths tell the claimant one chat line
+        // through the door's seat notice (it never throws and counts its own drops, so its
+        // boolean is unused). Sim thread, after takeClaim returned: the arbiter's monitor is
+        // never held across the send. A granted mount tells nothing.
+        // The line goes to the claimant's seat tenure (the take carries its id): the
+        // session that typed the claim, or that player's session after a reconnect, never another
+        // occupant of the seat; the statics address it.
+        ModuleMountHook.ClaimantNotice notice = door::sendSeatNotice;
+        if (ModuleMountHook.tellStaleTake(take, seatId, round, tick, System.out::println,
+                notice)) {
             return false;
         }
         MatchDescriptors.ModuleSeat seatRow = censusRowFor(take.token(), stationVariantId);
@@ -144,7 +186,7 @@ final class ModuleSeatServeLane {
         // the hull fly-in follows.
         SeatRebind.ModuleMountResult mount = ModuleMountHook.mountOrStale(mountHook, moduleSeats,
                 seatId, wireId, take.token(), seatRow.slotId(), seatRow.moduleVariantId(), round,
-                tick, System.out::println);
+                tick, System.out::println, take.claimantSessionId(), notice);
         if (mount == null) {
             return false;
         }

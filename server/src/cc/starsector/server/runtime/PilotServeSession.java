@@ -1571,6 +1571,10 @@ public final class PilotServeSession {
                         fireLaneDischargeDetector, afTargetLane, stableIdRegistry,
                         lastAnnouncedVariantBySeat, roundRosterAppendFrames, round,
                         censusVariantId);
+        // The round's module-death map (one station walk).
+        if (moduleLane != null) {
+            moduleLane.mintModuleDeathMap(hooks.transferRekey(), lastSimTick);
+        }
         // W5: the round's grace engine lane — minted only when the policy is
         // ON; null keeps every grace call site inert (the moduleLane law), so an OFF
         // serve never even pumps. Per-round object = the wrap reset of its bookkeeping.
@@ -4263,6 +4267,10 @@ public final class PilotServeSession {
             // rows consume LOUD and the pods turn home (serve-lane fanAbort).
             transferLane.noteHullDespawned(despawn.entityId(), snap.simTick());
             Integer lostSeatId = seatIdByWireId.get(despawn.entityId());
+            // A despawn no seat owns may be a module's death.
+            if (lostSeatId == null && moduleLane != null) {
+                moduleLane.noteNonSeatDespawn(despawn.entityId(), snap.simTick());
+            }
             if (lostSeatId != null) {
                 // A parked takeover's commit frees the displaced
                 // seat's own wire id (loss already recorded in the drain's commit block, after the verb landed) —

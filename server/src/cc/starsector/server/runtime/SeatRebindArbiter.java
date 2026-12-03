@@ -50,9 +50,21 @@ public final class SeatRebindArbiter {
     /** seatId → slot token currently piloted (inverse of the above). */
     private final LinkedHashMap<Integer, String> mountedTokenBySeat =
             new LinkedHashMap<Integer, String>();
-    /** seatId → claimed slot token, applied-and-consumed at that seat's next fly-in. */
-    private final LinkedHashMap<Integer, String> claimTokenBySeat =
-            new LinkedHashMap<Integer, String>();
+    /** seatId → the pending claim (token + claimant session), applied-and-consumed at that seat's next fly-in. */
+    private final LinkedHashMap<Integer, PendingClaim> claimBySeat =
+            new LinkedHashMap<Integer, PendingClaim>();
+
+    /**
+     * A pending {@code /module} claim: its census token and the claimant's seat-tenure id, the
+     * door session id that began the typing player's unbroken hold of the seat (
+     * the module-claim). WHY the claimant: a seat can
+     * change hands between a vacate and the pump that clears the leaver's claim, and the
+     * stale-claim notice must reach the claimant (the session that typed it, or its same-key
+     * reconnect inside the same hold), never a stranger who holds the seat when the take runs.
+     * 0 = an UNBOUND claim (the 2-arg {@link #claim(int, String)}, the
+     * contract fixtures): its notice has no session to reach, so the door drops it.
+     */
+    private record PendingClaim(String token, long claimantSessionId) {}
     /** Slots whose live body is dead/gone this round (serve-loop truth). */
     private final Set<String> deadTokens = new LinkedHashSet<String>();
     /** Seats with a voluntary dismount queued (coalescing, drained by the serve loop). */
@@ -708,6 +720,20 @@ public final class SeatRebindArbiter {
      * the chat single-line law by construction).
      */
     public synchronized String claim(int seatId, String rawToken) {
+        // UNBOUND (claimant session 0): the contract fixtures' form. The serve claims through
+        // the 3-arg form below, which carries the body.
+        return claim(seatId, 0L, rawToken);
+    }
+
+    /**
+     * The BOUND claim: {@link #claim(int, String)}'s law, and a grant
+     * records {@code claimantSessionId}, the typing player's SEAT-TENURE id: the door session id
+     * that began their unbroken hold of the seat, their own id unless a same-key reconnect carried
+     * the hold on (never 0 on the serve), so the fly-in take can name
+     * the ONE player its stale notice may reach ({@link ClaimTake#claimantSessionId}). A deny
+     * stores nothing.
+     */
+    public synchronized String claim(int seatId, long claimantSessionId, String rawToken) {
         Objects.requireNonNull(rawToken, "rawToken");
         String folded = ChatCommands.asciiLower(rawToken);
         if (!tokens.contains(folded)) {
@@ -720,13 +746,13 @@ public final class SeatRebindArbiter {
         if (pilot != null && pilot != seatId) {
             return "module " + folded + " unavailable (taken by " + seatLabel(pilot) + ")";
         }
-        for (var entry : claimTokenBySeat.entrySet()) {
-            if (entry.getValue().equals(folded) && entry.getKey() != seatId) {
+        for (var entry : claimBySeat.entrySet()) {
+            if (entry.getValue().token().equals(folded) && entry.getKey() != seatId) {
                 return "module " + folded + " unavailable (taken by "
                         + seatLabel(entry.getKey()) + ")";
             }
         }
-        claimTokenBySeat.put(seatId, folded);
+        claimBySeat.put(seatId, new PendingClaim(folded, claimantSessionId));
         return "next respawn: module " + folded;
     }
 
@@ -739,7 +765,7 @@ public final class SeatRebindArbiter {
      * is untouched — this clears only the not-yet-consumed claim.
      */
     public synchronized boolean clearClaim(int seatId) {
-        return claimTokenBySeat.remove(seatId) != null;
+        return claimBySeat.remove(seatId) != null;
     }
 
     /**
@@ -752,7 +778,7 @@ public final class SeatRebindArbiter {
             dismountRequested.add(seatId);
             return "dismount queued - hull respawn follows the respawn policy";
         }
-        if (claimTokenBySeat.remove(seatId) != null) {
+        if (claimBySeat.remove(seatId) != null) {
             return "module claim cleared";
         }
         return "no module claim";
@@ -779,7 +805,8 @@ public final class SeatRebindArbiter {
      */
     public synchronized List<ModuleRow> listingRows(int seatId) {
         List<ModuleRow> rows = new ArrayList<ModuleRow>(tokens.size());
-        String claimed = claimTokenBySeat.get(seatId);
+        PendingClaim pending = claimBySeat.get(seatId);
+        String claimed = pending == null ? null : pending.token();
         for (String token : tokens) {
             Integer pilot = mountedSeatByToken.get(token);
             ModuleOccupancy occupancy;
@@ -836,26 +863,36 @@ public final class SeatRebindArbiter {
      * seat's INT id in place of its label. WHY: a seat label is a player-chosen name that may hold a
      * double quote, so inside the row's quoted reason it could forge the row's own words; the
      * claimant's chat line keeps the label. The destroyed variant is byte-same in both.
+     *
+     * <p>{@code claimantSessionId} = the claimant's seat-tenure id, the door
+     * session id that began its hold of the seat (0 = an unbound fixture claim), set on a grant and
+     * on a stale take alike: the ONE address the stale notice may go to, which the door resolves to
+     * the live session holding that tenure now. The take itself stays
+     * keyed by seat (the fly-in is the seat's).
      */
-    public record ClaimTake(String token, String staleReason, String logReason) {}
+    public record ClaimTake(String token, String staleReason, String logReason,
+            long claimantSessionId) {}
 
     /** Null when the seat has no pending claim; else the consumed {@link ClaimTake}. */
     public synchronized ClaimTake takeClaim(int seatId) {
-        String claimed = claimTokenBySeat.remove(seatId);
-        if (claimed == null) {
+        PendingClaim pending = claimBySeat.remove(seatId);
+        if (pending == null) {
             return null;
         }
+        String claimed = pending.token();
+        long claimant = pending.claimantSessionId();
         if (deadTokens.contains(claimed)) {
             String destroyed = "module " + claimed + " destroyed - normal respawn";
-            return new ClaimTake(null, destroyed, destroyed);
+            return new ClaimTake(null, destroyed, destroyed, claimant);
         }
         Integer pilot = mountedSeatByToken.get(claimed);
         if (pilot != null && pilot != seatId) {
             return new ClaimTake(null, "module " + claimed + " taken by " + seatLabel(pilot)
                     + " - normal respawn",
-                    "module " + claimed + " taken by seat " + pilot + " - normal respawn");
+                    "module " + claimed + " taken by seat " + pilot + " - normal respawn",
+                    claimant);
         }
-        return new ClaimTake(claimed, null, null);
+        return new ClaimTake(claimed, null, null, claimant);
     }
 
     /**
@@ -879,7 +916,7 @@ public final class SeatRebindArbiter {
         requireCensus(token);
         mountedSeatByToken.put(token, seatId);
         mountedTokenBySeat.put(seatId, token);
-        claimTokenBySeat.remove(seatId);
+        claimBySeat.remove(seatId);
         dismountRequested.remove(seatId);
     }
 
@@ -908,7 +945,7 @@ public final class SeatRebindArbiter {
     public synchronized void vacateSeat(int seatId) {
         if (mountedTokenBySeat.containsKey(seatId)) {
             dismountRequested.add(seatId);
-            claimTokenBySeat.remove(seatId);
+            claimBySeat.remove(seatId);
             clearTransferFootprint(seatId);
         } else {
             clearSeat(seatId);
@@ -918,7 +955,7 @@ public final class SeatRebindArbiter {
     /** A departing seat's whole footprint (claim, mount, deposit, W3 flight) — vacate-site call. */
     public synchronized void clearSeat(int seatId) {
         noteDismounted(seatId);
-        claimTokenBySeat.remove(seatId);
+        claimBySeat.remove(seatId);
         clearTransferFootprint(seatId);
     }
 
@@ -935,7 +972,7 @@ public final class SeatRebindArbiter {
     public synchronized void clearRound() {
         mountedSeatByToken.clear();
         mountedTokenBySeat.clear();
-        claimTokenBySeat.clear();
+        claimBySeat.clear();
         deadTokens.clear();
         dismountRequested.clear();
         flightTargetBySeat.clear();

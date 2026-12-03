@@ -668,6 +668,21 @@ public final class PilotIntentDatagramServer implements AutoCloseable {
          */
         boolean seatNameOccupantChanged;
 
+        /**
+         * The seat-tenure id: the {@link #sessionId} of the session that BEGAN this unbroken hold of {@link #seatId}.
+         * Every admit (pilot, observer, replay) starts its own tenure at construction (its own id); a same-key pilot
+         * takeover whose predecessor still held this same seat (a pilot, its claim never released) then carries the
+         * predecessor's tenure on, so any number of reconnects inside one hold share it. A true vacate (a BYE, a death,
+         * a kick) ends the tenure: the key's return, or a stranger on the seat, starts a fresh one. WHY: a
+         * {@code /module} claim records it as its address, and a reconnect keeps the seat, and so the claim, alive
+         * under a fresh session id; the stale-claim notice ({@link PilotIntentDatagramServer#sendSeatNotice}) must
+         * reach whoever holds the seat in that tenure now. One id, never a predecessor map: nothing a reconnect storm
+         * can grow. Same range as {@link #sessionId} (a signed long, never 0 on a door admit). Written under
+         * {@code lock}; volatile because the chat dispatch reads it on the reader thread with no lock held.
+         *
+         */
+        volatile long seatTenureId;
+
         // ---- mutable state (guarded by the endpoint lock) ----
         SeatNameFrameCodec.SeatNameAnnounce seatNameAnnounce;
         private PilotIntentFrame depositedIntent; // the SNAP UP latest-wins one-slot deposit
@@ -823,6 +838,7 @@ public final class PilotIntentDatagramServer implements AutoCloseable {
             this.replay = replay;
             this.observerOrdinal = observerOrdinal;
             this.sessionId = sessionId;
+            this.seatTenureId = sessionId; // a fresh tenure; an inheriting takeover overwrites it under lock
             this.helloNonce = helloNonce;
             this.welcomeDatagram = welcomeDatagram;
             this.peer = peer;
@@ -3284,7 +3300,62 @@ public final class PilotIntentDatagramServer implements AutoCloseable {
         sendCtrlToSession(target, frame);
     }
 
-    /** Pick notices {@link #chatToSession} dropped as unencodable (any thread). */
+    /**
+     * One server chat line to the seat's own player: a {@code CHTD} frame to the session that
+     * holds the CLAIMANT's seat tenure ({@code claimantSessionId}), and only while it is LIVE, not seat-vacated and
+     * still on {@code seatId}. WHY: a stale {@code /module} claim flew its claimant's hull with no word
+     * to the player; the serve loop says why here. The predicate is {@link #seatHasLiveSession}'s, NEVER
+     * {@link #seatOccupantOrNull}'s (no vacated filter: it would tell a session whose seat is already released).
+     * Resolved under {@code lock}, sent outside it (the {@link #chatToSession} shape; the lock-order rule). The
+     * line is held to the chat law by {@link #noticeFrameOrNull} (clipped to 120 chars, printable, 240 B, the
+     * encoder's throw answered null), never {@link #sendAdminReceipt}'s bare encode. Seat &lt; 1 (seat 0 is every
+     * observer's), no such session, or a line that cannot encode = a counted drop with ONE row of ids and a
+     * length, never the text. A session that dies after the resolve is the spool's silent no-op. No frame kind,
+     * codec or client change. Never throws; any thread (today the sim thread, at most one call a stale claim).
+     *
+     * <p>SESSION-KEYED (the module-claim): the first cut scanned for ANY live session
+     * on the seat, so a stranger admitted to a just-vacated seat before the pump cleared the leaver's claim was told
+     * the leaver's line. The address is now the claimant ({@code SeatRebindArbiter.ClaimTake} carries it): unknown,
+     * dead, seat-vacated or on another seat = {@code reason=claimant_gone}, nobody else is told.
+     *
+     * <p>TENURE-KEYED, a same-key reconnect keeps the seat, and so the
+     * claim, alive under a fresh session id, so a claim records the claimant's SEAT TENURE
+     * ({@link PeerSession#seatTenureId}: the id of the session that began that unbroken hold) and the resolve scans the
+     * table for the one live, not seat-vacated session on {@code seatId} carrying it, however many reconnects later.
+     * A true vacate ends the tenure, so a stranger on the seat, or the same key back after a real leave, is never
+     * told. The scan is bounded by the session cap and runs at most once a stale claim.
+     *
+     * @param claimantSessionId the claim's seat-tenure id: the door session id that began the claimant's hold of the
+     *        seat (0 = none: always a drop)
+     * @return true when a frame was handed to the session's CTRL spool
+     */
+    public boolean sendSeatNotice(int seatId, long claimantSessionId, String line) {
+        PeerSession target = null;
+        if (seatId >= 1 && claimantSessionId != 0L) {
+            synchronized (lock) {
+                for (PeerSession s : sessionsById.values()) {
+                    if (s.seatTenureId == claimantSessionId && s.isLiveLocked() && !s.seatVacated
+                            && s.seatId() == seatId) {
+                        target = s;
+                        break;
+                    }
+                }
+            }
+        }
+        byte[] frame = target == null ? null : noticeFrameOrNull(seatId, line);
+        if (frame == null) {
+            System.out.println("pilot-datagram-server seat_notice_dropped seat=" + seatId
+                    + " reason=" + (seatId < 1 ? "no_seat" : target == null ? "claimant_gone" : "unencodable")
+                    + " chars=" + (line == null ? -1 : line.length())
+                    + " dropped=" + chatNoticesDropped.incrementAndGet());
+            return false;
+        }
+        sendCtrlToSession(target, frame); // outside lock (lock-order rule)
+        return true;
+    }
+
+    /** Notices dropped (any thread): a pick notice {@link #chatToSession} could not encode, a seat notice
+     *  {@link #sendSeatNotice} could not deliver. */
     private final AtomicLong chatNoticesDropped = new AtomicLong();
 
     /**
@@ -3592,6 +3663,10 @@ public final class PilotIntentDatagramServer implements AutoCloseable {
             return null;
         }
         boolean takeover = existing != null;
+        // The predecessor still holds its seat claim, so its tenure may carry
+        // on into the successor. Read HERE, before the token door's pre-release below or the password door's resolve
+        // flags it seat-vacated (both are displacements: the seat, and its pending module claim, survive them).
+        boolean seatHeldAtTakeover = takeover && !existing.seatVacated && !existing.observer;
         // The variant pick seeds on a FRESH claim = a NEW
         // tenure only. Password mode = the ledger's CLAIMED (REJOINED keeps its seat and never
         // re-spawns); token mode = the token's first authorize, OR the return of a leaver whose
@@ -3706,6 +3781,11 @@ public final class PilotIntentDatagramServer implements AutoCloseable {
         PeerSession session = admitLocked(hello, from, seatToken, sessionKey, seatId, boundShipId,
                 takeover ? existing : null, false, hs13);
         session.seatNameOccupantChanged = existing == null || existing.seatId != seatId;
+        // The seat survived into this session on the SAME seat, so the hold
+        // goes on and the successor keeps the tenure its predecessor carried (never the predecessor's own id).
+        if (seatHeldAtTakeover && existing.seatId == seatId) {
+            session.seatTenureId = existing.seatTenureId;
+        }
         if (passwordLedger != null && seatTeams != null) {
             // EVERY admitted password claim (CLAIMED, REJOINED and the
             // same-cid takeover alike) whose seat now plays for the other team (a cross-fill, a restored team, a

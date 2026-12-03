@@ -602,7 +602,12 @@ public final class SeatRebind {
                         ? null : variant.getClass().getMethod("getHullVariantId").invoke(variant);
                 String moduleVariantId = rawVariantId instanceof String ? (String) rawVariantId : "";
                 if (!expectedModuleVariantId.equals(moduleVariantId)) {
-                    throw new RealEngineDemoRosterException(
+                    // A REFUSAL, not the fatal throw it was: a mod that swaps
+                    // a station module makes the slot carry another variant than the census row,
+                    // and one claim on it ended the serve for every seat. Refused, the slot is
+                    // deadened for the round and the claimant flies a hull. Still BEFORE the first
+                    // engine mutation (the AI yield below).
+                    throw new ModuleMountRefused(ModuleMountRefused.Kind.VARIANT_MISMATCH,
                             "mountStationModule(seat=" + seatId + "): slot '" + slotId + "' carries"
                                     + " variant '" + moduleVariantId + "' but the census expects '"
                                     + expectedModuleVariantId + "' — refusing a mis-keyed mount");

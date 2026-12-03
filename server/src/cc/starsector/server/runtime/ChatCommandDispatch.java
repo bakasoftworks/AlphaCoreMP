@@ -134,8 +134,8 @@ public final class ChatCommandDispatch {
     }
 
     /**
-     * The {@code senderHoldsSeat} form — carries the
-     * body; the door ({@code PidsChatVerbs}) is its one production caller. {@code senderHoldsSeat} =
+     * The {@code senderHoldsSeat} form — delegates to
+     * the {@code senderSessionId} form below with session 0 (an UNBOUND claim: the contract fixtures). {@code senderHoldsSeat} =
      * the door's post-write re-check (one door-lock take; false also counts {@code chat_stale_drop=}).
      * Asked by {@code /module <slot>} ONLY, exactly once, AFTER {@link SeatRebindArbiter#claim}
      * returns (the arbiter monitor released — never nested), so a seat lost after the door's
@@ -151,6 +151,28 @@ public final class ChatCommandDispatch {
             SeatRebindArbiter rebindArbiter, boolean moduleVerbsArmed,
             TransferTargets transferTargets, long nowTick, TransferDenyFan transferDenyFan,
             ListingSink listingSink, Runnable depositSuicide, BooleanSupplier senderHoldsSeat) {
+        return dispatch(parsed, seatId, ownWireId, authority, pickableVariants, rebindArbiter,
+                moduleVerbsArmed, transferTargets, nowTick, transferDenyFan, listingSink,
+                depositSuicide, senderHoldsSeat, 0L);
+    }
+
+    /**
+     * The {@code senderSessionId} form (the module-claim): carries
+     * the body; the door ({@code PidsChatVerbs}) is its one production caller. WHY: a
+     * {@code /module <slot>} grant must remember WHO typed it, because the seat can
+     * change hands before the fly-in take and the stale-claim notice may reach the claimant only.
+     * {@code senderSessionId} = the sender's SEAT-TENURE id: the door session id that began the
+     * sender's unbroken hold of the seat (its own id unless a same-key reconnect carried the hold
+     * on; never 0 on the serve), handed to
+     * {@link SeatRebindArbiter#claim(int, long, String)} by {@code /module <slot>} ONLY; every
+     * other verb ignores it, and {@code senderHoldsSeat} re-checks the sender's REAL session.
+     */
+    public List<String> dispatch(ChatCommands.Parsed parsed, int seatId, long ownWireId,
+            MatchSeatAuthority authority, PickableVariants pickableVariants,
+            SeatRebindArbiter rebindArbiter, boolean moduleVerbsArmed,
+            TransferTargets transferTargets, long nowTick, TransferDenyFan transferDenyFan,
+            ListingSink listingSink, Runnable depositSuicide, BooleanSupplier senderHoldsSeat,
+            long senderSessionId) {
         switch (parsed.kind()) {
             case SUICIDE -> {
                 // W2b: a module-piloting seat must never free-kill fortress
@@ -186,7 +208,7 @@ public final class ChatCommandDispatch {
                 if (rebindArbiter == null || !moduleVerbsArmed) {
                     return List.of("/module unavailable on this server");
                 }
-                String reply = rebindArbiter.claim(seatId, parsed.arg());
+                String reply = rebindArbiter.claim(seatId, senderSessionId, parsed.arg());
                 if (!senderHoldsSeat.getAsBoolean()) {
                     rebindArbiter.clearClaim(seatId); // unconditional: never parse `reply` as a grant
                     return List.of(MODULE_CLAIM_REFUSED_NOT_BOUND);

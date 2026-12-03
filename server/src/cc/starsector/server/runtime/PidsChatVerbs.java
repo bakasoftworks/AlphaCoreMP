@@ -1254,7 +1254,8 @@ final class PidsChatVerbs {
                         session.pendingSuicide = true;
                     }
                 },
-                () -> senderHoldsSeatOrCountStale(session, seatId));
+                // the /module claim's address: the sender's seat tenure, which a same-key reconnect carries on
+                () -> senderHoldsSeatOrCountStale(session, seatId), session.seatTenureId);
         }
         // An auto-corrected verb prepends its ONE fixed-shape note (reading order
         // first line; the grammar's constant + the typed verb's bounded echo, nothing else).
