@@ -3,6 +3,7 @@ package cc.starsector.server.bridge;
 import static cc.starsector.server.bridge.EngineCombatBinding.asBoolean;
 import static cc.starsector.server.bridge.EngineCombatBinding.numberAsFloat;
 
+import cc.starsector.server.runtime.SimTickRate;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
 import java.util.List;
@@ -79,6 +80,38 @@ final class MountProbeLane {
     private final Method fireLockGetBlockedCommands;
     private final Object fireLockBlockedKey;
     private long fireLockReadErrors; // fire-lock reads that threw (fail-open: unlocked); first one logged
+    /**
+     * The fly-in travel-drive watch's capacity, in hulls. Package-visible;
+     * {@link EngineCombatBinding#FLY_IN_WATCH_CAPACITY} re-exports it publicly.
+     */
+    static final int FLY_IN_WATCH_CAPACITY = 64;
+    /**
+     * The non-blocking predicate reads a PENDING fly-in id (registered, never read blocking) survives before it
+     * expires: {@link FlyInTravelDriveWatch#BOUND_S} (15 s) at {@link SimTickRate#DEFAULT_TICKS_PER_SECOND} (60)
+     * = 900 reads, because the fold reads {@link #driveLockWirePredicateOrNull} once per capture and the serve
+     * captures once per sim tick (one step + one capture per publish). A serve at another tick rate moves the
+     * bound in wall time (longer below 60 Hz, shorter above), which a safety bound tolerates: it only releases
+     * a slot whose drive has not yet read blocking.
+     * Package-visible; {@link EngineCombatBinding#FLY_IN_PENDING_READS} re-exports it publicly.
+     */
+    static final int FLY_IN_PENDING_READS =
+            (int) (FlyInTravelDriveWatch.BOUND_S * SimTickRate.DEFAULT_TICKS_PER_SECOND);
+    /**
+     * The watch itself (law: {@link #noteFlyInHull}, {@link #driveLockWirePredicateOrNull}), parallel arrays over
+     * the slots {@code [0, flyInCount)}: the root wire id, the engine body resolved ONCE at registration, the
+     * state (false = PENDING, true = SEEN), the non-blocking read count while PENDING. A retired slot takes the
+     * last slot's contents and the vacated last body is nulled, so no engine object is held past its retire or
+     * {@link #clearFlyInWatch}. {@code flyInDrops} / {@code flyInUnresolved} count registrations refused by a
+     * full watch / a null body: saturating, session-cumulative (the round clear leaves them), the first of
+     * each logged once.
+     */
+    private final long[] flyInIds = new long[FLY_IN_WATCH_CAPACITY];
+    private final Object[] flyInBodies = new Object[FLY_IN_WATCH_CAPACITY];
+    private final boolean[] flyInSeen = new boolean[FLY_IN_WATCH_CAPACITY];
+    private final int[] flyInPendingReads = new int[FLY_IN_WATCH_CAPACITY];
+    private int flyInCount;
+    private int flyInDrops;
+    private int flyInUnresolved;
     private final Method shipGetWeaponGroupsCopy; // nullable: group/autofire mirror unavailable
     private final Method shipGetSelectedGroupAPI; // nullable: group mirror unavailable
     /**
@@ -91,6 +124,15 @@ final class MountProbeLane {
      */
     private final Method projSpecGetChargeTime;
     private int declPadReadErrors;
+    /**
+     * The splitting-launcher reads behind {@link #mirvLaunchSpeedOrNull}, resolved once off the bound
+     * {@code WeaponAPI.getSpec()} handle; null (any piece unresolvable) = every mount answers NaN, the
+     * not-a-splitting-launcher answer. {@code mirvSpecReadErrors} counts the per-mount read throws (the
+     * first one logged; saturating; no round-line token).
+     *
+     */
+    private final MirvSpecReads mirvSpecReads;
+    private int mirvSpecReadErrors;
 
     /**
      * Built by {@link PilotCommandApplier#PilotCommandApplier} as its LAST act, off the same
@@ -139,6 +181,7 @@ final class MountProbeLane {
         this.shipGetSelectedGroupAPI = b.shipGetSelectedGroupAPI;
         this.vector2fCtor = b.vector2fCtor;
         this.projSpecGetChargeTime = resolveProjSpecGetChargeTime(b.projectileWeaponSpecApi);
+        this.mirvSpecReads = resolveMirvSpecReads(b.weaponGetSpec);
     }
 
     /**
@@ -232,6 +275,33 @@ final class MountProbeLane {
                     return -1;
                 }
                 declPadGroupOfMount.put(mountIndex, verdict);
+                return verdict;
+            }
+
+            /** The splitting-launcher launch-speed memo, per hull tenure (the {@code declPadGroupOfMount}
+             *  idiom: a repoint mints a fresh resolver). A DEFINITE answer caches: the launch speed of a
+             *  mount whose weapon launches a splitting missile, or NaN for any other mount, an EMPTY
+             *  ordinal included (the intake's range check bounds the map at DeclaredShotPad.MOUNT_INDEX_MAX
+             *  keys). An unresolved ship or a throwing read answers NaN UNCACHED (re-tried next query). A
+             *  repeat query on an answered mount is one map lookup, never a spec read, so a per-declaration
+             *  caller pays no reflection. */
+            private final java.util.HashMap<Integer, Float> mirvLaunchSpeedOfMount = new java.util.HashMap<>();
+
+            @Override
+            public float mirvLaunchSpeedForMount(int mountIndex) {
+                Float cached = mirvLaunchSpeedOfMount.get(mountIndex);
+                if (cached != null) {
+                    return cached;
+                }
+                Object ship = shipForWireIdOrNull(shipId);
+                if (ship == null) {
+                    return Float.NaN;
+                }
+                Float verdict = mirvLaunchSpeedOrNull(ship, mountIndex);
+                if (verdict == null) {
+                    return Float.NaN;
+                }
+                mirvLaunchSpeedOfMount.put(mountIndex, verdict);
                 return verdict;
             }
 
@@ -336,13 +406,33 @@ final class MountProbeLane {
 
     /**
      * The travel-drive wire-bit source (D3,
-     * {@code ShipFluxSnapshot.FLAG_DRIVE_LOCK}) — over the {@code ownedShipIds} hulls ONLY, true for
+     * {@code ShipFluxSnapshot.FLAG_DRIVE_LOCK}) — over the {@code ownedShipIds} hulls PLUS the watched
+     * mid-match fly-in hulls ({@link #noteFlyInHull}), true for
      * a wire id iff vanilla's travel-drive click clause holds.
      * NOT the ship system and NOT the phase cloak (the client runs those locks locally at
      * zero latency; echoing them back would hold its trigger one round-trip late). Null when the
-     * reads are unbound or no owned hull's drive blocks — the common case allocates no predicate
+     * reads are unbound (the watch is then not read: registrations sit PENDING until the round clear)
+     * or no owned or watched hull's drive blocks — the common case allocates no predicate
      * and costs the fold no per-ship test (the publish reads this once, on the sim
-     * thread). The predicate tests fold entity ids, which equal the owned hulls' wire ids (> 0).
+     * thread). The predicate tests fold entity ids, which equal the owned hulls' wire ids and a
+     * watched hull's root wire id (both > 0); a hull both owned and watched may sit in it twice,
+     * harmless for a membership test.
+     * <p>The watch, per read, per watched id, on the body held
+     * since registration (no wire-id resolve): blocking = SEEN and the id answers true; not blocking =
+     * a SEEN id RETIRES at once (one drive, one window: a later blocking read never sets it again), a
+     * PENDING id (never read blocking) stays and counts the read, retiring (expired) on its
+     * {@link #FLY_IN_PENDING_READS}-th. A SEEN id has no time bound (a mod drive that stays on keeps
+     * the bit while the server's drive blocks). A read that throws reads not blocking (counted in
+     * {@link #fireLockReadErrors()}). No alive test (this lane binds no alive read): a dead hull's body
+     * is held until its drive reads clear, its PENDING bound, or the round clear.
+     * <p>Cost with N watched ids (N at most {@link #FLY_IN_WATCH_CAPACITY}): N reflective
+     * {@code getTravelDrive()} + {@code shouldBlockCommands()} pairs per read ({@code getSpec()} +
+     * {@code isFiringAllowed()} only while a drive blocks); an empty watch adds one int test and no
+     * allocation; with ids each reflective {@code invoke} allocates its varargs array (2 per watched id
+     * per read, 4 while its drive blocks) beside the {@code locked} array the owned hulls use (the
+     * drive-lock row of the threading contract).
+     * Reset: {@link #clearFlyInWatch} at the round wrap; between wraps the two retire rules and the
+     * capacity bound the watch.
      */
     public java.util.function.LongPredicate driveLockWirePredicateOrNull() {
         if (!fireLockReadsBound()) {
@@ -362,6 +452,24 @@ final class MountProbeLane {
             }
             locked[count++] = wireId;
         }
+        if (flyInCount != 0) {
+            int i = 0;
+            while (i < flyInCount) {
+                if (travelDriveBlocksFiring(flyInBodies[i])) {
+                    flyInSeen[i] = true;
+                    if (locked == null) {
+                        locked = new long[4];
+                    } else if (count == locked.length) {
+                        locked = java.util.Arrays.copyOf(locked, count * 2);
+                    }
+                    locked[count++] = flyInIds[i++];
+                } else if (flyInSeen[i] || ++flyInPendingReads[i] >= FLY_IN_PENDING_READS) {
+                    retireFlyIn(i); // the last slot moved into i: test i again
+                } else {
+                    i++;
+                }
+            }
+        }
         if (count == 0) {
             return null;
         }
@@ -375,6 +483,77 @@ final class MountProbeLane {
             }
             return false;
         };
+    }
+
+    /**
+     * Register a mid-match fly-in hull with the travel-drive watch, so
+     * {@link #driveLockWirePredicateOrNull} answers its wire id while its travel drive blocks firing.
+     * {@code wireId} = the hull's ROOT wire id, the fold entity id of its flux record (> 0: the caller
+     * registers only a positive root id; the watch does not re-check it). {@code stableId} = the hull's
+     * roster stable id, used only to take the body and never logged. The body is resolved FIRST, once, by
+     * {@link EngineCombatBinding#flyInBodyOrNull} (so a live roster's hand-off entry is consumed whatever
+     * follows) and held. A null body registers nothing: counted ({@link #flyInWatchUnresolved}), the first
+     * one logged with the wire id only. A full watch drops the new id: counted ({@link #flyInWatchDrops}),
+     * the first drop logged; that hull carries no drive-lock bit, as with no watch. Registration reads
+     * nothing; the reads happen in the predicate. Serve (sim) thread only, like the class.
+     */
+    public void noteFlyInHull(long wireId, String stableId) {
+        Object body = binding.flyInBodyOrNull(wireId, stableId);
+        if (body == null) {
+            if (flyInUnresolved == 0) {
+                System.out.println("fly-in drive watch: body unresolved (hull not watched; further misses counted"
+                        + " only) wire=" + wireId);
+            }
+            if (flyInUnresolved != Integer.MAX_VALUE) {
+                flyInUnresolved++;
+            }
+            return;
+        }
+        if (flyInCount == FLY_IN_WATCH_CAPACITY) {
+            if (flyInDrops == 0) {
+                System.out.println("fly-in drive watch FULL (hull dropped: no drive-lock bit; further drops counted"
+                        + " only) wire=" + wireId + " capacity=" + FLY_IN_WATCH_CAPACITY);
+            }
+            if (flyInDrops != Integer.MAX_VALUE) {
+                flyInDrops++;
+            }
+            return;
+        }
+        flyInIds[flyInCount] = wireId;
+        flyInBodies[flyInCount] = body;
+        flyInSeen[flyInCount] = false;
+        flyInPendingReads[flyInCount] = 0;
+        flyInCount++;
+    }
+
+    /**
+     * Empty the fly-in watch at the round wrap
+     * ({@link EngineCombatBinding#clearOwnedBodyRound}): it holds the outgoing round's engine bodies, and
+     * wire ids recur across rounds. Every held body is released; the two counters survive.
+     */
+    void clearFlyInWatch() {
+        java.util.Arrays.fill(flyInBodies, 0, flyInCount, null);
+        flyInCount = 0;
+    }
+
+    /** Fly-in registrations dropped by a full watch since this binding was built (saturating). */
+    public int flyInWatchDrops() {
+        return flyInDrops;
+    }
+
+    /** Fly-in registrations whose body resolved null since this binding was built (saturating). */
+    public int flyInWatchUnresolved() {
+        return flyInUnresolved;
+    }
+
+    /** Retire watch slot {@code slot}: the last slot moves into it and the vacated last body is released. */
+    private void retireFlyIn(int slot) {
+        int last = --flyInCount;
+        flyInIds[slot] = flyInIds[last];
+        flyInBodies[slot] = flyInBodies[last];
+        flyInSeen[slot] = flyInSeen[last];
+        flyInPendingReads[slot] = flyInPendingReads[last];
+        flyInBodies[last] = null;
     }
 
     boolean fireLockReadsBound() {
@@ -1072,6 +1251,109 @@ final class MountProbeLane {
             System.out.println("pilot-decl-pad off reason=getChargeTime-unresolved err="
                     + t.getClass().getSimpleName());
             return null;
+        }
+    }
+
+    /**
+     * The handle set of the splitting-launcher read: {@code WeaponSpecAPI.getProjectileSpec()}, the
+     * {@code MissileSpecAPI} interface with its {@code getLaunchSpeed()}, {@code getBehaviorJSON()} and
+     * {@code getTypeString()}, and the behavior object's {@code optString(String, String)}. All public API.
+     *
+     */
+    private record MirvSpecReads(Method specGetProjectileSpec, Class<?> missileSpecApi, Method getLaunchSpeed,
+            Method getBehaviorJSON, Method getTypeString, Method behaviorOptString) {
+    }
+
+    /**
+     * Resolve the splitting-launcher handle set off the bound {@code WeaponAPI.getSpec()} (its return type is
+     * {@code WeaponSpecAPI}; the missile spec interface loads from that type's loader); null when the getter is
+     * unbound or any piece is absent (logged once here: every mount then answers NaN).
+     *
+     */
+    private static MirvSpecReads resolveMirvSpecReads(Method weaponGetSpec) {
+        if (weaponGetSpec == null) {
+            return null;
+        }
+        try {
+            Class<?> weaponSpecApi = weaponGetSpec.getReturnType();
+            Class<?> missileSpecApi = Class.forName("com.fs.starfarer.api.loading.MissileSpecAPI", false,
+                    weaponSpecApi.getClassLoader());
+            Method getBehaviorJSON = missileSpecApi.getMethod("getBehaviorJSON");
+            return new MirvSpecReads(weaponSpecApi.getMethod("getProjectileSpec"), missileSpecApi,
+                    missileSpecApi.getMethod("getLaunchSpeed"), getBehaviorJSON,
+                    missileSpecApi.getMethod("getTypeString"),
+                    getBehaviorJSON.getReturnType().getMethod("optString", String.class, String.class));
+        } catch (Throwable t) {
+            System.out.println("pilot-fire-decl mirv-spec off reason=handle-unresolved err="
+                    + t.getClass().getSimpleName());
+            return null;
+        }
+    }
+
+    /**
+     * The BASE launch speed of the missile this mount's weapon launches, when that missile SPLITS: its
+     * behavior params name a non-empty {@code projectileSpec} (the warhead) or {@code emptySpec} (the husk),
+     * or its type string is {@code MIRV}. The engine launches such a missile at ship velocity + launch speed
+     * along its facing, and no stat modifies the launch speed, so the spec value is the live one.
+     * NaN = a definite "not a splitting launcher" (a gun, a beam, a non-splitting missile, no weapon at that
+     * ordinal, or no handle set); null = no definite answer (a read threw: counted, the first logged).
+     *
+     */
+    private Float mirvLaunchSpeedOrNull(Object ship, int mountIndex) {
+        MirvSpecReads reads = mirvSpecReads;
+        if (reads == null) {
+            return Float.NaN;
+        }
+        try {
+            Object weapon = weaponAtMountOrNull(ship, mountIndex);
+            if (weapon == null) {
+                // No weapon at that ordinal = a DEFINITE "not a splitting launcher" for this hull tenure, so
+                // the memo caches it. WHY: the split-child test runs before lane-class,
+                // so ANY in-range ordinal a client declares reaches this read, and an uncached answer would
+                // cost one reflective getAllWeapons per declaration on the sim thread.
+                return Float.NaN;
+            }
+            return mirvLaunchSpeedOfWeaponSpec(reads, weaponGetSpec.invoke(weapon));
+        } catch (Throwable t) {
+            noteMirvSpecReadError(t);
+            return null;
+        }
+    }
+
+    /**
+     * The spec half of {@link #mirvLaunchSpeedOrNull}: a weapon spec's launched missile spec, its splitting
+     * test and its launch speed; NaN when the spec launches no missile or the missile does not split.
+     *
+     */
+    private static float mirvLaunchSpeedOfWeaponSpec(MirvSpecReads reads, Object weaponSpec)
+            throws ReflectiveOperationException {
+        Object missileSpec = weaponSpec == null ? null : reads.specGetProjectileSpec().invoke(weaponSpec);
+        if (!reads.missileSpecApi().isInstance(missileSpec)) {
+            return Float.NaN;
+        }
+        Object behavior = reads.getBehaviorJSON().invoke(missileSpec);
+        boolean splits = behavior != null
+                && (namesSpec(reads, behavior, "projectileSpec") || namesSpec(reads, behavior, "emptySpec"));
+        if (!splits) {
+            splits = "MIRV".equals(reads.getTypeString().invoke(missileSpec));
+        }
+        return splits ? ((Number) reads.getLaunchSpeed().invoke(missileSpec)).floatValue() : Float.NaN;
+    }
+
+    /** Does the behavior object name a non-empty spec id under {@code key}? */
+    private static boolean namesSpec(MirvSpecReads reads, Object behavior, String key)
+            throws ReflectiveOperationException {
+        return reads.behaviorOptString().invoke(behavior, key, null) instanceof String id && !id.isEmpty();
+    }
+
+    /** Count a splitting-launcher read throw (saturating); log the first. */
+    private void noteMirvSpecReadError(Throwable t) {
+        if (mirvSpecReadErrors < Integer.MAX_VALUE) {
+            mirvSpecReadErrors++;
+        }
+        if (mirvSpecReadErrors == 1) {
+            System.out.println("pilot-fire-decl mirv-spec read-error n=1 err="
+                    + t.getClass().getSimpleName() + " (NaN, uncached; further errors counted only)");
         }
     }
 

@@ -166,13 +166,11 @@ address and the game has no place to type one. To play on your build,
 This is a pre-release, and a player will still see these:
 
 - Brief "ghost" bursts from your own autofire guns: shots the server did not fire.
-- Damage shown on an enemy that is then taken back: about a tenth of the damage shown on ships, more on fighters.
-- An occasional Breach missile flying off its line.
-- A ship flying into the battle can show its travel drive about a second too long.
-- A vent pressed with almost no flux on the server may start a second time on its own.
+- Damage shown on an enemy that is then taken back: about a tenth of the damage shown on ships, about half on fighters.
+- A ship flying into the battle may still show its travel drive about a second too long: the fix is new, and no test has yet shown it cutting a late drive short.
+- Fire is sent to the server only from its first binding, and only from a single key (not right Ctrl, Shift or Alt) or a mouse button.
 - In a fortress match, `/module` may still list a station module destroyed in battle as free: the fix is covered by automated tests only.
 - With a mod that changes a fortress station's modules, `/module` can list a changed module as free until a claim on it is turned down at the claimant's next respawn, then as destroyed. Covered by automated tests only.
-- The `/help` overlay holds the ship keys until you press Esc or Tab.
 - On Linux, the voice chat's delay to the speaker has not been measured.
 - Over a long session, especially with carriers, the player's game can still grow in memory: 0.7.3 frees most ships that leave the battle, but growth over hours has not been re-measured.
 

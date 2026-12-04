@@ -3299,6 +3299,13 @@ public final class PilotServeSession {
                 // Root + module band intern (wave lane's own RAPP below)
                 long waveWireId = internWaveHull(stableIdRegistry, growthKnownKeys,
                         spawned, waveRow.variantId());
+                if (!spawned.atRest() && waveWireId > 0L) {
+                    // A hull that burns in registers with the drive-lock watch, so
+                    // its FLAG_DRIVE_LOCK window reaches every client (the travel-drive tail). Only ever
+                    // inside a deployed round (the spawn above throws before one): the watch's body
+                    // resolve is the roster's hand-off, never the between-rounds positional read.
+                    binding.noteFlyInHull(waveWireId, spawned.stableId());
+                }
                 if (appendRows == null) {
                     appendRows = new ArrayList<>();
                 }
@@ -3387,6 +3394,9 @@ public final class PilotServeSession {
                 probeRow.stableId = spawned.stableId();
                 long probeWireId = internWaveHull(stableIdRegistry, growthKnownKeys,
                         spawned, probeRow.variantId); //
+                if (!spawned.atRest() && probeWireId > 0L) {
+                    binding.noteFlyInHull(probeWireId, spawned.stableId()); // The wave site's law
+                }
                 if (probeAppendRows == null) {
                     probeAppendRows = new ArrayList<>();
                 }
@@ -3447,7 +3457,8 @@ public final class PilotServeSession {
                 // the worst-frame note, the receipt send and the RAPP fan.
                 AdhocFoeSpawner.Entry adhocExhausted = AdhocFoeDrain.spawnOne(adhocFoes,
                         adhocEntry, hooks.waveSpawn(), stableIdRegistry, growthKnownKeys,
-                        adhocAppendRows, mapHalf, round, lastSimTick + 1, door.pickableVariants);
+                        adhocAppendRows, mapHalf, round, lastSimTick + 1, door.pickableVariants,
+                        binding::noteFlyInHull); // An un-posed /spawnfoe hull burns in too
                 // The entry's ONE honest receipt at
                 // exhaustion — real outcome, chat deposits only (file/GUI = 0); a kept
                 // id reads its typed name + hull (AdhocFoeSpawner.spawnReceiptLabel).
@@ -3882,7 +3893,7 @@ public final class PilotServeSession {
         // Births + the ONE per-tick position-map read hoisted — the fold
         // and the truth merge below translate off the SAME map.
         // ONE positional-id roster read per
-        // tick — the birth fold, pose-owned demote, escort/phase-dive probes and the
+        // tick — the birth fold, escort/phase-dive probes and the
         // af-target lane all translate off this SAME post-step roster (nothing spawns
         // inside the det bracket); it was rebuilt up to 4× per tick before.
         Map<Object, Long> tickPositionShipIds = binding.positionShipIdByEngineShip();
@@ -3902,18 +3913,16 @@ public final class PilotServeSession {
             // Pose-lane-OWNED ordnance confessed on a
             // routed class-S mount demotes it to held for the session. Drained every
             // enabled tick even with routing off (an undrained list would pin dead
-            // engine ship refs); applied only while routing is live. Map reuse: the
-            // birth fold's per-tick read when present, else one resolve here.
+            // engine ship refs); applied only while routing is live. The routing class
+            // matches the confessing engine ship to its seat by identity through the
+            // binding's seat resolver: the states are keyed by the seat's wire id, which
+            // a roster position id is not under the live resolver, so no position map here.
             List<FireBirthSink.PoseOwnedBirth> poseOwnedBirths =
                     FireBirthSink.drainPoseOwned();
-            if (classRoutingActive && !poseOwnedBirths.isEmpty()
-                    && tickPositionShipIds != null) {
+            if (classRoutingActive && !poseOwnedBirths.isEmpty()) {
                 for (FireBirthSink.PoseOwnedBirth poseBirth : poseOwnedBirths) {
-                    Long poseWireId = tickPositionShipIds.get(poseBirth.ship());
-                    if (poseWireId != null) {
-                        pilotStep.fireClassLane().demotePoseOwnedMount(
-                                poseWireId, poseBirth.mountIndex());
-                    }
+                    pilotStep.fireClassLane().demotePoseOwnedShipMount(
+                            poseBirth.ship(), poseBirth.mountIndex());
                 }
             }
         }

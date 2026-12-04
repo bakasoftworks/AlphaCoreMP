@@ -70,14 +70,16 @@ public record ShipFluxSnapshot(
     public static final int FLAG_GOD = 1 << 5;
     /**
      * Wire bit for the travel-drive fire lock: server-authored, set for a
-     * seat-piloted hull iff vanilla's own travel-drive click clause holds on the publishing frame
+     * seat-piloted hull, and for a mid-match fly-in hull the binding's drive
+     * watch holds ({@code EngineCombatBinding.noteFlyInHull}), iff vanilla's own travel-drive click clause holds on the publishing frame
      * ({@code getTravelDrive() != null && shouldBlockCommands() && !getSpec().isFiringAllowed()})
      * — the one {@code noFiring} lock the server starts
      * and the client's engine does not run in the server's window (the ship system and the phase
      * cloak are activated locally, so they are NOT echoed). DOWN-only on the AWSS
      * {@code statusFlags} int and the AWSD {@code fluxFlags} u8; zero wire bytes; old kits ignore
      * the bit. The client twin = {@code ServerEntityPose.FLAG_DRIVE_LOCK} (parity row on the client
-     * selftest classpath); the client refuses its own trigger while a fresh own pose carries it.
+     * selftest classpath); the client refuses its own trigger while a fresh own pose carries it, and
+     * ends a replica's client-only fly-in burn at that hull's SET-to-CLEAR edge.
      */
     public static final int FLAG_DRIVE_LOCK = 1 << 6;
     private static final int ALL_FLAGS = FLAG_OVERLOADED | FLAG_VENTING | FLAG_HAS_SHIELD
@@ -230,7 +232,7 @@ public record ShipFluxSnapshot(
 
     /**
      * {@link #fromView(ShipFluxView, long, boolean, boolean)} plus {@code driveLock} = the fold's
-     * seat-hull travel-drive lock predicate ({@link #FLAG_DRIVE_LOCK}).
+     * travel-drive lock predicate: seat hulls + watched fly-in hulls ({@link #FLAG_DRIVE_LOCK}).
      */
     public static ShipFluxSnapshot fromView(
             ShipFluxView view, long entityId, boolean phased, boolean god, boolean driveLock) {

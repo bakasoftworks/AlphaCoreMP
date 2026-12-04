@@ -5,7 +5,13 @@ import cc.starsector.server.bridge.PilotApplyState;
 import cc.starsector.server.bridge.RealEngineDemoRoster;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
 /**
  * The held-bit REAL-ENGINE measurement: two held-button laws of the pilot applier (the vent
@@ -42,7 +48,11 @@ import java.util.List;
  * a shield and flux; {@code system} = S1, S2 on a Burn Drive hull; {@code sysvent} = V6 (the held
  * system bit beside a held vent bit) on a hull whose system the vent forces OUT and whose OUT plus
  * COOLDOWN fit inside the staged vent ({@link #armSysVent}); {@code cloakvent} = V7 (the held cloak bit
- * beside a held vent bit) on a phase hull whose cloak the vent forces OUT ({@link #armCloakVent}). Exit:
+ * beside a held vent bit) on a phase hull whose cloak the vent forces OUT ({@link #armCloakVent}); {@code mirv}
+ * = M1..M6 ({@link #armMirv}, the MIRV-child declaration measure) on a Sabot SRM hull, whose JVM carries the
+ * serve's role stamp. Its rig writes hold the geometry fixed rather than stage a played scene: every tick the
+ * seat is put back at its origin on its facing with its velocity set to the arm's speed, the one foe is put
+ * dead ahead at the arm's range, still, its hitpoints refilled, and M's ammo is refilled before each arm. Exit:
  * 0 = every arm read;
  * 3 = a scene never staged ({@code staging_failed} line; the other arms still run); 2 = boot or
  * step threw (stack printed). Never calls {@code getPlayerShip()}. No product code touched.
@@ -124,6 +134,29 @@ public final class RealEngineHeldBitProbeMain {
     private static final int SETTLE_HOLD_TICKS = 10;
     private static final float REST_SPEED = 1f;
     private static final int LIST_CAP = 16;
+    // The mirv family: the Sabot SRM launcher, its missile and the warhead it splits into (weapon data ids).
+    //
+    private static final String MIRV_WEAPON = "sabot";
+    private static final String MIRV_PARENT = "sabot_srm";
+    private static final String MIRV_CHILD = "sabot_warhead2";
+    private static final String ENGINE_API = "com.fs.starfarer.api.combat.CombatEngineAPI";
+    private static final String PROJECTILE_API = "com.fs.starfarer.api.combat.DamagingProjectileAPI";
+    private static final String WEAPON_SPEC_API = "com.fs.starfarer.api.loading.WeaponSpecAPI";
+    private static final String MISSILE_SPEC_API = "com.fs.starfarer.api.loading.MissileSpecAPI";
+    private static final String VECTOR2F_CLASS = "org.lwjgl.util.vector.Vector2f";
+    private static final String DEMOTE_ROW = "pilot-fire-class demote ";
+    private static final int MIRV_DEMOTE_ROW_CAP = 64;
+    private static final int MIRV_SETTLE_MIN = 10;
+    private static final int MIRV_SETTLE_CAP = 1800;
+    private static final int MIRV_LAUNCH_CAP = 240;
+    private static final int MIRV_SPLIT_CAP = 1200;
+    private static final int MIRV_BELT_TICKS = 20;
+    private static final float MIRV_TAIL_SEC = 1.5f;
+    private static final MirvArm[] MIRV_ARMS = {
+        new MirvArm("M1", 600f, 0f, false), new MirvArm("M2", 1000f, 0f, false),
+        new MirvArm("M3", 600f, 300f, false), new MirvArm("M4", 1000f, 300f, false),
+        new MirvArm("M5", 600f, 0f, true), new MirvArm("M6", 600f, 300f, true),
+        new MirvArm("M7", 600f, 0f, false, true)};
 
     private RealEngineHeldBitProbeMain() {
     }
@@ -246,6 +279,12 @@ public final class RealEngineHeldBitProbeMain {
             }
         }
         h.fighterMode = "vent".equals(family) ? REGROUP : 0;
+        if ("mirv".equals(family)) {
+            // The serve JVM's role stamp, before the boot: the server's own onFire sweep then claims the weapon
+            // specs as in a serve (the births the guided-launcher demote reads, the served newborn's re-pose).
+            // The other families keep their boot unchanged.
+            System.setProperty("cc.jvm.role", "server");
+        }
         h.stateLatch = latchField();
         boolean hasLatch = h.stateLatch != null;
         System.out.println(P + " build=" + h.build + " pca_has_latch=" + hasLatch + " family=" + family
@@ -262,7 +301,9 @@ public final class RealEngineHeldBitProbeMain {
         try {
             RealEngineFlyInVentProbeMain.boot(c);
             if (flyIn(c, h)) {
-                if ("system".equals(family)) {
+                if ("mirv".equals(family)) {
+                    mirvFamily(c, h);
+                } else if ("system".equals(family)) {
                     if (want(h, "S1")) {
                         armSystem(c, h, false);
                     }
@@ -653,14 +694,16 @@ public final class RealEngineHeldBitProbeMain {
             }
         }
         boolean head = "head".equals(h.build);
-        boolean common = startsBefore >= V3_ADD_K - 1 && visibleFrom == 1;
-        boolean hit = head ? common && latched && startsAfterVisible == 0 : common;
+        int represses = a.state.ventRePresses() - r0;
+        // head: the vent witness latch ends the hold at its one-advance vent, so the add starts nothing
+        boolean hit = head ? startsBefore == 1 && represses == 0 && visibleFrom == 0
+                : startsBefore >= V3_ADD_K - 1 && visibleFrom == 1;
         String cell = "k0_venting=" + k0Venting + " starts_before_add=" + startsBefore
-                + " represses=" + (a.state.ventRePresses() - r0) + " visible_starts_from_add=" + visibleFrom
+                + " represses=" + represses + " visible_starts_from_add=" + visibleFrom
                 + " first_visible_k=" + firstVisible + " starts_after_visible_in_hold=" + startsAfterVisible
                 + " latch_set_after_add=" + (head ? String.valueOf(latched) : "n/a") + " at=" + at;
-        done(c, h, a, "both builds re-press until the add, then ONE vent; HEAD latch then sets, no further start",
-                hit, cell);
+        done(c, h, a, "base re-presses until the add, then ONE vent; HEAD's witness latch ends the hold at its"
+                + " one-advance vent: 1 start, 0 re-presses, no vent from the add", hit, cell);
     }
 
     /**
@@ -1382,6 +1425,548 @@ public final class RealEngineHeldBitProbeMain {
     }
 
     /** The {@code --only} arm filter (a smoke boot runs one arm id; empty = every arm). */
+    // ---------------------------------------------------------------- the mirv family
+
+    /**
+     * One MIRV arm: the foe's range dead ahead of the seat, the seat's speed along its facing, and
+     * whether each child's ray rides the client's degenerate-read recompose (the newborn's facing + the
+     * launcher's launch speed) instead of its velocity read.
+     * {@code beltLive}: the arm's intake state IS the state the belt-1 demote acts on (registered under
+     * the seat's wire id), so the launch's own pose-owned confession demotes the very state its children
+     * then declare into; otherwise the belt acts on a twin and the children always meet a routed mount.
+     *
+     */
+    private record MirvArm(String id, float range, float speed, boolean degenerate, boolean beltLive) {
+        MirvArm(String id, float range, float speed, boolean degenerate) {
+            this(id, range, speed, degenerate, false);
+        }
+    }
+
+    /**
+     * A stdout tee that keeps the apply state's own demote rows: the demote reason has no accessor, so
+     * the state's one-shot row is the read. Bounded; forwards every line unchanged.
+     *
+     */
+    private static final class DemoteTee extends java.io.PrintStream {
+        final List<String> rows = new ArrayList<String>();
+
+        DemoteTee(java.io.PrintStream out) {
+            super(out, true);
+        }
+
+        @Override
+        public void println(String s) {
+            if (s != null && s.startsWith(DEMOTE_ROW)) {
+                synchronized (rows) {
+                    if (rows.size() < MIRV_DEMOTE_ROW_CAP) {
+                        rows.add(s);
+                    }
+                }
+            }
+            super.println(s);
+        }
+    }
+
+    /**
+     * The mirv family's engine reads and per-boot staging: the launcher mount M (the first {@code sabot}
+     * on the seat hull; its ordinal in the hull's weapon list is the wire's mount law), the one foe, the
+     * staged origin + facing, the projectile census, and the guided-launcher demote rig: a TWIN apply
+     * state that the serve's own pose-owned demote acts on, so the arm's state keeps measuring the
+     * adopt fence while the twin answers whether the serve would have demoted M at the launch.
+     *
+     */
+    private static final class Mr {
+        Method engineGetProjectiles;
+        Method projSpecId;
+        Method projWeapon;
+        Method projSource;
+        Method projLocation;
+        Method projVelocity;
+        Method projFacing;
+        Method weaponLocation;
+        Method weaponProjectileSpeed;
+        Method weaponDistanceFromArc;
+        Method weaponSpec;
+        Method weaponMaxAmmo;
+        Method weaponSetAmmo;
+        Method weaponCooldownRemaining;
+        Method specProjectileSpec;
+        Class<?> missileSpecApi;
+        Method missileLaunchSpeed;
+        Method shipOwner;
+        Method shipIsFighter;
+        Method shipMaxHitpoints;
+        Method shipSetHitpoints;
+        Method shipSetFacing;
+        Method shipSetAngularVelocity;
+        java.lang.reflect.Constructor<?> vec2;
+        Object launcher;
+        int mount = -1;
+        int group = -1;
+        Object foe;
+        float originX;
+        float originY;
+        float facing;
+        float range;
+        Set<Object> seen = Collections.newSetFromMap(new IdentityHashMap<Object, Boolean>());
+        DemoteTee tee;
+        FireClassRoutingLane lane;
+        final Map<Long, PilotApplyState> beltStates = new HashMap<Long, PilotApplyState>();
+        PilotApplyState.FireClassResolver resolver;
+        int declSeq;
+        int framesRejected;
+        int poseOwned;
+        /** The belt-1 seat-id row's arm (null outside an arm's launch window), its twin, and its one-shot cap. */
+        String beltArm;
+        PilotApplyState beltTwin;
+        boolean beltRowPrinted;
+    }
+
+    /** The family: resolve, stage M + the foe + the class-routing lane once, then each wanted arm. */
+    private static void mirvFamily(RealEngineFlyInVentProbeMain.Ctx c, H h) throws Exception {
+        Mr r = mirvResolve();
+        List<?> weapons = (List<?>) h.shipGetAllWeapons.invoke(c.ship);
+        for (int i = 0; i < weapons.size() && r.mount < 0; i++) {
+            if (MIRV_WEAPON.equals(h.weaponGetId.invoke(weapons.get(i)))) {
+                r.mount = i;
+                r.launcher = weapons.get(i);
+            }
+        }
+        int seatOwner = ((Number) r.shipOwner.invoke(c.ship)).intValue();
+        for (Object s : (List<?>) c.rig.repoGetList.invoke(c.rig.getObjects.invoke(c.rig.engine), c.rig.shipClass)) {
+            if (r.foe == null && s != c.ship && Boolean.TRUE.equals(c.rig.shipIsAlive.invoke(s))
+                    && !Boolean.TRUE.equals(c.rig.shipIsHulk.invoke(s))
+                    && !Boolean.TRUE.equals(r.shipIsFighter.invoke(s))
+                    && ((Number) r.shipOwner.invoke(s)).intValue() != seatOwner) {
+                r.foe = s;
+            }
+        }
+        if (r.mount < 0 || r.foe == null) {
+            stagingFailed(h, "ALL", 0, "SETUP-ALL: " + (r.mount < 0 ? "the seat hull carries no " + MIRV_WEAPON
+                    + " mount (weapons " + weapons(c, h) + ")" : "no live foe hull to pin"));
+            return;
+        }
+        Object loc = c.rig.shipGetLocation.invoke(c.ship);
+        r.originX = c.rig.vecX.getFloat(loc);
+        r.originY = c.rig.vecY.getFloat(loc);
+        r.facing = ((((Float) c.rig.shipGetFacing.invoke(c.ship)) % 360f) + 360f) % 360f;
+        // The serve's class routing: the law's rate boundary, no operator overrides, the ~2 s decl-recency window.
+        Map<String, FireClassLaw.FireClass> overrides = FireClassLaw.parseOverrides("");
+        r.lane = new FireClassRoutingLane(c.binding, r.beltStates);
+        r.lane.enableClassRouting(FireClassLaw.DEFAULT_RATE_MAX, overrides, Math.max(1, Math.round(2f / c.fixedDt)));
+        r.resolver = c.binding.fireClassResolverForShip(RealEngineFlyInVentProbeMain.SEAT_WIRE_ID,
+                FireClassLaw.DEFAULT_RATE_MAX, overrides);
+        r.group = r.resolver.groupForMount(r.mount);
+        r.tee = new DemoteTee(System.out);
+        System.setOut(r.tee);
+        System.out.println(P + " mirv-stage build=" + h.build + " mount=" + r.mount + " group=" + r.group
+                + " foe_hull=" + h.hullSpecGetHullId.invoke(h.shipGetHullSpec.invoke(r.foe))
+                + " birth_sink=" + FireBirthSink.enabled()
+                + (FireBirthSink.enabled() ? "" : " belt1_seam=OnFireAttachSweep-latch")
+                + " origin=" + f1(r.originX) + "," + f1(r.originY) + " facing=" + f1(r.facing)
+                + " weapons=" + weapons(c, h));
+        for (MirvArm m : MIRV_ARMS) {
+            if (want(h, m.id())) {
+                armMirv(c, h, r, m);
+            }
+        }
+    }
+
+    private static Mr mirvResolve() throws Exception {
+        ClassLoader loader = RealEngineHeldBitProbeMain.class.getClassLoader();
+        Class<?> projApi = Class.forName(PROJECTILE_API, false, loader);
+        Class<?> weaponApi = Class.forName(WEAPON_API, false, loader);
+        Class<?> shipApi = Class.forName(RealEngineFlyInVentProbeMain.SHIP_API, false, loader);
+        Class<?> vec2 = Class.forName(VECTOR2F_CLASS, false, loader);
+        Mr r = new Mr();
+        r.engineGetProjectiles = Class.forName(ENGINE_API, false, loader).getMethod("getProjectiles");
+        r.projSpecId = projApi.getMethod("getProjectileSpecId");
+        r.projWeapon = projApi.getMethod("getWeapon");
+        r.projSource = projApi.getMethod("getSource");
+        r.projLocation = projApi.getMethod("getLocation");
+        r.projVelocity = projApi.getMethod("getVelocity");
+        r.projFacing = projApi.getMethod("getFacing");
+        r.weaponLocation = weaponApi.getMethod("getLocation");
+        r.weaponProjectileSpeed = weaponApi.getMethod("getProjectileSpeed");
+        r.weaponDistanceFromArc = weaponApi.getMethod("distanceFromArc", vec2);
+        r.weaponSpec = weaponApi.getMethod("getSpec");
+        r.weaponMaxAmmo = weaponApi.getMethod("getMaxAmmo");
+        r.weaponSetAmmo = weaponApi.getMethod("setAmmo", int.class);
+        r.weaponCooldownRemaining = weaponApi.getMethod("getCooldownRemaining");
+        r.specProjectileSpec = Class.forName(WEAPON_SPEC_API, false, loader).getMethod("getProjectileSpec");
+        r.missileSpecApi = Class.forName(MISSILE_SPEC_API, false, loader);
+        r.missileLaunchSpeed = r.missileSpecApi.getMethod("getLaunchSpeed");
+        r.shipOwner = shipApi.getMethod("getOwner");
+        r.shipIsFighter = shipApi.getMethod("isFighter");
+        r.shipMaxHitpoints = shipApi.getMethod("getMaxHitpoints");
+        r.shipSetHitpoints = shipApi.getMethod("setHitpoints", float.class);
+        r.shipSetFacing = shipApi.getMethod("setFacing", float.class);
+        r.shipSetAngularVelocity = shipApi.getMethod("setAngularVelocity", float.class);
+        r.vec2 = vec2.getConstructor(float.class, float.class);
+        return r;
+    }
+
+    /** A fresh apply state with the serve's per-ship installs and its class-routing enrollment. */
+    private static PilotApplyState mirvState(RealEngineFlyInVentProbeMain.Ctx c, Mr r, int timeoutTicks) {
+        long id = RealEngineFlyInVentProbeMain.SEAT_WIRE_ID;
+        PilotApplyState s = new PilotApplyState(0, timeoutTicks);
+        s.mountReadinessProbe(c.binding.mountReadinessProbeForShip(id));
+        s.mountFireDriver(c.binding.mountFireDriverForShip(id));
+        s.fireLockProbe(c.binding.fireLockProbeForShip(id));
+        s.declaredWeaponGroups(null);
+        r.lane.enrollAtCreation(id, s);
+        return s;
+    }
+
+    /**
+     * One MIRV arm: settle, launch M through the declared lane on an honest declaration, step to the split,
+     * declare each warhead the way the client does (mount M, the warhead's own position, the ship-frame ray),
+     * step the tail, print one row per child and one per arm.
+     */
+    private static void armMirv(RealEngineFlyInVentProbeMain.Ctx c, H h, Mr r, MirvArm m) throws Exception {
+        String id = m.id();
+        int mount = r.mount;
+        r.range = m.range();
+        r.beltArm = null;
+        RealEngineFlyInVentProbeMain.quietOthers(c);
+        // (0) settle: the last arm's ordnance gone and M cooled down, both hulls pinned, at rest.
+        PilotApplyState idle = new PilotApplyState(0);
+        int settle = 0;
+        boolean clear = false;
+        while (settle < MIRV_SETTLE_CAP && !clear) {
+            mirvTick(c, r, idle, 0f);
+            settle++;
+            clear = settle >= MIRV_SETTLE_MIN && !ownOrdnanceLive(c, r)
+                    && num(r.weaponCooldownRemaining.invoke(r.launcher)) <= 0f;
+        }
+        if (!clear || !Boolean.TRUE.equals(c.rig.shipIsAlive.invoke(r.foe))) {
+            stagingFailed(h, id, 0, "SETUP-" + id + ": the settle never cleared the last arm's ordnance, M's cooldown"
+                    + " and a live foe in " + MIRV_SETTLE_CAP + " ticks");
+            return;
+        }
+        r.weaponSetAmmo.invoke(r.launcher, ((Number) r.weaponMaxAmmo.invoke(r.launcher)).intValue());
+        // (1) the arm's state (serve installs + routing) and the belt twin the serve's demote acts on;
+        // a belt-live arm registers its OWN intake state as the twin, so the demote reaches its children.
+        int timeout = Math.max(1, Math.round(1f / c.fixedDt));
+        PilotApplyState st = mirvState(c, r, timeout);
+        PilotApplyState twin = m.beltLive() ? st : mirvState(c, r, timeout);
+        r.beltStates.clear();
+        r.beltStates.put(RealEngineFlyInVentProbeMain.SEAT_WIRE_ID, twin);
+        r.beltArm = id;
+        r.beltTwin = twin;
+        r.beltRowPrinted = false;
+        r.framesRejected = 0;
+        r.poseOwned = 0;
+        synchronized (r.tee.rows) {
+            r.tee.rows.clear();
+        }
+        boolean groupS = r.group < 0 || r.resolver.groupIsClassS(r.group);
+        boolean routed = st.classRouted() && st.mountRoutedClassS(mount) && groupS;
+        System.out.println(P + " mirv-begin arm=" + id + " build=" + h.build + " tick=" + c.tick + " settle_ticks="
+                + settle + " mount=" + mount + " group=" + r.group + " mount_s=" + st.mountRoutedClassS(mount)
+                + " group_s=" + groupS + " routed=" + routed);
+        if (!routed) {
+            stagingFailed(h, id, 0, "SETUP-" + id + ": mount " + mount + " (group " + r.group
+                    + ") is not routed class-S");
+            return;
+        }
+        // (2) the launch: muzzle = M, bearing = toward the foe, speed = the ship-frame launch speed.
+        double rad = Math.toRadians(r.facing);
+        float foeX = r.originX + (float) (Math.cos(rad) * r.range);
+        float foeY = r.originY + (float) (Math.sin(rad) * r.range);
+        Object ml = r.weaponLocation.invoke(r.launcher);
+        float mx = c.rig.vecX.getFloat(ml);
+        float my = c.rig.vecY.getFloat(ml);
+        int ammoBefore = ((Number) h.weaponGetAmmo.invoke(r.launcher)).intValue();
+        String launchEnq = enqueueWhy(st, new FireDischargeDeclaration(RealEngineFlyInVentProbeMain.SEAT_WIRE_ID,
+                ++r.declSeq, Math.max(0L, c.tick - 1L), r.facing, foeX, foeY, mount, mx, my,
+                (float) Math.toDegrees(Math.atan2(foeY - my, foeX - mx)), launchSpeed(r)), c.tick);
+        int fires0 = st.declAdoptFireIssued();
+        Object missile = null;
+        int k = 0;
+        while (k < MIRV_LAUNCH_CAP && missile == null) {
+            for (Object p : mirvTick(c, r, st, m.speed())) {
+                if (missile == null && MIRV_PARENT.equals(r.projSpecId.invoke(p)) && r.projWeapon.invoke(p) == r.launcher) {
+                    missile = p;
+                }
+            }
+            k++;
+        }
+        boolean served = missile != null && st.declAdoptFireIssued() > fires0;
+        // Belt 1 (the serve's pose-owned demote of a guided launcher), read off the twin.
+        boolean belt = FireBirthSink.enabled();
+        boolean demoted0 = belt && !twin.mountRoutedClassS(mount);
+        String demoted20 = "UNREAD";
+        // (3) the split: the first tick an own warhead is born after the launch.
+        List<Object> warheads = new ArrayList<Object>();
+        int since = 0;
+        while (served && since < MIRV_SPLIT_CAP && warheads.isEmpty()) {
+            for (Object p : mirvTick(c, r, st, m.speed())) {
+                if (MIRV_CHILD.equals(r.projSpecId.invoke(p))) {
+                    warheads.add(p);
+                }
+            }
+            if (++since == MIRV_BELT_TICKS && belt) {
+                demoted20 = String.valueOf(!twin.mountRoutedClassS(mount));
+            }
+        }
+        int splitK = since;
+        // (4) the children, declared on the birth tick: one shared client tick per split.
+        int firesSplit = st.declAdoptFireIssued();
+        int futileSplit = st.futileHeadExpiries();
+        int demotesSplit = st.classDemotes();
+        int expiredSplit = st.declarationsExpired();
+        Map<String, Integer> rejectsSplit = new HashMap<String, Integer>(st.adoptRejectsByReason());
+        long clientTick = Math.max(0L, c.tick - 1L);
+        Object sv = c.rig.shipGetVelocity.invoke(c.ship);
+        float svx = c.rig.vecX.getFloat(sv);
+        float svy = c.rig.vecY.getFloat(sv);
+        ml = r.weaponLocation.invoke(r.launcher);
+        mx = c.rig.vecX.getFloat(ml);
+        my = c.rig.vecY.getFloat(ml);
+        float specSpeed = num(r.weaponProjectileSpeed.invoke(r.launcher));
+        int enq = 0;
+        int padArmedChildren = 0;
+        boolean laneDrop = false;
+        for (int i = 0; i < warheads.size(); i++) {
+            Object w = warheads.get(i);
+            Object wl = r.projLocation.invoke(w);
+            Object wv = r.projVelocity.invoke(w);
+            float wx = c.rig.vecX.getFloat(wl);
+            float wy = c.rig.vecY.getFloat(wl);
+            float vx = c.rig.vecX.getFloat(wv);
+            float vy = c.rig.vecY.getFloat(wv);
+            float brg = Float.NaN;
+            float spd = Float.NaN;
+            if (!m.degenerate() && Math.hypot(vx, vy) > 0.01) {
+                float rx = vx - svx;
+                float ry = vy - svy;
+                float rel = (float) Math.hypot(rx, ry);
+                if (rel > 0.01f) {
+                    brg = (float) Math.toDegrees(Math.atan2(ry, rx));
+                    spd = rel;
+                }
+            }
+            if (!Float.isFinite(spd)) {
+                brg = num(r.projFacing.invoke(w));
+                spd = launchSpeed(r);
+            }
+            float dx = wx;
+            float dy = wy;
+            if (!Float.isFinite(wx) || !Float.isFinite(wy) || !Float.isFinite(brg) || !Float.isFinite(spd)) {
+                dx = Float.NaN; // the client's ray law: any unreadable piece degrades the whole ray
+                dy = Float.NaN;
+                brg = Float.NaN;
+                spd = Float.NaN;
+            }
+            String why = enqueueWhy(st, new FireDischargeDeclaration(RealEngineFlyInVentProbeMain.SEAT_WIRE_ID,
+                    ++r.declSeq, clientTick, r.facing, foeX, foeY, mount, dx, dy, brg, spd), c.tick);
+            enq += "true".equals(why) ? 1 : 0;
+            padArmedChildren += st.declPad().isArmed() ? 1 : 0;
+            laneDrop |= why.startsWith("false:lane-");
+            Object ww = r.projWeapon.invoke(w);
+            System.out.println(P + " mirv-child arm=" + id + " i=" + i
+                    + " muzzle_dist=" + f1((float) Math.hypot(wx - mx, wy - my)) + " declared_speed=" + f1(spd)
+                    + " spec_speed=" + f1(specSpeed) + " arc_dist=" + f1(arcDist(r, dx, dy, brg)) + " enq=" + why
+                    + " bearing=" + f1(brg) + " weapon=" + (ww == r.launcher ? "M" : ww == null ? "none" : "other")
+                    + " tick=" + c.tick);
+        }
+        // (5) the tail: 1.5 s more, counting the launcher's own extra missiles.
+        int extra = 0;
+        int tail = Math.round(MIRV_TAIL_SEC / c.fixedDt);
+        for (int t = 0; t < tail && !warheads.isEmpty(); t++) {
+            for (Object p : mirvTick(c, r, st, m.speed())) {
+                extra += MIRV_PARENT.equals(r.projSpecId.invoke(p)) ? 1 : 0;
+            }
+            if (++since == MIRV_BELT_TICKS && belt) {
+                demoted20 = String.valueOf(!twin.mountRoutedClassS(mount));
+            }
+        }
+        StringBuilder rejects = new StringBuilder();
+        for (Map.Entry<String, Integer> e : st.adoptRejectsByReason().entrySet()) {
+            int d = e.getValue() - rejectsSplit.getOrDefault(e.getKey(), 0);
+            if (d > 0) {
+                rejects.append(rejects.length() == 0 ? "" : ",").append(e.getKey()).append(':').append(d);
+            }
+        }
+        StringBuilder reasons = new StringBuilder();
+        synchronized (r.tee.rows) {
+            for (String row : r.tee.rows) {
+                int at = row.indexOf(" reason=");
+                int end = row.indexOf(" (", at + 1);
+                String reason = at < 0 ? "UNREAD" : row.substring(at + 8, end < 0 ? row.length() : end);
+                if (!"pose-owned".equals(reason)) {
+                    reasons.append(reasons.length() == 0 ? "" : ";").append(reason.replace(' ', '_'));
+                }
+            }
+        }
+        String belt1 = belt ? "pose_owned:" + r.poseOwned + ",demoted@0:" + demoted0 + ",demoted@" + MIRV_BELT_TICKS
+                + ":" + demoted20 : "UNREACHED";
+        String rej = rejects.length() == 0 ? "none" : rejects.toString();
+        System.out.println(P + " mirv-arm id=" + id + " R=" + (int) m.range() + " V=" + (int) m.speed() + " variant="
+                + (m.degenerate() ? "degenerate" : "honest") + " mount=" + mount + " routed=" + routed
+                + " launch_served=" + served + " belt1=" + belt1
+                + " split_tick=" + (warheads.isEmpty() ? "UNREAD" : String.valueOf(splitK))
+                + " warheads=" + warheads.size() + " enq=" + enq
+                + " child_adopt_fires=" + (st.declAdoptFireIssued() - firesSplit)
+                + " extra_launcher_missiles=" + extra + " ammo_before=" + ammoBefore
+                + " ammo_after=" + h.weaponGetAmmo.invoke(r.launcher) + " rejects=" + rej
+                + " futile=" + (st.futileHeadExpiries() - futileSplit)
+                + " class_demotes=" + (st.classDemotes() - demotesSplit)
+                + " demote_reason=" + (reasons.length() == 0 ? "none" : reasons.toString())
+                + " expired=" + (st.declarationsExpired() - expiredSplit) + " pending_end=" + st.pendingDeclarationCount()
+                + " reverts=" + st.routingReverts() + " launch_enq=" + launchEnq + " launch_wait_ticks=" + k
+                + " frames_rejected=" + r.framesRejected
+                + (m.beltLive() ? " belt_live=true pad_armed_children=" + padArmedChildren : "")
+                + " end_tick=" + c.tick);
+        // A belt-live arm's mount is demoted at the launch by design, so a lane-gate child drop there is the
+        // measured outcome (the split-child test did not run first), never a staging failure.
+        String setup = !served ? "the honest launch was never served (launch_enq " + launchEnq + ", rejects "
+                + st.adoptRejectsByReason() + ")" : warheads.isEmpty() ? "the missile never split in "
+                + MIRV_SPLIT_CAP + " ticks" : laneDrop && !m.beltLive() ? "a child dropped at the lane gate (M not routed)"
+                : r.framesRejected > 0 ? r.framesRejected + " frames were rejected by the apply gate" : null;
+        if (setup != null) {
+            stagingFailed(h, id, 0, "SETUP-" + id + ": " + setup);
+            return;
+        }
+        h.armsRead++;
+        System.out.println(P + " arm_done arm=" + id + " d=0 build=" + h.build + " hit=" + (enq > 0)
+                + " expect=\"launch served, warheads born, children enqueued\" cell=\"warheads=" + warheads.size()
+                + " enq=" + enq + " fires=" + (st.declAdoptFireIssued() - firesSplit) + " extra=" + extra
+                + " rejects=" + rej + " demotes=" + (st.classDemotes() - demotesSplit) + "\" ticks=" + (k + since)
+                + " end_tick=" + c.tick);
+    }
+
+    /**
+     * One mirv tick: the frame through the serve's entry (M's group selected, trigger up, aim on the foe),
+     * the pins (the seat at its origin on its facing at the arm's speed, the foe dead ahead at range,
+     * still and whole), one engine step, then the own-projectile birth census and the belt-1 drain the
+     * serve runs after every step. Returns this tick's own births.
+     */
+    private static List<Object> mirvTick(RealEngineFlyInVentProbeMain.Ctx c, Mr r, PilotApplyState state,
+            float speed) throws Exception {
+        double rad = Math.toRadians(r.facing);
+        float foeX = r.originX + (float) (Math.cos(rad) * r.range);
+        float foeY = r.originY + (float) (Math.sin(rad) * r.range);
+        long simTick = c.tick;
+        c.binding.beginReinjectTick();
+        EngineCombatBinding.PilotApplyResult res = c.binding.applyPilotIntent(new PilotIntentFrame(
+                RealEngineFlyInVentProbeMain.SEAT_WIRE_ID, (int) Math.min(Integer.MAX_VALUE, simTick), r.facing, 0,
+                false, Math.max(0, r.group), r.facing, foeX, foeY, 0, PilotIntentFrame.TARGET_ABSENT, 0,
+                PilotIntentFrame.TUBE_ORDINAL_ABSENT), simTick, state);
+        if (!res.accepted()) {
+            r.framesRejected++;
+        }
+        Object loc = c.rig.shipGetLocation.invoke(c.ship);
+        c.rig.vecX.setFloat(loc, r.originX);
+        c.rig.vecY.setFloat(loc, r.originY);
+        r.shipSetFacing.invoke(c.ship, r.facing);
+        r.shipSetAngularVelocity.invoke(c.ship, 0f);
+        setVelocityAlongFacing(c, speed);
+        Object foeLoc = c.rig.shipGetLocation.invoke(r.foe);
+        c.rig.vecX.setFloat(foeLoc, foeX);
+        c.rig.vecY.setFloat(foeLoc, foeY);
+        Object foeVel = c.rig.shipGetVelocity.invoke(r.foe);
+        c.rig.vecX.setFloat(foeVel, 0f);
+        c.rig.vecY.setFloat(foeVel, 0f);
+        r.shipSetHitpoints.invoke(r.foe, r.shipMaxHitpoints.invoke(r.foe));
+        c.step.step(c.fixedDt, c.tick++);
+        Set<Object> now = Collections.newSetFromMap(new IdentityHashMap<Object, Boolean>());
+        List<Object> born = new ArrayList<Object>();
+        for (Object p : (List<?>) r.engineGetProjectiles.invoke(c.rig.engine)) {
+            now.add(p);
+            if (!r.seen.contains(p) && r.projSource.invoke(p) == c.ship) {
+                born.add(p);
+            }
+        }
+        r.seen = now;
+        if (FireBirthSink.enabled()) {
+            FireBirthSink.drainUpTo(Long.MAX_VALUE); // the serve drains every birth each tick; the probe keeps none
+            for (FireBirthSink.PoseOwnedBirth b : FireBirthSink.drainPoseOwned()) {
+                r.poseOwned += b.ship() == c.ship && b.mountIndex() == r.mount ? 1 : 0;
+                boolean row = r.beltArm != null && !r.beltRowPrinted;
+                boolean routedBefore = row && r.beltTwin.mountRoutedClassS(r.mount);
+                long seat = r.lane.demotePoseOwnedShipMount(b.ship(), b.mountIndex());
+                if (row) {
+                    // The belt-1 seat row, once per arm: the seat the drain resolved the confessing ship to,
+                    // beside the seat ship's roster position id (the key the drain no longer uses), and
+                    // whether the demote moved the seat's twin.
+                    r.beltRowPrinted = true;
+                    Map<Object, Long> posIds = c.binding.positionShipIdByEngineShip();
+                    Long seatPos = posIds == null ? null : posIds.get(c.ship);
+                    System.out.println(P + " mirv-belt arm=" + r.beltArm + " seat_wire_const="
+                            + RealEngineFlyInVentProbeMain.SEAT_WIRE_ID + " seat_pos_id="
+                            + (seatPos == null ? "MISSING" : String.valueOf(seatPos)) + " resolved_seat="
+                            + (seat == FireClassRoutingLane.NO_SEAT ? "NONE" : String.valueOf(seat))
+                            + " birth_is_seat=" + (b.ship() == c.ship) + " birth_mount=" + b.mountIndex()
+                            + " arm_mount=" + r.mount + " routed_before=" + routedBefore
+                            + " routed_after=" + r.beltTwin.mountRoutedClassS(r.mount)
+                            + " drain_misses=" + r.lane.poseOwnedDrainMisses()
+                            + " resolve_errors=" + r.lane.poseOwnedSeatResolveErrors());
+                }
+            }
+        }
+        return born;
+    }
+
+    private static boolean ownOrdnanceLive(RealEngineFlyInVentProbeMain.Ctx c, Mr r) throws Exception {
+        for (Object p : (List<?>) r.engineGetProjectiles.invoke(c.rig.engine)) {
+            if (r.projSource.invoke(p) == c.ship) {
+                Object spec = r.projSpecId.invoke(p);
+                if (MIRV_PARENT.equals(spec) || MIRV_CHILD.equals(spec)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * The client's launch-speed read for M: the missile spec's LAUNCH speed (the engine births a missile
+     * at the ship's velocity plus this along its ray), else the mount's projectile speed. The honest
+     * launch declaration and the degenerate-read recompose both ride it.
+     */
+    private static float launchSpeed(Mr r) throws Exception {
+        float spd = num(r.weaponProjectileSpeed.invoke(r.launcher));
+        Object spec = r.weaponSpec.invoke(r.launcher);
+        Object projSpec = spec == null ? null : r.specProjectileSpec.invoke(spec);
+        if (r.missileSpecApi.isInstance(projSpec)) {
+            float launch = num(r.missileLaunchSpeed.invoke(projSpec));
+            if (Float.isFinite(launch) && launch >= 0f) {
+                spd = launch;
+            }
+        }
+        return spd;
+    }
+
+    /** The adopt fence's bearing read: a far point down the declared ray through the engine's own arc test. */
+    private static float arcDist(Mr r, float x, float y, float bearingDeg) throws Exception {
+        if (!Float.isFinite(x) || !Float.isFinite(y) || !Float.isFinite(bearingDeg)) {
+            return Float.NaN;
+        }
+        double rad = Math.toRadians(bearingDeg);
+        Object far = r.vec2.newInstance(x + (float) (1000.0 * Math.cos(rad)), y + (float) (1000.0 * Math.sin(rad)));
+        return num(r.weaponDistanceFromArc.invoke(r.launcher, far));
+    }
+
+    /** Enqueue through the serve's intake: {@code true}, or {@code false:} plus the intake's drop reason read off its meters. */
+    private static String enqueueWhy(PilotApplyState st, FireDischargeDeclaration d, long applyTick) {
+        int group0 = st.laneGroupDrops();
+        int class0 = st.laneClassDrops();
+        int mirv0 = st.mirvChildDrops(); // a subset of laneClassDrops: read FIRST
+        int credit0 = st.servedByCredit();
+        if (st.enqueueDeclaration(d, applyTick)) {
+            return "true";
+        }
+        return "false:" + (st.laneGroupDrops() > group0 ? "lane-group" : st.mirvChildDrops() > mirv0 ? "mirv-child"
+                : st.laneClassDrops() > class0 ? "lane-class"
+                : st.servedByCredit() > credit0 ? "credit-served" : !st.classRouted() ? "lane-held" : "overflow");
+    }
+
+    private static float num(Object o) {
+        return o instanceof Number n ? n.floatValue() : Float.NaN;
+    }
+
     private static boolean want(H h, String id) {
         return h.only.isEmpty() || h.only.equals(id);
     }

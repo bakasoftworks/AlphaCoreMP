@@ -2,6 +2,20 @@
 
 What changed in each AlphaCoreMP release, newest first. The downloads ride each release on its GitHub release page.
 
+## 0.7.8 - 2026-12-04
+
+- Fire bound to a key now fires on the server too (another mouse button should as well: untested). Only the first binding of "Fire selected weapon group" is sent: a single key or mouse button, not right Ctrl, Shift or Alt.
+- Clicks on the command map, or fire held while it is open, no longer fire on the server.
+- The `/help` overlay no longer holds the ship keys: you keep flying while it shows.
+- A vent pressed with almost no flux should no longer start a second time on its own.
+- A ship flying into the battle should no longer show its travel drive about a second too long: it now turns off when the server's does. The switch ran in one test; no test has yet shown it cutting a late drive short.
+- The "some of your shots are not reaching the server" notice should no longer show by mistake: it now waits to see whether the server fired each shot, and begins "Some of your shots were not fired on the server."
+- The kit no longer sends the pieces of a missile that splits in flight to the server as new shots; in a scripted test, not a played match, such pieces made a single Sabot launcher fire extra rounds there.
+- Hosts: a `pilot-fire-class demote ... reason=pose-owned` line the first time each guided missile launcher fires in a round is normal, not an error.
+- A faulty or hostile server could make the kit hold on to your ship's shots for the whole match, costing memory and frame rate; the kit now lets go of them after 20 seconds.
+- Tested on the real game with a scripted player (fire keys, the command map, `/help`) or a server-side script (the vent), and by automated tests; not in a played match.
+- Hosts and players update together: a 0.7.4 kit cannot join a 0.7.8 server, and a 0.7.8 kit cannot join an older one.
+
 ## 0.7.7 - 2026-12-03
 
 - Fortress matches: a player whose `/module` claim is turned down at their respawn now gets one line from the server saying why. In 0.7.6 they were not told.

@@ -81,6 +81,15 @@ public final class MatchDescriptors {
     public static final String BASTION_ANUBIS_VARIANT_ID = "anubis_Paladin";
 
     /**
+     * The {@code bastion:A:B:sabot} seat hull: the mod's own Fulgent variant ({@code fulgent_cc_beta}),
+     * a Sabot SRM launcher on each of two missile mounts. The Sabot's missile splits into warheads at
+     * range, so the headless MIRV-child declaration probe ({@code RealEngineHeldBitProbeMain}, family
+     * {@code mirv}) flies a launcher whose children the client declares on the launcher's own mount.
+     *
+     */
+    public static final String BASTION_SABOT_VARIANT_ID = "fulgent_cc_beta";
+
+    /**
      * The hand-exported HVD Grendel ({@code grendel_Hypervelocity}) —
      * the repo's {@code phase_anchor} carrier, whose emergency-dive intercept is the (66)
      * defect lane. Named separately for the anchor/dive probe lanes
@@ -804,13 +813,17 @@ public final class MatchDescriptors {
             if (parts.length == 3 && "anubis".equals(parts[2])) {
                 return bastionAnubis(parseIntArg(spec, parts[0]), parseIntArg(spec, parts[1]));
             }
+            // The MIRV-child declaration probe's seat hull.
+            if (parts.length == 3 && "sabot".equals(parts[2])) {
+                return bastionSabot(parseIntArg(spec, parts[0]), parseIntArg(spec, parts[1]));
+            }
             throw new IllegalArgumentException("shape spec '" + spec
                     + "' has an unknown bastion arg (expected bastion:A:B, bastion:A:B:phase,"
-                    + " bastion:A:B:aurora, bastion:A:B:anubis, bastion:duel, bastion:duel:aurora, bastion:wave[:rig], bastion:beam[:rig], bastion:hyperion[:rig], bastion:carrier[:rig], bastion:strike[:rig], bastion:fortress[:rig|:pvp], bastion:fortress_ab, bastion:ram, bastion:anchor or bastion:mirv)");
+                    + " bastion:A:B:aurora, bastion:A:B:anubis, bastion:A:B:sabot, bastion:duel, bastion:duel:aurora, bastion:wave[:rig], bastion:beam[:rig], bastion:hyperion[:rig], bastion:carrier[:rig], bastion:strike[:rig], bastion:fortress[:rig|:pvp], bastion:fortress_ab, bastion:ram, bastion:anchor or bastion:mirv)");
         }
         throw new IllegalArgumentException(
                 "unknown shape spec '" + spec
-                        + "' (expected 1v1 | bots:N | bots:A:B | seats:K | teams:S:N | gauntlet:N[:skipper] | bastion:A:B[:phase|:aurora|:anubis] | bastion:duel[:aurora] | bastion:wave[:rig] | bastion:beam[:rig] | bastion:hyperion[:rig] | bastion:carrier[:rig] | bastion:strike[:rig] | bastion:fortress[:rig|:pvp] | bastion:fortress_ab | bastion:ram | bastion:anchor | bastion:mirv)");
+                        + "' (expected 1v1 | bots:N | bots:A:B | seats:K | teams:S:N | gauntlet:N[:skipper] | bastion:A:B[:phase|:aurora|:anubis|:sabot] | bastion:duel[:aurora] | bastion:wave[:rig] | bastion:beam[:rig] | bastion:hyperion[:rig] | bastion:carrier[:rig] | bastion:strike[:rig] | bastion:fortress[:rig|:pvp] | bastion:fortress_ab | bastion:ram | bastion:anchor | bastion:mirv)");
     }
 
     /**
@@ -1633,6 +1646,35 @@ public final class MatchDescriptors {
         List<MatchDescriptor.Seat> seats = new ArrayList<MatchDescriptor.Seat>();
         seats.add(new MatchDescriptor.Seat(1, SeatRole.PILOT, 0, 1L, newToken(rng)));
         return descriptor("bastion:" + allies + ":" + grendels + ":anubis", rng, roster, seats);
+    }
+
+    /**
+     * {@code bastion:A:B:sabot} — {@link #bastionAnubis} with the seat-1 hull swapped to
+     * {@link #BASTION_SABOT_VARIANT_ID} (a Sabot SRM launcher whose missile splits into warheads),
+     * A allied certified Mudskippers + B Grendel AI foes unchanged. The headless MIRV-child
+     * declaration probe ({@code RealEngineHeldBitProbeMain}, family {@code mirv}) mints
+     * {@code bastion:0:1:sabot}; nothing product-side reads this arm. Same suffix-arm grammar +
+     * {@code bastion:} prefix law as {@code :phase} / {@code :aurora} / {@code :anubis}.
+     *
+     */
+    public static MatchDescriptor bastionSabot(int allies, int grendels) {
+        if (allies < 0) {
+            throw new IllegalArgumentException("bastion:A:B:sabot needs A >= 0 allied AI, got: " + allies);
+        }
+        if (grendels < 1) {
+            throw new IllegalArgumentException(
+                    "bastion:A:B:sabot needs at least one Grendel on side 1, got: " + grendels);
+        }
+        SecureRandom rng = new SecureRandom();
+        List<MatchDescriptor.RosterRow> roster = new ArrayList<MatchDescriptor.RosterRow>();
+        roster.add(new MatchDescriptor.RosterRow(0, BASTION_SABOT_VARIANT_ID, 1, MatchDescriptor.PilotKind.SEAT));
+        if (allies > 0) {
+            roster.add(new MatchDescriptor.RosterRow(0, CERTIFIED_VARIANT_ID, allies, MatchDescriptor.PilotKind.AI));
+        }
+        roster.add(new MatchDescriptor.RosterRow(1, BASTION_GRENDEL_VARIANT_ID, grendels, MatchDescriptor.PilotKind.AI));
+        List<MatchDescriptor.Seat> seats = new ArrayList<MatchDescriptor.Seat>();
+        seats.add(new MatchDescriptor.Seat(1, SeatRole.PILOT, 0, 1L, newToken(rng)));
+        return descriptor("bastion:" + allies + ":" + grendels + ":sabot", rng, roster, seats);
     }
 
     /**

@@ -218,7 +218,10 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
      * {@code processCommands}, same frame when registered pre-core-controls). Deliberately absent:
      * FIRE + USE_SELECTED_GROUP (mouse-left — aim/fire stay live while typing, the
      * accepted adjudication) and TOGGLE_SHIELD_OR_PHASE_CLOAK (mouse-right rides the same
-     * command — blocking it would dead the mouse shield toggle mid-typing).
+     * command — blocking it would dead the mouse shield toggle mid-typing). The adjudication holds for a MOUSE-bound
+     * fire only: a KEY-bound fire is a keyboard verb, so {@link #blockShipKeyCommandsWhileTyping} blocks FIRE +
+     * USE_SELECTED_GROUP DYNAMICALLY on the binding kind while that key is down, and the wire's fire level reads
+     * neutral on the same frames ({@link FireBindingLaw}); this static table stays mouse-safe.
      */
     private static final ShipCommand[] TYPING_BLOCKED_TAP_COMMANDS = {
             ShipCommand.USE_SYSTEM,
@@ -235,8 +238,9 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
      * it is latched from a TEXT edge ({@link #blockLatchedControlCommands}). INDEX-ALIGNED to that name table, row for
      * row: a name inserted there without its set here shifts every later name onto the wrong verbs.
      * TURN_LEFT / TURN_RIGHT carry their strafe twin and
-     * SHIP_STRAFE_KEY both strafes (the modifier turns A / D into strafes). EMPTY by law: SHIP_FIRE (the fire level's
-     * own (re)entry swallow), SHIP_TARGET_SHIP and C2_TOGGLE_AUTOPILOT (no {@link ShipCommand} — a latched R / U
+     * SHIP_STRAFE_KEY both strafes (the modifier turns A / D into strafes). EMPTY by law: SHIP_FIRE (the fire sample
+     * blocks its own pair: the (re)entry swallow, and a KEY-bound fire latched at a text edge, {@link FireBindingLaw}),
+     * SHIP_TARGET_SHIP and C2_TOGGLE_AUTOPILOT (no {@link ShipCommand} — a latched R / U
      * still targets / toggles until its key-up; the recorded residue). Same lever as
      * {@link #TYPING_BLOCKED_TAP_COMMANDS}: consumption never reaches polled keys.
      */
@@ -697,6 +701,20 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
      * unmapped, never sampled; 1..0xDF an LWJGL key code; 0xF0..0xF7 a mouse button), by the resolver the HELLO's
      * keymap comes from; resolved once per {@link #init} ({@link #resolveControlKeyIndex}); null = not yet. */
     private int[] controlKeyIndex;
+    /**
+     * Game thread only: the pilot's SHIP_FIRE binding ({@link FireBindingLaw}) the wire's fire level follows — its
+     * kind (package: {@link AutopilotFireLane}'s notice reads it), its {@link #controlKeyIndex} entry and that entry's
+     * index — resolved once per {@link #init} ({@link #resolveFireBinding}); UNMAPPED until then = mouse button 0;
+     * UNSAMPLEABLE (the engine answered with a binding no poll can read) = neutral. A
+     * fire rebind made DURING a combat keeps the old entry until the next init (a recorded residual).
+     *
+     */
+    int fireBindingKind = FireBindingLaw.KIND_UNMAPPED;
+    private int fireBindingEntry;
+    private int fireBindingIndex = -1;
+    /** Game thread only: frames a held fire level read neutral because the command map / codex showed (one log
+     *  row at the first). */
+    private long fireNeutralScreenFrames;
     /** The 16-byte keymap {@link #controlKeyIndex} was built from at this {@link #init} — the ONE game-thread
      *  resolution ({@link #resolvePilotKeymap}): handed to the kept-open session's re-HELLO holder BEFORE the takeover
      *  re-HELLO is armed and to every session this window binds, so the bits the sampler polls and the map the serve
@@ -767,7 +785,7 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
      * read runs later in the frame (after the mod's library advanced).
      */
     volatile int abilityLocalBits;
-    volatile boolean fireHeld; // package: this frame's DERIVED held-fire level (mouse-0 post-swallow OR the AI selected-group fold), sampled in processInputPreCoreControls; AutopilotFireLane.heldRecency re-reads it as one input to its LIVE level re-derivation at a discharge instant (not a raw read of the sample)
+    volatile boolean fireHeld; // package: this frame's DERIVED held-fire level (the fire binding's level post-swallow OR the AI selected-group fold), sampled in processInputPreCoreControls; AutopilotFireLane.heldRecency re-reads it as one input to its LIVE level re-derivation at a discharge instant (not a raw read of the sample)
     /**
      * PINT v3: the aim WORLD POINT this frame — the own ship's live {@code getMouseTarget()}
      * (engine-computed world coords; the exact value the parity walker reads, which measured
@@ -814,22 +832,24 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
      */
     private volatile long liveTargetWireId = cc.starsector.server.runtime.PilotIntentFrame.TARGET_ABSENT;
     /**
-     * PINT v5: 0..255 wrapping rising-edge counter of the sampled fire button —
+     * PINT v5: 0..255 wrapping rising-edge counter of the sampled fire level (the fire binding's) —
      * cumulative input STATE, so the latest-wins UP lane cannot conflate away a tap the way a
      * level-sampled {@link #fireHeld} loses one; the server's held lane
      * arms a bounded depth-1 press latch on any observed advance. Never resets mid-session (wrap-safe
      * {@code !=} compare server-side); intentSource seats leave it 0 (legacy-inert — the latch never arms).
      */
     private volatile int fireEdgeSeq;
-    /** Render-thread-only previous fire-button sample backing the {@link #fireEdgeSeq} edge detect. */
+    /** Render-thread-only previous fire-level sample backing the {@link #fireEdgeSeq} edge detect. */
     private boolean fireEdgePrevHeld;
     /**
-     * Mouse1 held from the menu leave/join click bleeds
+     * The fire binding (left click by default, else the pilot's
+     * own button or key, {@link FireBindingLaw}) held from the menu leave/join click bleeds
      * into the fire intent at mission (re)entry
      * (pre-existing). Armed at construction + re-armed at combat init (a leave/join cycle mints a
      * fresh combat instance, so (re)entry ⇔ init; intra-match round wraps never re-arm — a fire
      * held across a round reset stays legit). While armed: the wire intent reads fire-neutral and
-     * FIRE/USE_SELECTED_GROUP are frame-blocked locally; cleared on the first mouse1-up sample.
+     * FIRE/USE_SELECTED_GROUP are frame-blocked locally; cleared on the first sample that reads the binding
+     * released (the log row still says "mouse1-up": its bytes are kept for old-log greps).
      */
     private boolean swallowFireUntilMouseRelease = true;
 
@@ -1409,6 +1429,11 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
          *  (the gated reset's {@code midDeploySeat} fly-in), and CONSUMED at the
          *  mint that spends it — the burn is a per-mint event, never a standing property. */
         boolean remounted;
+        /** The replica falling-edge watch state ({@link FlyinBurnLaw.ReplicaDriveEdge}; UNWATCHED = 0): set at every mint, ended at
+         *  the edge, a respawn, a match reset, or a body change ({@link RemoteFlyinLane#replicaDriveEdge}). */
+        int driveEdge;
+        /** The body {@link #driveEdge} watches (the minted one); null while unwatched. */
+        ShipAPI driveEdgeBody;
         /** A STATION MODULE row minted by {@link StationAdoptBindLane}: it is
          *  BOUND at mint (adopted onto an engine-minted child body, never spawned), so
          *  {@link #spawnRemoteEntities} must skip it, and it is NEVER pose-reconciled
@@ -1607,6 +1632,8 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
     // own-source damagers with NO weapon — the engine's own explosion entities
     // (flak/devastator proximity bursts, the own death explosion), excluded from discharge accounting.
     private int ownNonWeaponDamagers;
+    // own-source MIRV children (warheads, husks) kept out of discharge accounting (MirvChildLaw).
+    private int ownMirvChildren;
     private int fireHeldFrames;
     int advFrames;
 
@@ -2666,6 +2693,7 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
         // the serve with the same keys the sampler now polls.
         pilotKeymap = resolvePilotKeymap();
         controlKeyIndex = resolveControlKeyIndex(pilotKeymap);
+        resolveFireBinding(controlKeyIndex);
         PredictSession kept = CcClientModPlugin.predictSession;
         if (kept != null) {
             kept.setPilotKeymap(pilotKeymap);
@@ -3360,6 +3388,7 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
                             ? (cc.starsector.client.net.PredictReconcileDatagramSession) session : null;
             PilotWatchLog.info("predict runNetLoop: ended recv=" + recv + " sent=" + sent
                     + " fire_decl_sent=" + fireDeclSent + " fire_decl_dropped=" + fireDeclDropped + " fire_decl_autofire_skipped=" + fireDeclAutofireSkipped
+                    + " fire_decl_autofire_tail_kept=" + edgeEvents.fireDeclAutofireTailKept() + " own_fire_no_twin=" + autopilotFire.noTwinEvents()
                     + chunkMerger.teardownTokens()
                     + " awsd_nack_tx=" + awsdNackTx
                     // W5-D5: the B4 re-admit counters had accessors but zero
@@ -3565,6 +3594,7 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
                     + " sends_gated=" + sendsGated // Appended field (grammar rule)
                     + " heartbeat_sends=" + heartbeatSends + " reset_holds=" + writerResetHolds
                     + " fire_decl_sent=" + fireDeclSent + " fire_decl_dropped=" + fireDeclDropped + " fire_decl_autofire_skipped=" + fireDeclAutofireSkipped
+                    + " fire_decl_autofire_tail_kept=" + edgeEvents.fireDeclAutofireTailKept() + " own_fire_no_twin=" + autopilotFire.noTwinEvents()
                     + " awsd_nack_tx=" + awsdNackTx + markWire.censusTokens());
         }
     }
@@ -4194,6 +4224,18 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
                         // no decl, no mount). Non-mines no-op inside.
                         missileLane.enrollOwnMine(p, session != null ? session.shipId() : -1L,
                                 lastSnapshotSimTick);
+                        continue;
+                    }
+                    // A MIRV stage's child (a warhead, or the spent husk) carries its LAUNCHER's
+                    // weapon, so it reaches here looking like a discharge of the launcher. It is no discharge:
+                    // the server fires no such shot, so declaring it would send a fire decl the server never
+                    // pairs (and an unwired verdict), counting it would inflate the discharge meter and the
+                    // in-lock witness, and recording it would steal the launcher's pairing with its next real
+                    // server discharge. The damage witness keeps seeing it, as before: warhead hits are graded.
+                    //
+                    if (MirvChildLaw.isMirvChild(p)) {
+                        ownMirvChildren++;
+                        dmgWitness.onOwnDischarge(lastSnapshotSimTick, p, ownShip);
                         continue;
                     }
                     localOwnDischarges++;
@@ -5525,8 +5567,9 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
      * engine's OWN emitted command ordinals. Events are observed, not consumed — with ONE exception:
      * while the chat box is open the {@link ChatInputLaw} swallows every KEYBOARD event
      * and every keyboard-driven ship verb is blocked for the frame ({@link #blockShipKeyCommandsWhileTyping}); mouse events
-     * are never consumed, so aim/fire below stay live even mid-typing. (Aim/fire are read here, not
-     * in advance, because they need no command-queue timing — they read Mouse state directly.)
+     * are never consumed, so aim and a MOUSE-bound fire below stay live even mid-typing; a KEY-bound fire reads neutral
+     * while typing, its local fire blocked on the same frames ({@link FireBindingLaw}). (Aim/fire are read here, not
+     * in advance, because they need no command-queue timing — they read the input state directly.)
      */
     @Override
     public void processInputPreCoreControls(float amount, List<InputEventAPI> events) {
@@ -5593,6 +5636,11 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
         // box-open case (picker PARKED = all-PASS); the reverse collision — panel OPEN, box
         // closed, fresh Enter = chat's own open key with a PASS disposition — double-acted.
         // An open BOX still owns the keyboard: the picker is PARKED = all-PASS by law.
+        // The text surfaces BEFORE this frame's feeds — the text lanes block the
+        // ship keys on wasOpen || isOpen, so a KEY-bound fire level reads the same two-sided window below.
+        int fireKind = fireBindingKind;
+        boolean chatOpenBeforeFeeds = fireKind == FireBindingLaw.KIND_KEY && chat.isBoxOpen();
+        boolean pickerOpenBeforeFeeds = fireKind == FireBindingLaw.KIND_KEY && picker.isPanelOpen();
         picker.feedPickerInput(events);
         chat.feedChatInput(events);
         voiceHud.feedInput(events); // PTT keys AFTER the text lanes — a typed Space is theirs
@@ -5631,11 +5679,18 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
                 // aim-point read is presentation-side input; keep the prior point on any hiccup
             }
         }
-        boolean firePressed = Mouse.isButtonDown(0);
-        // The (re)entry swallow latch — a mouse1 still held from the menu
-        // join/leave click is not a fire intent. Until the first release: the wire sample reads
-        // neutral, and FIRE/USE_SELECTED_GROUP are frame-blocked so the engine's own polled fire
-        // (raw Mouse.isButtonDown, consume-immune) can't fire the local hull off the same click.
+        // The raw level of the pilot's OWN fire binding (FireBindingLaw) — its
+        // mouse button, or its key; an unmapped binding (no answer from the engine) reads mouse button 0, an
+        // unsampleable one (a modifier combination, a wheel) reads neutral. The default binding
+        // (left click) reads exactly the mouse-0 sample it replaces.
+        int fireEntry = fireBindingEntry;
+        boolean firePressed = fireKind == FireBindingLaw.KIND_KEY
+                ? Keyboard.isKeyDown(FireBindingLaw.keyCode(fireEntry))
+                : FireBindingLaw.readsMouse(fireKind) && Mouse.isButtonDown(FireBindingLaw.mouseButton(fireEntry));
+        // The (re)entry swallow latch — the fire control (the binding's button or
+        // key) still held from the menu join/leave click is not a fire intent. Until the first release: the wire
+        // sample reads neutral, and FIRE/USE_SELECTED_GROUP are frame-blocked so the engine's own polled fire
+        // (a raw poll of the binding, consume-immune) can't fire the local hull off the same click.
         if (swallowFireUntilMouseRelease) {
             if (firePressed) {
                 ShipAPI blockTarget = engine.getPlayerShip();
@@ -5650,9 +5705,37 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
                         + " mouse1-up");
             }
         }
+        // A KEY-bound fire held while a text surface owns the keyboard (either
+        // side of the feeds above) or latched at a text edge (the previous sample's latch bit, the scope the latch's
+        // command half uses) is no fire intent: the wire reads neutral AND the local FIRE pair is blocked on exactly
+        // those frames, from one law call, so the wire never reads neutral while the local hull may fire. AFTER the
+        // swallow: the swallow's release test reads the raw binding, never a typing-neutral level.
+        if (fireKind == FireBindingLaw.KIND_KEY) {
+            boolean textOwns = FireBindingLaw.textOwnsKeyboard(chatOpenBeforeFeeds, pickerOpenBeforeFeeds,
+                    chat.isBoxOpen(), picker.isPanelOpen());
+            int fireIdx = fireBindingIndex;
+            boolean keyLatched = fireIdx >= 0 && fireIdx < 32 && (latchedControlBits >>> fireIdx & 1) != 0;
+            if (FireBindingLaw.blockLocalFire(fireKind, firePressed, textOwns, keyLatched)) {
+                blockLocalFireForFrame();
+            }
+            firePressed = FireBindingLaw.wireLevel(fireKind, firePressed, textOwns, keyLatched);
+        }
+        // The engine polls NO fire on a frame the command map or the
+        // hotkey codex shows (FireBindingLaw.pollSkipped), so the binding's level is no fire intent there — a click
+        // that gave an order on the map, or turned a codex page, fired a server-only shot (every binding kind; older
+        // than the binding law). Read only while the level is held; no local block (the engine polls nothing);
+        // BEFORE the AI fold: a ship-AI's own fire still rides. The edge baseline reads neutral, so a binding
+        // still held when the screen closes counts its press then, the frame the engine's poll resumes.
+        if (firePressed && enginePollsNoFire()) {
+            firePressed = false;
+            if (fireNeutralScreenFrames++ == 0L) {
+                PilotWatchLog.info("predict fire-binding: level NEUTRAL under the command map / codex"
+                        + " (first frame; the engine polls no fire there)");
+            }
+        }
         // Under a ship-AI (U autopilot / a command-map order) the held lane ALSO carries
         // the AI's selected-group fire — the level its own weapons show (AutopilotFireLane); same trust as
-        // mouse-0, zero wire change. AFTER the swallow latch: the latch guards the mouse, never the AI.
+        // the binding's level, zero wire change. AFTER the swallow latch: the latch guards the binding, never the AI.
         firePressed = autopilotFire.deriveHeld(firePressed);
         // Neutral while the drive lock held — AFTER the AI fold, BEFORE the edge count.
         firePressed = driveLock.gateWireFire(firePressed);
@@ -5705,6 +5788,14 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
         }
         for (ShipCommand verb : TYPING_BLOCKED_TAP_COMMANDS) {
             target.blockCommandForOneFrame(verb);
+        }
+        // A KEY-bound fire is a keyboard verb too — blocked while its key is down
+        // (a MOUSE-bound fire stays live: the tap table's adjudication); the fire sample reads neutral on these frames.
+        int fireKind = fireBindingKind;
+        if (FireBindingLaw.blockLocalFire(fireKind, fireKind == FireBindingLaw.KIND_KEY
+                && Keyboard.isKeyDown(FireBindingLaw.keyCode(fireBindingEntry)), true, false)) {
+            target.blockCommandForOneFrame(ShipCommand.FIRE);
+            target.blockCommandForOneFrame(ShipCommand.USE_SELECTED_GROUP);
         }
     }
 
@@ -5817,6 +5908,68 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
             index[i] = i < keymap.length ? keymap[i] & 0xFF : 0;
         }
         return index;
+    }
+
+    /**
+     * The fire binding the wire's fire level follows ({@link FireBindingLaw}): the SHIP_FIRE entry of {@code index}
+     * (the sampler's table — the same resolution the HELLO keymap seals), its kind, and the name's index for the
+     * latch bit. One log row per init beside the control-map row (an entry is a key code or 0xF0 + a button, never
+     * player text).
+     */
+    private void resolveFireBinding(int[] index) {
+        int fireIdx = FireBindingLaw.fireIndex(PilotIntentFrame.CONTROL_KEY_NAMES);
+        int entry = FireBindingLaw.fireEntry(index, fireIdx);
+        // Did the engine ANSWER for the fire control? Entry 0 alone
+        // cannot say (a modifier combination and a lookup that threw both resolve to 0): an answered binding the
+        // sampler cannot poll reads NEUTRAL (never mouse 0, which the engine does not fire that pilot's hull from),
+        // a lookup that failed keeps the default button. One more settings call per init; the string is not kept.
+        boolean answered = false;
+        if (index != null && fireIdx >= 0 && fireIdx < index.length) {
+            try {
+                com.fs.starfarer.api.SettingsAPI settings = Global.getSettings();
+                if (settings != null) {
+                    settings.getControlStringForEnumName(FireBindingLaw.FIRE_CONTROL_NAME);
+                    answered = true;
+                }
+            } catch (RuntimeException lookupThrew) {
+                answered = false; // the keymap row above counted it (threw=): UNMAPPED = the default button
+            }
+        }
+        fireBindingIndex = fireIdx;
+        fireBindingEntry = entry;
+        fireBindingKind = FireBindingLaw.kindOf(entry, answered);
+        PilotWatchLog.info("predict fire-binding: kind=" + FireBindingLaw.kindName(fireBindingKind)
+                + " entry=" + entry);
+    }
+
+    /**
+     * Does the engine poll no fire binding this frame ({@link FireBindingLaw#pollSkipped}: the command map or the
+     * hotkey codex shows)? Three engine getters, read only on a frame the fire level is held. A null engine, UI or
+     * settings reads "polls" = the sample stands as before (fail open: a missed gate is the old behaviour, a wrong
+     * gate would silence a real shot).
+     */
+    private boolean enginePollsNoFire() {
+        CombatEngineAPI e = engine;
+        if (e == null) {
+            return false;
+        }
+        com.fs.starfarer.api.combat.CombatUIAPI ui = e.getCombatUI();
+        com.fs.starfarer.api.SettingsAPI settings = Global.getSettings();
+        return FireBindingLaw.pollSkipped(ui != null && ui.isShowingCommandUI(),
+                settings != null && settings.isShowingCodex(), e.isUIShowingDialog());
+    }
+
+    /**
+     * FIRE + USE_SELECTED_GROUP blocked for THIS frame on {@code engine.getPlayerShip()} (the hull the engine feeds
+     * the polled binding's commands to; the swallow latch's pair).
+     */
+    private void blockLocalFireForFrame() {
+        CombatEngineAPI eng = engine;
+        ShipAPI target = eng != null ? eng.getPlayerShip() : null;
+        if (target != null) {
+            target.blockCommandForOneFrame(ShipCommand.FIRE);
+            target.blockCommandForOneFrame(ShipCommand.USE_SELECTED_GROUP);
+        }
     }
 
     /**
@@ -6833,6 +6986,8 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
                 re.jump.reset(); // Fences/windows are round-local
                 re.flameout.reset(); // the flameout edge memory is round-local too: a round start is never an edge
                 re.ledger = null; // Ledgers are per-life — reseed from WIRE next round
+                re.driveEdge = FlyinBurnLaw.ReplicaDriveEdge.UNWATCHED; // the falling-edge watch is per mint
+                re.driveEdgeBody = null;
                 // The server flies every DEPLOYABLE seat back in through
                 // midDeploySeat (FLY_IN_BURN_DUR; a not-yet-deployable seat flies in later through the
                 // T1 lane, burn-armed too) — a SEAT row's re-bind arms the parity
@@ -7720,6 +7875,13 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
         if (!seenOwnProj.add(p)) {
             return; // scan already consumed it (dedup)
         }
+        // The scan's MIRV-child skip, the same here: a child the onFire dispatch hands over is no
+        // discharge birth; only the damage witness sees it.
+        if (MirvChildLaw.isMirvChild(p)) {
+            ownMirvChildren++;
+            dmgWitness.onOwnDischarge(lastSnapshotSimTick, p, ownShip);
+            return;
+        }
         fireDeclBirthSeen++;
         localOwnDischarges++;
         driveLock.onOwnDischarge(false); // The kit-side in-lock witness (birth lane)
@@ -7981,7 +8143,8 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
                 + " predict_foe_system_cancel_presses=" + foeSystemCancelPresses
                 + " predict_foe_system_seeds=" + foeSystemSeeds
                 + " predict_foe_system_log_entities=" + foeSystemLogBudget.keys() // per-entity log budget keys
-                + " predict_foe_system_log_capped=" + foeSystemLogBudget.capped());
+                + " predict_foe_system_log_capped=" + foeSystemLogBudget.capped()
+                + " drive_edge_offs=" + remoteFlyin.driveEdgeOffs()); // replica falling-edge local turn-offs (RemoteFlyinLane)
     }
 
     /**
@@ -8583,9 +8746,13 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
         PilotWatchLog.info("predict GAP2 fire-meter [" + where + "]: localOwnDischarges=" + localOwnDischarges
                 + " vs fireHeldFrames=" + fireHeldFrames + " / advFrames=" + advFrames
                 + " fire_decl_sent=" + fireDeclSent + " fire_decl_dropped=" + fireDeclDropped + " fire_decl_autofire_skipped=" + fireDeclAutofireSkipped
+                // burst-tail discharges filed WIRED_AUTOFIRE and still declared (never skipped)
+                + " fire_decl_autofire_tail_kept=" + edgeEvents.fireDeclAutofireTailKept() + " own_fire_no_twin=" + autopilotFire.noTwinEvents()
                 // engine-own explosion entities excluded from discharge accounting
                 // (flak/devastator proximity bursts + the own death explosion; weapon==null class).
                 + " own_nonweapon_damagers=" + ownNonWeaponDamagers
+                // MIRV children kept out of discharge accounting + the law's unreadable reads
+                + " own_mirv_children=" + ownMirvChildren + " own_mirv_child_unread=" + MirvChildLaw.unreadReads()
                 // The unwired-own-fire split (UnwiredOwnFireLaw) — the AI-fires-how measurement
                 + " own_fire_wired_held=" + ownFireWiredHeld + " own_fire_wired_autofire=" + ownFireWiredAutofire
                 + " own_fire_wired_system=" + ownFireWiredSystem
@@ -8622,11 +8789,15 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
     }
 
     /**
-     * Count one classified own discharge; an UNWIRED verdict (the server's
-     * own twin never fires this shot) writes ONE capped {@link PilotWatchLog#error} per
+     * Count one classified own discharge; an UNWIRED verdict (no wired
+     * source carried this shot; whether the server fired a twin anyway is the pairing's call) writes ONE
+     * capped {@link PilotWatchLog#error} per
      * {@link UnwiredOwnFireLaw#ERROR_EVERY_SECONDS} sim seconds while such discharges accrue, plus the
-     * one-shot {@code own-fire-unwired} FALLBACK announce. Log-only by design — the detector is the
-     * measurement; a player-facing line waits on what the first WATCH log says. The weapon id is
+     * one-shot {@code own-fire-unwired} FALLBACK announce. Log-only: the player notice is NOT fed here.
+     * It counts only an UNWIRED discharge whose pairing entry
+     * then left the queue with no server twin, a client-only expiry or an ammo early retire
+     * ({@link FireLaneCoordinator#markUnwiredPending}, then
+     * {@link AutopilotFireLane#noteNoTwin}), once per mount and tick. The weapon id is
      * catalog data (a served variant's mounts are catalog-validated server-side) and still passes the
      * printable sanitize at write time per the standing log law.
      */
@@ -8649,7 +8820,6 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
                 ownFireUnwiredOther++;
                 break;
         }
-        autopilotFire.noteUnwired(ownFireUnwiredAutopilot + ownFireUnwiredOther); // The one-per-combat player line
         String weapon = "-";
         try {
             weapon = w != null ? FallbackAnnounce.sanitize(w.getId(), 64) : "-";

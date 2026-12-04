@@ -111,6 +111,25 @@ public final class PilotApplyState {
     static final int MAX_CREDIT_LOGS = 32;
 
     /**
+     * The intake's split-child test: on a mount whose weapon launches a SPLITTING missile (a finite,
+     * non-negative {@link FireClassResolver#mirvLaunchSpeedForMount}), a ray-carrying declaration whose declared
+     * speed sits MORE than this far (su/s) from the missile's launch speed is a warhead the client
+     * engine minted with the launcher's weapon, not a launch, and is dropped at intake BEFORE the lane-class
+     * branch, on any mount class (the declared-shot pad never reads the declared speed). The two
+     * measured sides: an honest launch is declared at the launch speed in the ship frame (the
+     * engine sets velocity = ship velocity + launch speed along the facing, and no stat modifies
+     * the launch speed); the client's last-resort fallback declares the max speed instead, at most
+     * 225 off the launch speed in vanilla. A sabot-family child is declared at the parent's velocity
+     * plus 1150..1650, about 350 or more off its launch speed of 50. Children whose speed sits inside
+     * the band keep the ordinary path. Bump only with a new measured receipt.
+     *
+     */
+    public static final float MIRV_CHILD_SPEED_SLACK = 250f;
+
+    /** Split-child drop log rows per state before the log caps (the counters keep counting). */
+    private static final int MAX_MIRV_CHILD_LOGS = 2;
+
+    /**
      * The fireEdgeSeq latch window (server ticks ≈ 0.5 s at the 60 Hz fixed step) — the
      * bounded press window after an observed rising-edge advance. Rate-aware like the declared
      * lane: the live window is {@code declaredFireTimeoutTicks / 2} (the serve lanes pass the
@@ -144,11 +163,20 @@ public final class PilotApplyState {
     private final int declaredFireTimeoutTicks;
     boolean prevVentBit; // pkg-private: EngineCombatBinding reads it (former nestmate)
     /**
-     * Set once this bit-8 hold has read the server hull venting; cleared on a low bit, on a rising edge and at
-     * hull loss. While set, the bit-8 mismatch re-press is off for the rest of the hold (the law and its
-     * residual: {@code PilotCommandApplier.applyVentBit}).
+     * Set once this bit-8 hold has read the server hull venting, or its vent witness latched; cleared on a low bit,
+     * on a rising edge and at hull loss. While set, the bit-8 mismatch re-press is off for the rest of the hold (the
+     * law and its vent witness: {@code PilotCommandApplier.applyVentBit}).
      */
     boolean ventSeenThisHold;
+    /**
+     * The previous held bit-8 tick's {@code isOverloaded()} read was TRUE or UNKNOWN (a null handle or tracker, a
+     * non-Boolean, a throw). Written on the rising edge and on each held tick of a hold not yet seen venting, AFTER
+     * that tick's decision used the previous value; the vent witness latches only when this is false. Starts and
+     * resets (hull loss) at true, the unknown value; a low bit needs no reset (the next edge rewrites it before any
+     * use).
+     */
+    boolean ventPrevOverloadTrueOrUnknown = true;
+    int ventWitnessLatches; // held ticks whose vent witness ended the re-press (one per hold at most)
     boolean prevRetreatBit; // pkg-private: EngineCombatBinding reads it (former nestmate) // retreat bit-9 edge memory (the prevVentBit idiom)
     boolean retreatRearmPending; // pkg-private: EngineCombatBinding reads it (former nestmate) // set at hull loss — a held-TRUE bit-9 (sampled off the PRE-loss body, e.g. a client mid ghost-dive) is ignored until one bit-false frame proves the client samples its fresh hull (fly_in t22096 → HULL_DEPARTED t22097)
     long shieldHoldTicks; // pkg-private: EngineCombatBinding reads it (former nestmate) // ticks the bit-10 hold replay issued TOGGLE_SHIELD_OR_PHASE_CLOAK
@@ -335,6 +363,8 @@ public final class PilotApplyState {
     private int futileHeadExpiries; // Heads expired early as timeout-futile
     private int laneClassDrops;
     private int laneGroupDrops; // the group-law subset of laneClassDrops
+    private int mirvChildDrops; // the split-child subset of laneClassDrops (MIRV_CHILD_SPEED_SLACK)
+    private int mirvChildLogsEmitted;
     private int classDemotes;
     private int routingReverts; // fail-open: whole-ship routing→held reverts (recency/session)
     private int classResolverRebinds; // Repoint rebinds (fresh resolver + trio reset)
@@ -408,6 +438,24 @@ public final class PilotApplyState {
          */
         default int declPadGroupForMount(int mountIndex) {
             return -1;
+        }
+
+        /**
+         * The LAUNCH speed (su/s) of the missile this mount's weapon launches iff that missile SPLITS
+         * (a MIRV or sabot-family warhead carrier), else NaN (not a splitting launcher, or unreadable).
+         * It is the engine's spec value as read, never clamped, so a mod's launcher may answer it
+         * NEGATIVE (the loader does not clamp it and the engine uses it signed). A NaN, infinite or
+         * negative answer keeps the declaration on the ordinary intake path, with no split-child test:
+         * the client declares a missile's speed as a magnitude, so no honest launch sits near a
+         * negative one. It is asked on every in-range ray-carrying declaration under class routing
+         * BEFORE the lane-class branch, so it answers for a demoted or class-H mount too (never gated
+         * on the class), from a cached read, never a reflective read per call. A DEFAULT answering
+         * NaN so every existing fake stays inert to the split-child test
+         * ({@link PilotApplyState#MIRV_CHILD_SPEED_SLACK}).
+         *
+         */
+        default float mirvLaunchSpeedForMount(int mountIndex) {
+            return Float.NaN;
         }
     }
 
@@ -560,8 +608,9 @@ public final class PilotApplyState {
         return true;
     }
 
-    /** Meter: declarations dropped at intake because their weapon — or its GROUP
-     *  (the group law) — classifies H; {@link #laneGroupDrops} is the group subset. */
+    /** Meter: declarations the class router dropped at intake — their weapon, or its GROUP
+     *  (the group law), classifies H, or they declare a splitting missile's
+     *  child; {@link #laneGroupDrops} is the group subset, {@link #mirvChildDrops} the split-child subset. */
     public int laneClassDrops() {
         return laneClassDrops;
     }
@@ -575,6 +624,17 @@ public final class PilotApplyState {
      */
     public int laneGroupDrops() {
         return laneGroupDrops;
+    }
+
+    /**
+     * Split-child meter (subset of {@link #laneClassDrops}): ray-carrying declarations on a
+     * splitting-missile mount whose declared speed sits more than {@link #MIRV_CHILD_SPEED_SLACK}
+     * off the missile's launch speed, dropped at intake under class routing — never queued, never
+     * a serve-fence reject, never a demote. Non-zero = a client declared its warheads as discharges
+     * of the launcher's mount.
+     */
+    public int mirvChildDrops() {
+        return mirvChildDrops;
     }
 
     /** Meter: session demotes issued by the belts (pose-owned / expiry-backlog). */
@@ -773,7 +833,9 @@ public final class PilotApplyState {
      * {@link #enqueueDeclaration(cc.starsector.server.runtime.FireDischargeDeclaration)}
      * with the serve tick its drain feeds ({@code applyTick >= 0}; -1 = the legacy 1-arg form, which
      * never arms the {@link DeclaredShotPad}). ONLY the {@code lane-class} branch offers the dropped
-     * declaration to the pad; {@code lane-held} and {@code lane-group} never do.
+     * declaration to the pad; {@code lane-held}, {@code lane-group} and {@code mirv-child} never do, and
+     * {@code mirv-child} runs BEFORE lane-class (the pad never reads the declared speed).
+     *
      */
     public boolean enqueueDeclaration(cc.starsector.server.runtime.FireDischargeDeclaration declaration,
             long applyTick) {
@@ -783,6 +845,45 @@ public final class PilotApplyState {
             declarationsExpired++;
             logExpiry(declaration, "lane-held", -1L);
             return false;
+        }
+        // The split-child test (MIRV_CHILD_SPEED_SLACK), the FIRST class-routing branch: the client
+        // engine mints a splitting missile's warheads with the LAUNCHER's weapon, so a client declares
+        // each child as a discharge of that mount; an honest launch is declared at the missile's launch
+        // speed, a child far off it. It runs BEFORE lane-class because a guided launcher's mount leaves
+        // class S mid-session (the pose-owned demote at its first launch, or the repeat-reject demote),
+        // and the declared-shot pad that lane-class feeds never reads the declared speed: a child there
+        // would arm it and press a launcher round the client never fired. Dropped here, counted inside
+        // laneClassDrops (the router working as designed: fire_decl_expired_unrouted stays clean) with
+        // its OWN capped log (the shared expiry log cap stays for real expiries); it never reaches the
+        // pad, the credit, the FIFO, the serve fence or the expiry streak. The mount range is checked
+        // BEFORE the resolver read: an ordinal outside [0, DeclaredShotPad.MOUNT_INDEX_MAX) keeps the
+        // lane-class path and costs 0 reads. A non-finite launch speed (not a splitting launcher, or
+        // unreadable) = the ordinary path. A NEGATIVE launch speed
+        // = the ordinary path too: a mod may ship one (the loader does not clamp it, the engine uses it
+        // signed), but the client declares a missile's speed as a magnitude, so no honest launch sits
+        // near it and the test would drop every one for the hull tenure, ahead of the repeat-reject
+        // demote.
+        int declaredMount = declaration.mountIndex();
+        if (classRouted && declaration.hasCarriedRay()
+                && declaredMount >= 0 && declaredMount < DeclaredShotPad.MOUNT_INDEX_MAX) {
+            float launchSpeed = classResolver.mirvLaunchSpeedForMount(declaredMount);
+            if (Float.isFinite(launchSpeed) && launchSpeed >= 0f
+                    && Math.abs(declaration.speed() - launchSpeed) > MIRV_CHILD_SPEED_SLACK) {
+                declarationsExpired++;
+                laneClassDrops++;
+                mirvChildDrops++;
+                noteExpiryDetail(declaredMount, "mirv-child");
+                if (mirvChildLogsEmitted < MAX_MIRV_CHILD_LOGS) {
+                    mirvChildLogsEmitted++;
+                    System.out.println("pilot-fire-decl mirv-child mount=" + declaredMount
+                            + " speed=" + declaration.speed()
+                            + " launch=" + launchSpeed
+                            + " ship=" + declaration.shipId()
+                            + " decl_seq=" + declaration.declSeq()
+                            + (mirvChildLogsEmitted == MAX_MIRV_CHILD_LOGS ? " (log capped; counters continue)" : ""));
+                }
+                return false;
+            }
         }
         // Enqueue filter: under class routing ONLY class-S declarations enter the FIFO —
         // the client declares every selected-group discharge unconditionally (no client class
@@ -1075,6 +1176,7 @@ public final class PilotApplyState {
         // armed by the fly-in seam (armRefieldGateIfPending), which knows the fly-in tick.
         prevVentBit = false;
         ventSeenThisHold = false;
+        ventPrevOverloadTrueOrUnknown = true;
         fireEdge.lastFireEdgeSeq = -1;
         fireEdge.latchArmed = false;
         fireEdge.latchSawLostTap = false;
@@ -2195,6 +2297,14 @@ public final class PilotApplyState {
     /** Meter: per-tick mismatch re-presses while bit-8 held and the server hull is not venting. */
     public int ventRePresses() {
         return ventRePresses;
+    }
+
+    /**
+     * Meter: held bit-8 ticks whose vent witness (the tracker's own time spent venting) set the seen-vent latch
+     * instead of a re-press.
+     */
+    public int ventWitnessLatches() {
+        return ventWitnessLatches;
     }
 
     /** Presses withheld so the engine's autofire edge detector could re-arm. */

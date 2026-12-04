@@ -673,6 +673,80 @@ final class EdgeEventLane {
         return plugin.mfLastSampleTick - plugin.mfStreakStartTick[k];
     }
 
+    /** One armed burst latch: the group state at the burst's first seen round and its sim-second span. */
+    private static final class BurstLatch {
+        final boolean autofireNonSelected;
+        final double armedSec;
+        final double expiresSec;
+
+        BurstLatch(boolean autofireNonSelected, double armedSec, double expiresSec) {
+            this.autofireNonSelected = autofireNonSelected;
+            this.armedSec = armedSec;
+            this.expiresSec = expiresSec;
+        }
+    }
+
+    /** Live burst latches by weapon identity (bounded by the own hull's mount count; expired entries drop at
+     *  the next own discharge; the whole map clears when the own hull changes). Render thread only. */
+    private final java.util.IdentityHashMap<WeaponAPI, BurstLatch> burstLatches = new java.util.IdentityHashMap<>();
+    /** The own hull the latches were armed on (identity; null before the first own discharge). */
+    private ShipAPI burstLatchHull;
+    /** Own discharges whose verdict a burst latch turned WIRED_AUTOFIRE (≥ 0; still declared). */
+    private int fireDeclAutofireTailKept;
+
+    int fireDeclAutofireTailKept() {
+        return fireDeclAutofireTailKept;
+    }
+
+    /**
+     * The burst latch at the own-discharge classifier: drop every
+     * expired latch, then either read the weapon's live latch ({@link UnwiredOwnFireLaw#burstTail}) or,
+     * with none, arm one for a non-interruptible burst still running ({@link UnwiredOwnFireLaw#armBurstLatch};
+     * the span = the burst's remaining time stretched by the weapon's advance rate + one engine frame).
+     * WHY: a burst begun under an autofiring unselected group finishes on its own trigger after a
+     * mid-burst autofire toggle, and the scan-time group read alone files that tail UNWIRED_OTHER (a false
+     * "shots not reaching the server" notice). Diagnostics only: a throw here never changes the skip or
+     * the declaration (logged once, tail off).
+     *
+     * @return true = this discharge is a burst tail (verdict WIRED_AUTOFIRE, declaration kept)
+     */
+    private boolean stepBurstLatch(WeaponAPI w, boolean autofireNonSelected) {
+        try {
+            ShipAPI own = plugin.ownShip;
+            if (own != burstLatchHull) {
+                burstLatches.clear();
+                burstLatchHull = own;
+            }
+            double now = plugin.clientSimTimeSec;
+            if (!burstLatches.isEmpty()) {
+                java.util.Iterator<BurstLatch> it = burstLatches.values().iterator();
+                while (it.hasNext()) {
+                    BurstLatch l = it.next();
+                    if (UnwiredOwnFireLaw.burstLatchExpired(now, l.armedSec, l.expiresSec)) {
+                        it.remove();
+                    }
+                }
+            }
+            BurstLatch live = burstLatches.get(w);
+            if (live != null) {
+                return UnwiredOwnFireLaw.burstTail(true, live.autofireNonSelected, autofireNonSelected);
+            }
+            float remaining = w.getBurstFireTimeRemaining();
+            if (!(remaining > 0f) || w.getSpec() == null) {
+                return false; // the cheap common case: a single shot or a burst's last round never arms
+            }
+            float frame = plugin.engine != null ? plugin.engine.getElapsedInLastFrame() : 0f;
+            double expires = UnwiredOwnFireLaw.armBurstLatch(now, remaining, w.getSpec().isInterruptibleBurst(),
+                    FireLaneCoordinator.cooldownAdvanceRate(own, w), frame);
+            if (!Double.isNaN(expires)) {
+                burstLatches.put(w, new BurstLatch(autofireNonSelected, now, expires));
+            }
+        } catch (Throwable ignore) {
+            FallbackAnnounce.announceOnce("burst-tail-latch", "burst latch read threw; tail verdict off");
+        }
+        return false;
+    }
+
     /**
      * Client send half, render-thread capture: queue one declared discharge at the
      * projectile-scan instant — {@code declSeq++} + the last-known authoritative sim tick + the aim
@@ -688,8 +762,8 @@ final class EdgeEventLane {
         // tracker, selection-independent), so a selected group's
         // discharges ARE input and must be declared or the server's mirror weapons stay cold
         // (flux/ammo diverge; its own autofire later re-fires them on ITS clock = unpaired
-        // server_only). Weaponless damagers and engine blasts never reach here — the own-projectile
-        // scan excludes the engine-own explosion class before discharge accounting,
+        // server_only). Weaponless damagers, engine blasts and MIRV children never reach here — the scan
+        // excludes the engine-own explosion class (and MirvChildLaw a split's child) before discharge accounting,
         // keyed on EngineBlastLaw.nonWeaponDamager because the current engine hands a fuse or missile
         // burst its LAUNCHER's weapon (a weapon-null test alone would declare that burst as fire); a
         // REAL weapon that still fails identity resolve falls through to the legacy declare (mountIndex -1).
@@ -697,12 +771,16 @@ final class EdgeEventLane {
         int mount = -1;
         WeaponAPI mountWeapon = null; // The resolved weapon, for the degenerate-speed compose
         boolean systemSlot = false; // A ship-SYSTEM weapon's shot rides the system press, not the fire level
+        boolean burstTail = false;
         try {
             WeaponAPI w = p != null ? p.getWeapon() : null;
             if (w != null && plugin.ownShip != null) {
                 systemSlot = w.getSlot() != null && w.getSlot().isSystemSlot();
                 WeaponGroupAPI grp = plugin.ownShip.getWeaponGroupFor(w);
-                if (grp != null && grp.isAutofiring() && grp != plugin.ownShip.getSelectedGroupAPI()) {
+                boolean autofireNonSelected = grp != null && grp.isAutofiring()
+                        && grp != plugin.ownShip.getSelectedGroupAPI();
+                burstTail = stepBurstLatch(w, autofireNonSelected); // before the skip: every surviving own discharge passes here
+                if (autofireNonSelected) {
                     plugin.fireDeclAutofireSkipped++;
                     plugin.noteOwnFireVerdict(UnwiredOwnFireLaw.Verdict.WIRED_AUTOFIRE, w); //
                     return;
@@ -727,9 +805,20 @@ final class EdgeEventLane {
         // selected group non-idle — AutopilotFireLane.heldRecency), so an engagement's first AI shot,
         // born in the engine frame AFTER its capture, files as the held lane's (the next sample + the
         // server's edge latch carry it) instead of one false UNWIRED_AUTOPILOT per engagement.
+        // A burst TAIL (stepBurstLatch) files WIRED_AUTOFIRE before the held
+        // law and is still declared; the count is its own meter, not the autofire skip's.
+        if (burstTail) {
+            fireDeclAutofireTailKept++;
+        }
+        // An UNWIRED verdict flags this shot's pairing entry; the
+        // player notice counts it only if that entry then expires with no server twin.
         try {
-            plugin.noteOwnFireVerdict(UnwiredOwnFireLaw.classify(systemSlot, false, plugin.autopilotFire.heldRecency(),
-                    plugin.ownAiDriven()), mountWeapon);
+            UnwiredOwnFireLaw.Verdict verdict = UnwiredOwnFireLaw.classify(systemSlot, false, burstTail,
+                    plugin.autopilotFire.heldRecency(), plugin.ownAiDriven());
+            plugin.noteOwnFireVerdict(verdict, mountWeapon);
+            if (UnwiredOwnFireLaw.unwired(verdict)) {
+                plugin.fireLanes.markUnwiredPending(p);
+            }
         } catch (Throwable ignore) {
             // the detector must never break the declaration it rides beside
         }

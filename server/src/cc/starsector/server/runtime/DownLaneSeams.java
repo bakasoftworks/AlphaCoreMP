@@ -116,7 +116,7 @@ final class DownLaneSeams {
                 // An UNROUTED expiry = a declaration that
                 // entered (or would have entered) the FIFO and the matcher never consumed (timeout /
                 // overflow / adopt-reject / hull-loss or re-route flush / lane-held); the class
-                // router's intake drops (lane-class + lane-group, both in laneClassDrops) are
+                // router's intake drops (lane-class + lane-group + mirv-child, all in laneClassDrops) are
                 // excluded — flights grade THIS term. Same pilotStep map feeds both sums, so it
                 // cannot go negative; clamped at 0 anyway.
                 + " fire_decl_expired_unrouted=" + Math.max(0L,
@@ -149,6 +149,9 @@ final class DownLaneSeams {
                 // triple as one adjacent string.
                 + " fire_class_group_drops=" + pilotStep.fireClassLane().laneGroupDrops()
                 + pilotStep.fireClassLane().declPadTokens() // decl_pad_armed/bridged/lapsed/refused_served
+                // The split-child subset of fire_class_drops, appended
+                // AFTER the pad run — a contract matches fire_class_group_drops and decl_pad_armed as adjacent.
+                + " fire_class_mirv_child_drops=" + pilotStep.fireClassLane().mirvChildDrops()
                 + " gpee_down=" + gpeeDownEvents
                 + " edsp_down=" + edspDownEvents
                 + " seat_frames=" + seatDownFrames

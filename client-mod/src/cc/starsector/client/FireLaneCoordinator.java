@@ -285,15 +285,18 @@ final class FireLaneCoordinator {
 
     // own-ship discharge agree/disagree state: authoritative WEAPON_DISCHARGE event ticks
     // and LOCAL discharge stamps (snapshot tick at first projectile sighting — the lane's anchor clock)
-    // each awaiting a counterpart within DISCHARGE_MATCH_TOL_TICKS. Both deques stay tick-ordered; entries
-    // the tolerance window has passed by are flushed to the *_only counters. The miss a player sees
+    // each awaiting a counterpart within DISCHARGE_MATCH_TOL_TICKS. Both deques stay tick-ordered while the snapshot
+    // clock runs forward; entries the tolerance window has passed by are flushed to the *_only counters. The miss a player sees
     // (server fired, client cooldown hadn't ended) lands in dischargeServerOnly — countable for the first
     // time. Render-thread only (projectile scan + drain both run in advance()).
     // Route A aim-rebase: both sides now carry a payload past the tick stamp — the auth side
     // keeps the event's wire aim, the local side keeps the predicted projectile + its first-sighting
     // anchor — so an agree-pair can rebase the local projectile onto the authoritative ray
-    // (rebaseOwnProjectile). Local entries hold a strong projectile ref for at most
-    // DISCHARGE_MATCH_TOL_TICKS before expiry flushes them.
+    // (rebaseOwnProjectile). A local entry holds a strong projectile ref until it pairs or
+    // leaves; in lawful play the tick expiry flushes it once the snapshot clock passes its stamp by the tolerance
+    // (about 1 s). A snapshot clock that does not advance (a frozen, wrapped or silent host) never expires it by
+    // tick: the wall-age law then drops it after HELD_EDGE_AGE_MAX_MILLIS, and the occupancy cap bounds the deque
+    // meanwhile (the bounds block below).
     final ArrayDeque<PendingAuthDischarge> pendingAuthDischarges = new ArrayDeque<>();
     final ArrayDeque<PendingLocalDischarge> pendingLocalDischarges = new ArrayDeque<>();
     /**
@@ -309,6 +312,23 @@ final class FireLaneCoordinator {
     long pendingAuthAgeExpired;  // pending_auth_age_expired
     private boolean pendingAuthCapLogged;
     private boolean pendingAuthAgeLogged;
+    /**
+     * -- the same two hostile-serve bounds on
+     * {@link #pendingLocalDischarges}, whose entries each pin their predicted projectile and whose walks (record,
+     * pair, unwired mark, carried-frame mount set, early retire) are linear in its size: an OCCUPANCY cap of
+     * {@link RosterAppendLane#MAX_ROUND_ENTITIES} (the newest own discharge is refused at record and counted, nothing
+     * older is evicted) and the AGE law of {@link #HELD_EDGE_AGE_MAX_MILLIS} on {@link #ageClock}, run over the WHOLE
+     * deque each adjudication pass (a head the tick expiry cannot pass never shields the entries behind it). Lawful
+     * entries pair or tick-expire within about 1 s, so neither law fires in play (a lawful snapshot stall that
+     * outlasts the age bound while the drain runs reaches it too). Neither exit is a server verdict: neither counts
+     * client-only, retires the projectile or feeds the not-fired notice ({@link AutopilotFireServeLaw#noTwinProven}).
+     * The first refusal and the first age drop each write one row; the cumulative counts ride the discharge-reconcile
+     * meter line.
+     */
+    long pendingLocalCapRefused;  // pending_local_cap_refused
+    long pendingLocalAgeExpired;  // pending_local_age_expired
+    private boolean pendingLocalCapLogged;
+    private boolean pendingLocalAgeLogged;
     /**
      * -- the ONE held-edge age bound, in WALL ms, here and for the staged
      * park in {@link CommandTransferLane}: an edge held this long without its precondition is dropped and counted, so
@@ -509,6 +529,20 @@ final class FireLaneCoordinator {
         final float anchorY;
         final int mount;
         boolean mountMismatchCounted; // aim_rebase_mount_mismatch counts a passed-over entry ONCE
+        /** The own-fire verdict was UNWIRED (set just after
+         *  record, {@link FireLaneCoordinator#markUnwiredPending}); only such an entry, leaving the queue with
+         *  no server twin (a client-only expiry or an ammo early retire), feeds the player notice. */
+        boolean unwired;
+        /** A same-(mount, tick) sibling of this entry paired with the
+         *  server's one discharge event (the server sends one event per mount and tick, while a linked launcher
+         *  records N local entries), so the server fired this discharge and the notice never counts it
+         *  ({@link AutopilotFireServeLaw#noTwinProven}). A flag, not a lookup of
+         *  {@link FireLaneCoordinator#recentPairedLocalRing} when the entry leaves the queue: that ring holds
+         *  {@link FireLaneCoordinator#RECENT_PAIRED_RING_CAP} keys and an entry waits the full pairing tolerance
+         *  (about 1 s) after its record, so that many later pairs would evict the key first. Set at record (the
+         *  ring still holds the key) and at every pair ({@link FireLaneCoordinator#noteLocalPaired}); an
+         *  unresolved mount (-1) never marks and is never marked ({@link AutopilotFireServeLaw#sameDischarge}). */
+        boolean siblingPaired;
         // Retire/early-retire payload, resolved at RECORD time.
         /** Static class-gate half ({@code DischargeReconcileLaw.retireClassOk}, 4-arg:
          *  shape half AND server-confirmability half). */
@@ -544,10 +578,14 @@ final class FireLaneCoordinator {
          *  on a TRUE twin). NaN = unknown (MovingRay zero-vel class). */
         final float birthHeadingDeg;
 
+        /** The {@code ageClock} ms at record, the local age law's origin. */
+        final long recordedAtMillis;
+
         PendingLocalDischarge(long tick, DamagingProjectileAPI proj, float anchorX, float anchorY,
                 int mount, boolean retireClassOk, boolean subEpsClass, boolean shapeOk,
                 boolean adoptEcho, boolean ammoEligible, int authAmmoAtRecord,
-                long authTickAtRecord, boolean afAtFire, float birthHeadingDeg) {
+                long authTickAtRecord, boolean afAtFire, float birthHeadingDeg, long recordedAtMillis) {
+            this.recordedAtMillis = recordedAtMillis;
             this.birthHeadingDeg = birthHeadingDeg;
             this.afAtFire = afAtFire;
             this.shapeOk = shapeOk;
@@ -1013,11 +1051,41 @@ final class FireLaneCoordinator {
                     aimRebase.isAutofireGroupDischarge(proj)); // auth-first: fire time IS now
             noteLocalPaired(snapTick, mount); // Departed twin still flags a late sibling
             armRearmLatch(mount, snapTick, auth.tick); // Hold until a frame PAST the fire
+        } else if (pendingLocalDischarges.size() >= RosterAppendLane.MAX_ROUND_ENTITIES) {
+            // The occupancy cap -- at the bound the NEWEST own
+            // discharge is refused and counted (never built nor stored, nothing older evicted). A backstop: the age
+            // law keeps a deque under a stalled host to about 20 s of own fire, far below the bound.
+            refusePendingLocalAtCap(snapTick, mount);
         } else {
             pendingLocalDischarges.addLast(
                     newPendingLocalDischarge(snapTick, proj, anchorX, anchorY, mount,
                             sightingHeadingDeg));
         }
+    }
+
+    /**
+     * Flag the pending entry of {@code proj} UNWIRED: the
+     * own-fire verdict lands just after {@link #recordLocalDischarge} for the same projectile. A shot
+     * that paired at record has no entry (false: never counted); an entry that pairs later is removed
+     * by {@link #matchAuthDischarge} and never counted either; only one that expires client-only in
+     * {@link #expireDueDischargePairs}, or is early-retired on the server's unchanged ammo in
+     * {@link #maintainDischargeReconcile}, reaches the notice. With event replay off nothing is recorded,
+     * so this is always false. Newest-first scan: the entry was just appended.
+     *
+     * @return true iff an entry was flagged
+     */
+    boolean markUnwiredPending(DamagingProjectileAPI proj) {
+        if (proj == null) {
+            return false;
+        }
+        for (java.util.Iterator<PendingLocalDischarge> it = pendingLocalDischarges.descendingIterator(); it.hasNext(); ) {
+            PendingLocalDischarge l = it.next();
+            if (l.proj == proj) {
+                l.unwired = true;
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -1036,6 +1104,7 @@ final class FireLaneCoordinator {
         boolean shapeOk = false; // Shape half alone (unresolvable ⇒ false, fail-closed)
         boolean eligible = false;
         boolean multiSpawn = false;
+        boolean siblingPaired = false;
         int authAmmoAtRecord = -1;
         long authTickAtRecord = Long.MIN_VALUE;
         try {
@@ -1065,12 +1134,13 @@ final class FireLaneCoordinator {
                         multiSpawn = true;
                     }
                 }
-                if (!multiSpawn) {
-                    for (long[] paired : recentPairedLocalRing) {
-                        if (paired[0] == snapTick && paired[1] == mount) {
-                            multiSpawn = true;
-                            break;
-                        }
+                // The ring scan runs whatever the pending scan found,
+                // because a paired key also marks the new entry siblingPaired (the server fired this discharge).
+                for (long[] paired : recentPairedLocalRing) {
+                    if (AutopilotFireServeLaw.sameDischarge(paired[0], (int) paired[1], snapTick, mount)) {
+                        multiSpawn = true;
+                        siblingPaired = true;
+                        break;
                     }
                 }
             }
@@ -1090,8 +1160,10 @@ final class FireLaneCoordinator {
         }
         PendingLocalDischarge entry = new PendingLocalDischarge(snapTick, proj, anchorX, anchorY,
                 mount, classOk, subEps, shapeOk, adoptEcho, eligible, authAmmoAtRecord,
-                authTickAtRecord, aimRebase.isAutofireGroupDischarge(proj), birthHeadingDeg);
+                authTickAtRecord, aimRebase.isAutofireGroupDischarge(proj), birthHeadingDeg,
+                ageClock.getAsLong());
         entry.multiSpawn = multiSpawn;
+        entry.siblingPaired = siblingPaired;
         return entry;
     }
 
@@ -1127,12 +1199,20 @@ final class FireLaneCoordinator {
     }
 
     /** Remember an instant-paired local (tick, mount) key (drop-oldest ring;
-     *  render thread) so a same-key sibling recorded after its twin departed still flags multiSpawn. */
+     *  render thread) so a same-key sibling recorded after its twin departed still flags multiSpawn.
+     *  The one funnel both pair sites call, so it also marks every
+     *  still-pending same-(mount, tick) sibling {@code siblingPaired}: the server's one event for that discharge
+     *  paired here, so no sibling of it may feed the not-fired notice. */
     void noteLocalPaired(long tick, int mount) {
         if (mount < 0) {
             return;
         }
         pushBounded(recentPairedLocalRing, RECENT_PAIRED_RING_CAP, new long[] {tick, mount});
+        for (PendingLocalDischarge sib : pendingLocalDischarges) {
+            if (AutopilotFireServeLaw.sameDischarge(sib.tick, sib.mount, tick, mount)) {
+                sib.siblingPaired = true;
+            }
+        }
     }
 
     /** Deferred-refactors FLC ring-push fold (paid at the window): the ONE
@@ -1350,7 +1430,7 @@ final class FireLaneCoordinator {
         float bestDaim = Float.NaN;
         boolean bestByAim = false;
         for (T c : deque) {
-            long dTick = Math.abs(tick - c.pairTick());
+            long dTick = Math.abs(AutopilotFireServeLaw.saturatingDelta(tick, c.pairTick())); // never negative
             if (dTick > dischargeMatchTolTicks()) {
                 continue;
             }
@@ -1514,14 +1594,33 @@ final class FireLaneCoordinator {
         // churn, and fast-retire's measured ~50% false precision (180241, G=9 on s2 manual play)
         // never kills another real bolt. Adopt (auth side, above) keeps coverage+grace.
         PendingLocalDischarge l;
-        while ((l = pendingLocalDischarges.peekFirst()) != null && snapshotTick - l.tick > dischargeMatchTolTicks()) {
+        while ((l = pendingLocalDischarges.peekFirst()) != null
+                && AutopilotFireServeLaw.saturatingDelta(snapshotTick, l.tick) > dischargeMatchTolTicks()) {
             pendingLocalDischarges.pollFirst();
             dischargeClientOnly++;
             dischargeRetireAtTol++;
             armRearmLatch(l.mount, snapshotTick, Long.MIN_VALUE); // Unconfirmed — hold past pending-clear
             logDischargeMiss("client-only", l.tick, snapshotTick, dischargeMatchTolTicks());
+            // An UNWIRED discharge the server fired no twin for, one of
+            // the two counts the player notice reads (once per mount and tick, AutopilotFireLane.noteNoTwin).
+            if (AutopilotFireServeLaw.noTwinProven(l.unwired, l.siblingPaired,
+                    AutopilotFireServeLaw.PendingExit.EXPIRED_CLIENT_ONLY)) {
+                plugin.autopilotFire.noteNoTwin(l.mount, l.tick);
+            }
             if (DISCHARGE_RECONCILE_METER) {
                 retireTreatmentQueue.addLast(l);
+            }
+        }
+        // The local AGE law, over the WHOLE deque (the tick
+        // expiry above is head-only, and a head stamped past a frozen or wrapped clock would shield the rest).
+        if (!pendingLocalDischarges.isEmpty()) {
+            ageNow = ageNow != Long.MIN_VALUE ? ageNow : ageClock.getAsLong();
+            for (java.util.Iterator<PendingLocalDischarge> it = pendingLocalDischarges.iterator(); it.hasNext(); ) {
+                PendingLocalDischarge old = it.next();
+                if (AutopilotFireServeLaw.heldPastAge(ageNow, old.recordedAtMillis, HELD_EDGE_AGE_MAX_MILLIS)) {
+                    it.remove();
+                    notePendingLocalAgeExpired(old, snapshotTick, ageNow);
+                }
             }
         }
     }
@@ -1813,6 +1912,13 @@ final class FireLaneCoordinator {
                     // (the treatments count what RESOLVED the miss, frozen).
                     it.remove();
                     armRearmLatch(l.mount, simTick, Long.MIN_VALUE); // the loop's exact edge
+                    // The server's own ammo for this mount stood still past
+                    // the window, the miss this retire certifies, so an UNWIRED shot was not fired server-side: the
+                    // notice counts it as it counts a client-only expiry (once per mount and tick).
+                    if (AutopilotFireServeLaw.noTwinProven(l.unwired, l.siblingPaired,
+                            AutopilotFireServeLaw.PendingExit.EARLY_RETIRE_AMMO)) {
+                        plugin.autopilotFire.noteNoTwin(l.mount, l.tick);
+                    }
                     if (earlyRetires == null) {
                         earlyRetires = new ArrayList<>(4);
                     }
@@ -1905,6 +2011,49 @@ final class FireLaneCoordinator {
                     + snapshotTick + " mount=" + a.mount + " age_ms=" + (nowMillis - a.enqueuedAtMillis)
                     + " bound_ms=" + HELD_EDGE_AGE_MAX_MILLIS + " (not adopted; later expiries are counted on the"
                     + " discharge-reconcile line)");
+        }
+    }
+
+    /**
+     * -- one own discharge refused at the
+     * {@link #pendingLocalDischarges} occupancy cap: counted, the first one writes one row. Nothing else moves: the
+     * discharge was never queued, so it has no unwired flag, no sibling marks, no latch and no notice count.
+     */
+    private void refusePendingLocalAtCap(long snapTick, int mount) {
+        pendingLocalCapRefused++;
+        if (!pendingLocalCapLogged) {
+            pendingLocalCapLogged = true;
+            String detail = "pending local discharge cap (" + RosterAppendLane.MAX_ROUND_ENTITIES
+                    + " entries) reached: refused tick=" + snapTick + " mount=" + mount
+                    + " (not stored, nothing evicted; later refusals are counted on the discharge-reconcile line)";
+            PilotWatchLog.error("predict discharge " + detail, null);
+            FallbackAnnounce.announceOnce("flc-pending-local-cap", detail);
+        }
+    }
+
+    /**
+     * -- one {@link #pendingLocalDischarges} entry dropped by
+     * the age law. The snapshot clock never carried it past the pairing tolerance, so the server's verdict is
+     * unknown: it is not counted client-only nor retire-at-tolerance, never queued for the retire treatment (that
+     * would remove a projectile the server may have fired) and never logged as a miss; the not-fired notice asks
+     * {@link AutopilotFireServeLaw#noTwinProven}, which answers no for this exit. The mount's re-arm latch IS armed,
+     * as at the tick expiry: the entry leaving drops its mount from the pending set the carried-frame re-arm guard
+     * reads, and the carried frame still predates the shot. The first drop writes one INFO row.
+     */
+    private void notePendingLocalAgeExpired(PendingLocalDischarge l, long snapshotTick, long nowMillis) {
+        pendingLocalAgeExpired++;
+        armRearmLatch(l.mount, snapshotTick, Long.MIN_VALUE);
+        if (AutopilotFireServeLaw.noTwinProven(l.unwired, l.siblingPaired,
+                AutopilotFireServeLaw.PendingExit.EXPIRED_WALL_AGE)) {
+            plugin.autopilotFire.noteNoTwin(l.mount, l.tick);
+        }
+        if (!pendingLocalAgeLogged) {
+            pendingLocalAgeLogged = true;
+            PilotWatchLog.info("predict discharge pending local age law: dropped tick=" + l.tick + " snapshot_tick="
+                    + snapshotTick + " mount=" + l.mount + " age_ms="
+                    + AutopilotFireServeLaw.saturatingDelta(nowMillis, l.recordedAtMillis)
+                    + " bound_ms=" + HELD_EDGE_AGE_MAX_MILLIS + " (not retired, not counted client-only; later drops"
+                    + " are counted on the discharge-reconcile line)");
         }
     }
 
@@ -2030,7 +2179,10 @@ final class FireLaneCoordinator {
                 + " mount_domain_refused=" + mountDomainRefused
                 + " mount_null_own_refused=" + mountNullOwnRefused
                 + " autofire_mount_refused=" + plugin.afTargets.mountRefused
-                + " autofire_mount_null_own_refused=" + plugin.afTargets.mountNullOwnRefused);
+                + " autofire_mount_null_own_refused=" + plugin.afTargets.mountNullOwnRefused
+                // The local pending deque's bounds, cumulative per session, after every older token.
+                + " pending_local_cap_refused=" + pendingLocalCapRefused
+                + " pending_local_age_expired=" + pendingLocalAgeExpired);
     }
 
     // === AUTOFIRE LEAD-ERROR METER (measure-only; feeds the

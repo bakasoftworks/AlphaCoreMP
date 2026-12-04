@@ -86,8 +86,9 @@ final class RemoteSpawnLane {
      * {@link RemoteDamageCap}; the first side-1 spawn becomes {@link PredictReconcileCombatPlugin#foeShip} for the HUD/witness/
      * parity lanes. Log lines keep the {@code predict bots bind:} prefix so the smoke/window debrief
      * rows (C1/X3) parse unchanged. {@code freshSnapshot} (the caller's own stale-snapshot guard) gates
-     * only the dead-before-sight clock: a pass against a stale snapshot never ages an unposed entry.
-     *
+     * the dead-before-sight clock (a pass against a stale snapshot never ages an unposed entry)
+     * and the mint's start of the replica falling-edge watch: only a FRESH,
+     * flags-known, drive-lock-SET mint pose starts it at SEEN_SET.
      */
     void spawnRemoteEntities(ServerSnapshotFrame snapshot, boolean freshSnapshot) {
         plugin.bindAttempts++;
@@ -297,6 +298,10 @@ final class RemoteSpawnLane {
                 plugin.rapp.onSpawned(re);
                 plugin.replicaLoadout.onBound(re, ship, pose, variantId); // the per-tenure loadout compare (ReplicaLoadoutCheck)
                 re.remounted = false; // The parity burn is per-MINT — spent here, re-armed by the next remount / reset seat re-bind
+                // Every mint starts the replica falling-edge watch afresh (a re-mint overwrites = ends
+                // the old one), armed iff this mint burns locally (FlyinBurnLaw.ReplicaDriveEdge); a later body change ends it.
+                re.driveEdge = FlyinBurnLaw.ReplicaDriveEdge.atMint(flyinBurn, freshSnapshot, pose.hasFluxFlags(), pose.isDriveLockBit());
+                re.driveEdgeBody = re.driveEdge != FlyinBurnLaw.ReplicaDriveEdge.UNWATCHED ? ship : null;
                 // Probe row 0 BEFORE the first-sight snap below — its drift = the
                 // engine's ten vanilla-AI pre-advances at deploy.
                 plugin.swarmCloudProbe.onMinted(ship, re.entityId, pose.locX(), pose.locY());

@@ -61,6 +61,16 @@ final class PilotCommandApplier {
     private final Method weaponGetSpec;
     private final Method weaponSpecGetWeaponId;
     private int fluxGateReadErrors; // Latch flux-gate read throws (log once, then count)
+    /**
+     * The vent witness handle ({@link #ventWitnessRan}): the concrete flux tracker's getter of
+     * {@link #VENT_WITNESS_GETTER}, resolved for {@code ventWitnessClass}; a null method with a non-null class =
+     * resolved and absent. Sim thread only.
+     */
+    private static final String VENT_WITNESS_GETTER = "getTimeSpentVentingOrOverloaded";
+    private Class<?> ventWitnessClass;
+    private Method ventWitnessMethod;
+    private int ventWitnessLookups; // getMethod resolutions run (one per tracker class change)
+    private int ventWitnessReadErrors; // absent getter, a throw or a non-Number read (log once, then count)
     private final Method shipGetSystem; // nullable: ship-system view unavailable
     private final Method systemGetState; // nullable: ship-system view unavailable
     private final Method systemIsActive; // nullable: ship-system view unavailable
@@ -829,18 +839,33 @@ final class PilotCommandApplier {
      * rising-edge law — fail-open to the proven behavior, byte-identity kept.
      *
      * <p><b>Seen-vent latch:</b> {@code state.ventSeenThisHold} is set on a held tick that reads
-     * {@code isVenting()} true and cleared on a LOW bit, on the rising edge (before its press) and at hull loss.
+     * {@code isVenting()} true (or by the vent witness below) and cleared on a LOW bit, on the rising edge (before
+     * its press) and at hull loss.
      * Once set, a held bit with a non-venting hull presses nothing more for that hold. Why: the bit is the
      * client's own vent level, and the client's vent outlasts the server's whenever its local flux sits above the
      * server's; every tick of that tail would otherwise start a NEW real server vent, because {@code ventFlux()}
      * starts one at any flux, zero included. A refused
      * or eaten first press never reads venting, so the re-press still converges when the engine's gate opens:
      * an overload, a zero vent rate, a one-frame command
-     * block. Residual, unchanged from before the latch: a press
-     * at a server flux within one frame's vent amount starts and ends its vent inside ONE engine advance
-     * ({@code ventFlux()} from the command loop, then the flux advance ends it at zero),
-     * so no read between advances sees it
-     * venting and that hold keeps the per-tick re-press.
+     * block.
+     *
+     * <p><b>Vent witness latch:</b> a press at a server flux within one frame's vent amount starts and ends its
+     * vent inside ONE engine advance ({@code ventFlux()} from the command loop, then the flux advance ends it at
+     * zero), so no read between advances
+     * sees it venting. Without a second witness that hold re-presses every tick, each an invisible zero-flux vent,
+     * and the first re-press after flux arrives starts a REAL second vent. The witness is the flux tracker's own
+     * time spent venting or overloaded, read off the concrete tracker class (it is not on the API):
+     * the normal branch of its advance resets it to 0, the venting branch
+     * adds the frame time on every vent frame, the ending frame included, and an overloaded frame adds it too. So a
+     * held, non-venting tick of a hold not yet seen venting that reads it above 0 knows the last advance ran the
+     * vent: it sets the seen-vent latch instead of pressing (counted {@code state.ventWitnessLatches}). A refused,
+     * eaten or blocked press leaves it at 0 and keeps the re-press. BOTH overload reads guard it: an overloaded hull
+     * refuses the press AND reads the witness above 0, and the overload the witness saw is the previous advance's,
+     * so this tick's {@code isOverloaded()} read and the previous held tick's read must each be a definite false
+     * (an unknown read counts as overloaded; {@code state.ventPrevOverloadTrueOrUnknown}). The handle resolves
+     * lazily, once per tracker class ({@link #ventWitnessRan}); any failure fails open to the re-press. Nothing new
+     * runs on a venting or already-seen held tick; the edge tick takes the one overload read the next tick needs.
+     *
      */
     private boolean applyVentBit(Object ship, int held, PilotApplyState state) {
         if (weaponCommandVent == null) {
@@ -855,20 +880,112 @@ final class PilotCommandApplier {
             invoke(playerShipGiveCommand, ship, "ShipAPI.giveCommand(VENT_FLUX)", weaponCommandVent, null, 0);
             state.ventsIssued++;
             issued = true;
+            // the hold's first overload read: the next held tick's witness guard needs it
+            state.ventPrevOverloadTrueOrUnknown = !Boolean.FALSE.equals(readVentOverload(ship));
         } else if (ventBit && shipGetFluxTracker != null && fluxIsVenting != null) {
             Object tracker = invoke(shipGetFluxTracker, ship, "ShipAPI.getFluxTracker");
             Boolean venting = tracker == null ? null
                     : asBoolean(invoke(fluxIsVenting, tracker, "FluxTrackerAPI.isVenting"));
             if (Boolean.TRUE.equals(venting)) {
                 state.ventSeenThisHold = true; // this hold's vent ran on the server: never re-press it
-            } else if (Boolean.FALSE.equals(venting) && !state.ventSeenThisHold) {
-                invoke(playerShipGiveCommand, ship, "ShipAPI.giveCommand(VENT_FLUX)",
-                        weaponCommandVent, null, 0);
-                state.ventRePresses++;
+            } else if (!state.ventSeenThisHold) {
+                Boolean overloaded = readVentOverloadOf(tracker);
+                if (Boolean.FALSE.equals(venting)) {
+                    if (Boolean.FALSE.equals(overloaded) && !state.ventPrevOverloadTrueOrUnknown
+                            && ventWitnessRan(tracker)) {
+                        state.ventSeenThisHold = true; // the last advance ran this hold's whole vent
+                        state.ventWitnessLatches++;
+                    } else {
+                        invoke(playerShipGiveCommand, ship, "ShipAPI.giveCommand(VENT_FLUX)",
+                                weaponCommandVent, null, 0);
+                        state.ventRePresses++;
+                    }
+                }
+                state.ventPrevOverloadTrueOrUnknown = !Boolean.FALSE.equals(overloaded);
             }
         }
         state.prevVentBit = ventBit;
         return issued;
+    }
+
+    /**
+     * The rising edge's overload read: TRUE / FALSE, or null = unknown. Runs only when the vent law's flux view is
+     * bound (else no later tick reads the result); a throw is counted and logged once, never propagated, so the
+     * edge's press and edge memory stand.
+     */
+    private Boolean readVentOverload(Object ship) {
+        if (shipGetFluxTracker == null || fluxIsVenting == null || fluxIsOverloaded == null) {
+            return null;
+        }
+        Object tracker;
+        try {
+            tracker = shipGetFluxTracker.invoke(ship);
+        } catch (Exception e) {
+            noteVentWitnessError(e.getClass().getSimpleName());
+            return null;
+        }
+        return readVentOverloadOf(tracker);
+    }
+
+    /**
+     * One {@code isOverloaded()} read of the tracker: TRUE / FALSE, or null = unknown (a null handle or tracker, a
+     * non-Boolean, a throw: counted, logged once).
+     */
+    private Boolean readVentOverloadOf(Object tracker) {
+        if (tracker == null || fluxIsOverloaded == null) {
+            return null;
+        }
+        try {
+            return asBoolean(fluxIsOverloaded.invoke(tracker));
+        } catch (Exception e) {
+            noteVentWitnessError(e.getClass().getSimpleName());
+            return null;
+        }
+    }
+
+    /**
+     * The vent witness: true only when the tracker's own time spent venting or overloaded reads above 0 (the last
+     * advance ran its vent or overload branch). The getter is off the API, so it is resolved off the tracker's
+     * runtime class on first need and cached with that class; a class without it is marked absent and never looked
+     * up again until another class arrives. Any failure (absent, a throw, a null or non-Number, NaN) reads false =
+     * fail open to the re-press.
+     */
+    private boolean ventWitnessRan(Object tracker) {
+        Class<?> cls = tracker.getClass();
+        if (cls != ventWitnessClass) {
+            ventWitnessClass = cls;
+            ventWitnessMethod = null;
+            ventWitnessLookups++;
+            try {
+                Method m = cls.getMethod(VENT_WITNESS_GETTER);
+                m.setAccessible(true);
+                ventWitnessMethod = m;
+            } catch (Exception e) {
+                noteVentWitnessError(e.getClass().getSimpleName());
+            }
+        }
+        if (ventWitnessMethod == null) {
+            return false;
+        }
+        Object value;
+        try {
+            value = ventWitnessMethod.invoke(tracker);
+        } catch (Exception e) {
+            noteVentWitnessError(e.getClass().getSimpleName());
+            return false;
+        }
+        if (!(value instanceof Number)) {
+            noteVentWitnessError("NonNumber");
+            return false;
+        }
+        return ((Number) value).floatValue() > 0f;
+    }
+
+    /** Counts a vent witness / overload read failure; the first one prints a bounded line. */
+    private void noteVentWitnessError(String err) {
+        if (ventWitnessReadErrors++ == 0) {
+            System.out.println("pilot-vent witness read-error n=1 err=" + err);
+        }
     }
 
     /**
@@ -1908,6 +2025,26 @@ final class PilotCommandApplier {
     /** Delegate — body + law in {@link MountProbeLane#driveLockWirePredicateOrNull}. */
     public java.util.function.LongPredicate driveLockWirePredicateOrNull() {
         return mountProbes.driveLockWirePredicateOrNull();
+    }
+
+    /** Delegate — body + law in {@link MountProbeLane#noteFlyInHull}. */
+    public void noteFlyInHull(long wireId, String stableId) {
+        mountProbes.noteFlyInHull(wireId, stableId);
+    }
+
+    /** Delegate — body + law in {@link MountProbeLane#clearFlyInWatch} (its caller = the binding's round clear). */
+    void clearFlyInWatch() {
+        mountProbes.clearFlyInWatch();
+    }
+
+    /** Delegate — body + law in {@link MountProbeLane#flyInWatchDrops}. */
+    public int flyInWatchDrops() {
+        return mountProbes.flyInWatchDrops();
+    }
+
+    /** Delegate — body + law in {@link MountProbeLane#flyInWatchUnresolved}. */
+    public int flyInWatchUnresolved() {
+        return mountProbes.flyInWatchUnresolved();
     }
 
     /**

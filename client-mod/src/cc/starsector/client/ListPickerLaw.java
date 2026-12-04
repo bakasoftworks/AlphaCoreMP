@@ -35,7 +35,8 @@ import cc.starsector.client.net.ClientListingReader;
  *       contract; the lane additionally blocks engine-polled ship verbs per frame while open).
  *       Printable chars filter, Up/Down/PgUp/PgDn navigate the FILTERED view, BACK edits the
  *       filter (no-op on empty — never an accidental close), Enter selects the highlighted row,
- *       Escape closes.</li>
+ *       Escape closes. The {@link #KIND_LOCAL_HELP} kind is the one NON-modal exception
+ *       ({@link #holdsKeyboard}): it consumes only its scroll keys and Escape; the ship keys stay live.</li>
  * </ul>
  *
  * <p><b>Consume contract:</b> the caller consumes on every verdict EXCEPT {@link Result#PASS} — the same
@@ -74,11 +75,13 @@ public final class ListPickerLaw {
      */
     public static final int KIND_LOCAL_SETTINGS = 100;
     /**
-     * The client-local {@code /help} menu kind ("/help
-     * needs to open a scrollable menu like eg. /settings"). NEVER on the wire (the {@link #KIND_LOCAL_SETTINGS}
-     * law: {@code ClientListingReader} refuses any kind above {@code KIND_MAX}); only {@code ListPickerLane.openHelp}
-     * mints it. Read-only rows: Enter is inert (no command, the menu stays open), no idle auto-close, Esc / Tab
-     * close as on every kind, typing filters.
+     * The client-local {@code /help} menu kind (
+     * "/help needs to open a scrollable menu like eg. /settings"). NEVER on the wire (the
+     * {@link #KIND_LOCAL_SETTINGS} law: {@code ClientListingReader} refuses any kind above {@code KIND_MAX}); only
+     * {@code ListPickerLane.openHelp} mints it. Read-only rows (no command, ever) and no idle auto-close. A NON-modal
+     * reference panel ({@link #holdsKeyboard} false): Up / Down / PgUp / PgDn scroll and Esc closes, all consumed;
+     * Enter and Tab close it AND pass on (chat or the tab map opens on the same press); every other key passes with
+     * the menu left open, so a player who reads it mid-fight keeps steering. No filter typing on this kind.
      */
     public static final int KIND_LOCAL_HELP = 101;
 
@@ -172,9 +175,20 @@ public final class ListPickerLaw {
         return mode;
     }
 
-    /** True while the modal panel owns the keyboard (the lane blocks ship verbs per frame). */
+    /** True while the panel SHOWS (OPEN, any kind); whether it owns the keyboard is {@link #holdsKeyboard}. */
     public boolean isOpen() {
         return mode == Mode.OPEN;
+    }
+
+    /**
+     * True while the panel OWNS the keyboard: OPEN on any kind but {@link #KIND_LOCAL_HELP}. The lane reads this, never
+     * {@link #isOpen}, for its per-frame ship-key block, the empty key levels it sends up and the push-to-talk release.
+     * WHY: help is a reference with no idle close that a player may open mid-fight; held modal, it froze the ship keys
+     * until Esc or Tab. It consumes only its scroll keys and Esc ({@link #onKeyboardEvent}), so nothing needs blocking.
+     *
+     */
+    public boolean holdsKeyboard() {
+        return mode == Mode.OPEN && kind != KIND_LOCAL_HELP;
     }
 
     /** The held listing's kind ({@link ClientListingReader#KIND_SHIP} / MODULE / TRANSFER);
@@ -339,12 +353,12 @@ public final class ListPickerLaw {
         if (mode == Mode.IDLE || mode == Mode.PARKED) {
             return Result.PASS;
         }
+        if (kind == KIND_LOCAL_HELP) {
+            return onHelpKeyboardEvent(keyDown, repeat, keyCode); // non-modal: its own short law
+        }
         // OPEN: the modal owns the keyboard; every branch below consumes.
         lastActivityMillis = nowMillis;
         if (keyDown && !repeat && keyCode == KEY_RETURN) {
-            if (kind == KIND_LOCAL_HELP) {
-                return Result.CONSUMED; // A help row is text, never a command; the menu stays open
-            }
             if (filtered.isEmpty()) {
                 return Result.CONSUMED; // nothing to select — the empty-view Enter is inert
             }
@@ -490,6 +504,40 @@ public final class ListPickerLaw {
             return Result.CONSUMED;
         }
         return Result.CONSUMED; // KEY_UP events, modifiers, control chars: swallowed
+    }
+
+    /**
+     * The {@link #KIND_LOCAL_HELP} key law: the panel does NOT own the keyboard ({@link #holdsKeyboard}). Up / Down /
+     * PgUp / PgDn move the cursor and are consumed, their key-ups too (as on every kind). Esc closes, consumed (a held
+     * Esc's repeat or key-up is swallowed, as on every kind). Enter and Tab drop the menu and PASS, so chat or the tab
+     * map opens on the same press exactly as with no menu up. Every other key PASSES with the menu left open: a letter
+     * is a ship key here and never types a filter. A passing key passes on its key-down, repeat and key-up alike.
+     *
+     */
+    private Result onHelpKeyboardEvent(boolean keyDown, boolean repeat, int keyCode) {
+        if (keyCode == KEY_UP || keyCode == KEY_DOWN) {
+            if (keyDown || repeat) {
+                moveCursor(keyCode == KEY_DOWN ? 1 : -1);
+            }
+            return Result.CONSUMED;
+        }
+        if (keyCode == KEY_PRIOR || keyCode == KEY_NEXT) {
+            if (keyDown || repeat) {
+                moveCursor(keyCode == KEY_NEXT ? visibleRows : -visibleRows);
+            }
+            return Result.CONSUMED;
+        }
+        if (keyCode == KEY_ESCAPE) {
+            if (keyDown && !repeat) {
+                drop();
+                return Result.CLOSED;
+            }
+            return Result.CONSUMED;
+        }
+        if ((keyCode == KEY_RETURN || keyCode == KEY_TAB) && keyDown && !repeat) {
+            drop();
+        }
+        return Result.PASS;
     }
 
     /**

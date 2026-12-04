@@ -1,8 +1,10 @@
 package cc.starsector.client;
 
 import cc.starsector.client.PredictReconcileCombatPlugin.RemoteEntity;
+import cc.starsector.client.net.ServerEntityPose;
 import com.fs.starfarer.api.Global;
 import com.fs.starfarer.api.combat.ShipAPI;
+import com.fs.starfarer.api.combat.ShipSystemAPI;
 import com.fs.starfarer.api.combat.ShipVariantAPI;
 
 /**
@@ -10,7 +12,8 @@ import com.fs.starfarer.api.combat.ShipVariantAPI;
  * ({@link #OWN_SPAWN_FLYIN_BURN_SEC}), the replica fly-in parity knob and the replica burn law
  * ({@link #replicaFlyinBurn}, {@link #flyinBurnFor}) a foe-replica mint passes as its burn arg, and the
  * remote fly-in respawn ({@link #respawnRemote}) that resets a killed registry row UNBOUND when its wire id
- * reappears alive, so spawn-on-sight re-fields it the next frame.
+ * reappears alive, so spawn-on-sight re-fields it the next frame, and the replica falling-edge watch
+ * ({@link #replicaDriveEdge}) that ends a copy's local fly-in drive when the server's drive-lock bit falls.
  *
  * <p><b>Provenance.</b> Carved VERBATIM out of {@link PredictReconcileCombatPlugin} to free the plugin's
  * whole-class size backstop. Zero policy change:
@@ -30,8 +33,8 @@ import com.fs.starfarer.api.combat.ShipVariantAPI;
  * nested {@link RemoteEntity} type and the match-reset family. The outgoing-body law stays in
  * {@link RemoteRespawnCorpseLane}, which {@code respawnRemote} calls through {@code plugin.respawnCorpse}.
  *
- * <p><b>Threads / init.</b> {@code respawnRemote} runs on the render (combat) thread only, from the plugin's
- * frame advance; no lock of its own, no {@code volatile}, no thread; the ctor stores {@code plugin} and reads
+ * <p><b>Threads / init.</b> {@code respawnRemote} and {@code replicaDriveEdge} run on the render (combat) thread
+ * only, from the plugin's frame advance; no lock of its own, no {@code volatile}, no thread; the ctor stores {@code plugin} and reads
  * nothing (init-safe at any field position). The two knob statics read only system properties and resolve at
  * this class's init, which the plugin's forward constant triggers inside the plugin's own class init (at the
  * old constant's position, the two knob reads in the old order), so a bad {@code cc.predict.flyinParity}
@@ -39,13 +42,15 @@ import com.fs.starfarer.api.combat.ShipVariantAPI;
  * plugin's half-built statics.
  *
  * <p><b>Growth.</b> THE growth home for fly-in burn and remote-respawn work: it lands HERE, never in the
- * plugin. Fresh-file watch: ONE concern (a remote body's fly-in: its burn and its respawn reset); a lock, a
- * thread or a second concern here = the tell.
- *
+ * plugin. Fresh-file watch: ONE concern (a remote body's fly-in: its burn, its respawn reset, and the end of
+ * a replica's burn at the server's falling edge); a lock, a thread or a second concern here = the tell.
+ * The falling-edge watch joined the same concern,
  */
 final class RemoteFlyinLane {
 
     private final PredictReconcileCombatPlugin plugin;
+    /** Real local turn-offs at a replica's falling edge ({@link #replicaDriveEdge}); never reset, &gt;= 0; the meter token {@code drive_edge_offs}, printed by the foe-system meter flush ONLY: with that meter off the edge still fires and still logs its row, the token is absent. */
+    private long driveEdgeOffs;
 
     RemoteFlyinLane(PredictReconcileCombatPlugin plugin) {
         this.plugin = plugin;
@@ -212,6 +217,8 @@ final class RemoteFlyinLane {
         re.rekeyHoldSinceTick = Long.MIN_VALUE;
         re.dismountDepartHold = false; // Ends with the life (repoint/real respawn)
         re.dismountDepartHoldSinceTick = Long.MIN_VALUE;
+        re.driveEdge = FlyinBurnLaw.ReplicaDriveEdge.UNWATCHED; // the falling-edge watch ends with the life
+        re.driveEdgeBody = null;
         plugin.foeInterp.resetRoundLocal(); // Never lerp across a respawn re-adopt
         plugin.foeStep.resetRoundLocal(); // A fresh hull mints no step
         plugin.foeFacing.resetRoundLocal(); // A fresh hull mints no facing step
@@ -221,5 +228,49 @@ final class RemoteFlyinLane {
         PilotWatchLog.info("predict respawn: REMOTE entity " + re.entityId + " (side " + re.side
                 + ") wire id reappeared ALIVE after kill -> reset UNBOUND; spawn-on-sight re-adopts"
                 + " (respawns=" + plugin.remoteRespawns + ")");
+    }
+
+    /**
+     * The replica falling-edge handler; the law and its WHY + residuals = {@link FlyinBurnLaw.ReplicaDriveEdge}.
+     * Called once a frame for a bound row with an alive pose whose watch is live (armed at the mint,
+     * {@link RemoteSpawnLane#spawnRemoteEntities}). A body that is no longer the minted one (a transfer, module
+     * mount or station adopt re-point) ends the watch untouched. Otherwise the pose advances the law; on the
+     * falling edge the watch ends and, if the copy's local travel drive is still on, the engine's own
+     * {@code turnOffTravelDrive} ends it once (the {@link DriveLockLane} own-ship idiom), counted in
+     * {@link #driveEdgeOffs}; an edge meeting an already-off drive logs its row and counts nothing. A stale or
+     * flags-unknown pose holds. {@code simTick} = the snapshot's sim tick (&gt;= 0), log only. Render (combat)
+     * thread only.
+     * <p>Cost, said out loud: an ARMED watch has NO bound. A burned copy the server never
+     * stamps (a wave hull under an older server, a {@code drone_terminator}, a hull past the server's 64 or
+     * expired PENDING there) runs this handler every frame for its life: two pose reads and two pure law
+     * calls, no allocation. A bound on ARMED is a number: a design lens first, never a quiet edit.
+     *
+     */
+    void replicaDriveEdge(RemoteEntity re, ServerEntityPose pose, boolean freshSnapshot, long simTick) {
+        if (re.ship == null || re.ship != re.driveEdgeBody) {
+            re.driveEdge = FlyinBurnLaw.ReplicaDriveEdge.UNWATCHED; // a non-mint re-point ends the watch untouched
+            re.driveEdgeBody = null;
+            return;
+        }
+        boolean flagsKnown = pose.hasFluxFlags();
+        boolean bit = pose.isDriveLockBit();
+        boolean falls = FlyinBurnLaw.ReplicaDriveEdge.falls(re.driveEdge, freshSnapshot, flagsKnown, bit);
+        re.driveEdge = FlyinBurnLaw.ReplicaDriveEdge.next(re.driveEdge, freshSnapshot, flagsKnown, bit);
+        if (!falls) {
+            return;
+        }
+        re.driveEdgeBody = null;
+        ShipSystemAPI drive = re.ship.getTravelDrive();
+        boolean localOn = drive != null && drive.isOn();
+        if (localOn) {
+            re.ship.turnOffTravelDrive();
+            driveEdgeOffs++;
+        }
+        PilotWatchLog.info("predict replica drive edge: entity " + re.entityId + " the server's drive ended,"
+                + (localOn ? " local travel drive OFF" : " local travel drive already off") + " tick=" + simTick);
+    }
+
+    long driveEdgeOffs() {
+        return driveEdgeOffs;
     }
 }

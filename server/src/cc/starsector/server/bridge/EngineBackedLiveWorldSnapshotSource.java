@@ -509,8 +509,9 @@ public final class EngineBackedLiveWorldSnapshotSource implements LiveWorldSnaps
      * ({@code ShipFluxSnapshot.FLAG_DRIVE_LOCK}, D3) — the {@link #setGodAppliedWire} idiom:
      * {@link #foldFluxTier} calls {@code supplier} ONCE per publish and stamps the bit on every
      * flux record whose published wire id the returned predicate accepts. The serve passes
-     * {@code EngineCombatBinding::driveLockWirePredicateOrNull}, which covers seat hulls only and
-     * returns null while no seat hull's travel drive blocks firing (the fold then does no
+     * {@code EngineCombatBinding::driveLockWirePredicateOrNull}, which covers seat hulls plus the
+     * mid-match fly-in hulls its drive watch holds and returns null while none of their
+     * travel drives blocks firing (the fold then does no
      * per-ship work). Re-armed on EVERY round's fresh source. Null (the default — every
      * non-pilot serve) = no lock bit, flags byte-identical to the pre-bit fold.
      */

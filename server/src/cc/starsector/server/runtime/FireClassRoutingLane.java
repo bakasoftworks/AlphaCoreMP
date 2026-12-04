@@ -104,15 +104,74 @@ public final class FireClassRoutingLane {
     }
 
     /**
-     * The belt-1 sink: a pose-lane-OWNED birth confessed on this ship's mount demotes the
-     * mount (and its group) to held when the router currently owns it. NEVER creates a state
-     * — foe hulls and never-declared ships have none and need no demote.
+     * {@link #demotePoseOwnedShipMount}'s answer when no seat's live ship is the confessing ship; seat
+     * wire ids are {@code > 0}, so it never collides with a seat.
      */
-    void demotePoseOwnedMount(long shipId, int mountIndex) {
-        PilotApplyState state = applyStateByShipId.get(shipId);
-        if (state != null && state.mountRoutedClassS(mountIndex)) {
-            state.demoteMountToHeld(mountIndex, "pose-owned");
+    static final long NO_SEAT = -1L;
+
+    /** Confessions whose ship no seat resolves to; saturating at {@code Integer.MAX_VALUE}. */
+    private int poseOwnedDrainMisses;
+    /** Seat resolves that threw during a confession's seat walk; saturating, the first one logged. */
+    private int poseOwnedSeatResolveErrors;
+
+    /**
+     * The belt-1 sink: a pose-lane-OWNED birth confessed on {@code engineShip}'s mount demotes
+     * that mount (and its group) to held when the router currently owns it. The states are keyed by the
+     * SEAT WIRE id, so the confessing engine ship is matched to its seat by identity through the binding's
+     * seat resolver, the resolve every seat-addressed read uses. A roster POSITION id is not a wire id once
+     * the live resolver serves a compacted repository, and a drain keyed by it demoted no seat, or the seat
+     * whose wire id happened to equal the confessing ship's position. First match wins.
+     *
+     * <p>NEVER creates a state: a ship no seat resolves to (a foe hull, a never-declared ship, a null ref)
+     * demotes nothing and counts one {@link #poseOwnedDrainMisses()}, which is expected and so never
+     * logged. A resolve that throws skips that seat only (counted, logged once) and never costs the tick.
+     * Cost: one walk of the seats' states per confessed birth, only on a tick that confesses one.
+     *
+     *
+     * @return the matched seat's wire id ({@code > 0}), whether or not its mount was demoted, or
+     *         {@link #NO_SEAT} when no seat matched
+     */
+    long demotePoseOwnedShipMount(Object engineShip, int mountIndex) {
+        for (Map.Entry<Long, PilotApplyState> seat : applyStateByShipId.entrySet()) {
+            Object seatShip;
+            try {
+                seatShip = binding.shipForWireIdOrNull(seat.getKey());
+            } catch (RuntimeException fault) {
+                notePoseOwnedSeatResolveError(fault);
+                continue;
+            }
+            if (seatShip != null && seatShip == engineShip) {
+                PilotApplyState state = seat.getValue();
+                if (state.mountRoutedClassS(mountIndex)) {
+                    state.demoteMountToHeld(mountIndex, "pose-owned");
+                }
+                return seat.getKey();
+            }
         }
+        if (poseOwnedDrainMisses < Integer.MAX_VALUE) {
+            poseOwnedDrainMisses++;
+        }
+        return NO_SEAT;
+    }
+
+    private void notePoseOwnedSeatResolveError(RuntimeException fault) {
+        if (poseOwnedSeatResolveErrors == 0) {
+            System.out.println("pilot-fire-class pose-owned seat_resolve_error err="
+                    + fault.getClass().getSimpleName() + " (logged once; that seat is skipped for the confession)");
+        }
+        if (poseOwnedSeatResolveErrors < Integer.MAX_VALUE) {
+            poseOwnedSeatResolveErrors++;
+        }
+    }
+
+    /** Belt-1 confessions no seat resolved to (foe hulls, never-declared ships). */
+    int poseOwnedDrainMisses() {
+        return poseOwnedDrainMisses;
+    }
+
+    /** Belt-1 seat resolves that threw (each skipped one seat for one confession). */
+    int poseOwnedSeatResolveErrors() {
+        return poseOwnedSeatResolveErrors;
     }
 
     /**
@@ -200,6 +259,18 @@ public final class FireClassRoutingLane {
         int total = 0;
         for (PilotApplyState state : applyStateByShipId.values()) {
             total += state.laneGroupDrops();
+        }
+        return total;
+    }
+
+    /**
+     * The split-child subset of {@link #laneClassDrops}: a splitting missile's warheads declared as
+     * discharges of the launcher's mount, dropped at intake.
+     */
+    int mirvChildDrops() {
+        int total = 0;
+        for (PilotApplyState state : applyStateByShipId.values()) {
+            total += state.mirvChildDrops();
         }
         return total;
     }

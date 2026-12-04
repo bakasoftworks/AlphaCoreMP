@@ -225,6 +225,18 @@ public final class RealEngineDemoRoster {
      */
     static final Map<Long, Object> liveShipByWireId = new LinkedHashMap<>();
     /**
+     * Mid-round fly-in bodies awaiting their wire id (the travel-drive tail): the
+     * engine ship {@link #midDeployCore} just minted WITH a travel-drive burn, keyed by its stable id and
+     * held only from the mint to the serve loop's intern in the same frame ({@link #takeFlyInShipOrNull},
+     * remove-on-take). WHY a hand-off and not the live map: a wave hull is not a seat
+     * ({@link #liveShipByWireId} stays the seat-command authority), it sits on the engine's pending-add
+     * queue until the next advance (no repository walk finds it yet), and the binding's fly-in drive
+     * watch ({@code EngineCombatBinding.noteFlyInHull}) needs the BODY to read its travel drive. Bounded
+     * at the watch's own capacity, the eldest evicted (a serve whose sites never take pins no more
+     * bodies than that); cleared per reset.
+     */
+    private static final Map<String, Object> flyInShipByStableId = new LinkedHashMap<>();
+    /**
      * Stable engine ids of ALL hulls the round's t=0 deploy spawned (deploy-ledger order:
      * seats first, then AI rows; empty until a deploy, fresh per deploy) — the serve loop's
      * growth known-keys seed: deploy-lane hulls must never be
@@ -463,6 +475,15 @@ public final class RealEngineDemoRoster {
         return liveShipByWireId.get(wireId);
     }
 
+    /**
+     * Hand the fly-in body minted under {@code stableId} to the binding's drive watch, ONCE:
+     * null when no burn-in mint recorded that id this round (a posed / at-rest mint, a
+     * second take, a reset). The {@code EngineCombatBinding.LiveWireShipResolver} seam's real body.
+     */
+    public static synchronized Object takeFlyInShipOrNull(String stableId) {
+        return stableId == null ? null : flyInShipByStableId.remove(stableId);
+    }
+
     /** One per-ship echo: the ship, its decimal wire entity id, the absolute side it is fielded on. */
     @FunctionalInterface
     public interface ShipEchoSink {
@@ -695,6 +716,7 @@ public final class RealEngineDemoRoster {
         descriptorSeatShipIds = new long[0];
         waveSpawnXSlot = 0;
         liveShipByWireId.clear();
+        flyInShipByStableId.clear(); // An untaken fly-in body dies with the round
         deployedHullStableIds = List.of();
         stationBaseShip = null;
         stationBaseStableId = "";
@@ -2804,6 +2826,16 @@ public final class RealEngineDemoRoster {
                     (mintEndNanos - mintStartNanos) / 1_000_000.0d,
                     (engineEndNanos - mintEndNanos) / 1_000_000.0d,
                     (postEndNanos - engineEndNanos) / 1_000_000.0d);
+            if (burnDur >= 1.0f) {
+                // A hull that BURNS in is handed to the binding's fly-in drive watch
+                // (the atRest test below, negated); the serve loop's intern site takes it this same frame.
+                if (flyInShipByStableId.size() >= EngineCombatBinding.FLY_IN_WATCH_CAPACITY) {
+                    java.util.Iterator<String> eldest = flyInShipByStableId.keySet().iterator();
+                    eldest.next();
+                    eldest.remove();
+                }
+                flyInShipByStableId.put(stable, ship);
+            }
             return new WaveDeployResult(stable, chosenCr, moduleStableIds, attachedOfficer,
                     collisionRadiusOrZero(h.shipClass, ship, site), burnDur < 1.0f, //
                     fieldedVariantId); // The id the RAPP row names

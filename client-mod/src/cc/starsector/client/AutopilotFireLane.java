@@ -18,18 +18,20 @@ import com.fs.starfarer.api.combat.WeaponGroupAPI;
  * input capture: {@link #deriveHeld} folds the AI's selected-group fire into the wire's held level,
  * {@link #aiAimPoint} replaces the idle physical cursor with the AI's aim while a ship-AI drives the
  * own hull, and {@link #heldRecency} lets the unwired-own-fire verdict read the derived level at the
- * discharge instant. Plus the ONE per-combat player-facing notice ({@link #noteUnwired}) the P19
- * measurement earned. Render-thread only; fail-soft throughout (a read hiccup = the mouse path, never
+ * discharge instant. Plus the ONE per-combat player-facing notice ({@link #showNotice}) the P19
+ * measurement earned. Render-thread only; fail-soft throughout (a read hiccup = the binding/cursor path, never
  * a thrown frame); B-legal: engine API + the plugin. Own file per the NEW-LANE LAW
  * ({@code deferred-refactors.md}; the plugin sits 28 nb under its size tier).
  */
 final class AutopilotFireLane {
     private final PredictReconcileCombatPlugin plugin;
-    /** Frames the derived level read true with the mouse UP (the AI's fire the wire now carries) — GAP2 fire-meter. */
+    /** Frames the derived level read true with the binding UP (the AI's fire the wire now carries): GAP2 fire-meter. */
     int synthHeldFrames;
     /** The last frame's aim source — the diagnostic dump / a log line, never a decision input. */
     AutopilotFireServeLaw.AimSource lastAimSource = AutopilotFireServeLaw.AimSource.CURSOR;
-    private boolean noticeShown;
+    /** Unwired discharges the server fired no twin for, one per (mount, tick), and the notice latch. */
+    private final AutopilotFireServeLaw.NoTwinTally noTwin =
+            new AutopilotFireServeLaw.NoTwinTally(PredictReconcileCombatPlugin.EVENT_REPLAY_ENABLED);
 
     AutopilotFireLane(PredictReconcileCombatPlugin plugin) {
         this.plugin = plugin;
@@ -58,14 +60,17 @@ final class AutopilotFireLane {
         }
     }
 
-    /** This frame's wire held level: mouse-0 (post-swallow) OR the AI's selected-group fire ({@link AutopilotFireServeLaw#deriveHeld}). */
-    boolean deriveHeld(boolean mouseHeld) {
+    /**
+     * This frame's wire held level: the fire binding's level ({@link FireBindingLaw}, post-swallow) OR the AI's
+     * selected-group fire ({@link AutopilotFireServeLaw#deriveHeld}).
+     */
+    boolean deriveHeld(boolean bindingHeld) {
         boolean aiDriven = plugin.ownAiDriven();
         boolean synth = aiDriven && selectedGroupFiring();
-        if (synth && !mouseHeld) {
+        if (synth && !bindingHeld) {
             synthHeldFrames++;
         }
-        return AutopilotFireServeLaw.deriveHeld(mouseHeld, aiDriven, synth);
+        return AutopilotFireServeLaw.deriveHeld(bindingHeld, aiDriven, synth);
     }
 
     /**
@@ -124,25 +129,45 @@ final class AutopilotFireLane {
     }
 
     /**
-     * The player-facing line: ONE per combat, after
-     * {@link AutopilotFireServeLaw#NOTICE_AFTER_UNWIRED} own discharges the wire never carried
-     * (post-P22 that is a rebound fire key / a source mouse-0 never sees, or a derivation miss the
-     * GAP2 counters still show). Static text — no ids, no player text; the detail stays in the log.
+     * An UNWIRED own discharge the server provably did not
+     * fire ({@link AutopilotFireServeLaw#noTwinProven}: its pairing entry expired client-only, or was
+     * early-retired because the server's own ammo for the mount did not move). Counted once per
+     * (mount, tick); the tally's latch says when the one notice is due.
      */
-    void noteUnwired(int unwiredTotal) {
-        if (!AutopilotFireServeLaw.noticeDue(noticeShown, unwiredTotal)) {
-            return;
+    void noteNoTwin(int mount, long tick) {
+        if (noTwin.noteNoticeDue(mount, tick)) {
+            showNotice(noTwin.count());
         }
-        noticeShown = true;
+    }
+
+    /** No-twin events counted this combat (never negative): the notice's count. */
+    int noTwinEvents() {
+        return noTwin.count();
+    }
+
+    /** Has the one-per-combat notice been shown. */
+    boolean noticeShown() {
+        return noTwin.noticeShown();
+    }
+
+    /**
+     * The player-facing line: ONE per combat, after
+     * {@link AutopilotFireServeLaw#NOTICE_AFTER_UNWIRED} unwired discharge events the server fired no
+     * twin for ({@link #noteNoTwin}: a source the fire binding's level never sees — an unmapped binding such as a
+     * modifier combination, a script). Static text ({@link FireBindingLaw#noticeText}: it names the fix only for an
+     * unmapped binding, the one fire binding the wire cannot carry) — no ids, no player text; the detail stays in the
+     * log.
+     * called only when the tally's latch falls due, so at most once per combat.
+     */
+    private void showNotice(int noTwinEvents) {
         try {
             CombatEngineAPI engine = Global.getCombatEngine();
             CombatUIAPI ui = engine != null ? engine.getCombatUI() : null;
             if (ui != null) {
                 ui.addMessage(0, Color.ORANGE, "AlphaCoreMP: ", Color.LIGHT_GRAY,
-                        "some of your shots are not reaching the server - fire with the mouse button"
-                        + " (a key bound to fire is not carried)");
+                        FireBindingLaw.noticeText(plugin.fireBindingKind));
             }
-            PilotWatchLog.info("predict own-fire notice shown: unwired=" + unwiredTotal
+            PilotWatchLog.info("predict own-fire notice shown: unwired_no_twin=" + noTwinEvents
                     + " synthHeldFrames=" + synthHeldFrames + " aimSource=" + lastAimSource);
         } catch (Throwable ignore) {
             // the notice is presentation; it must never break the capture it rides beside

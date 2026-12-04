@@ -25,6 +25,22 @@ public final class AdhocFoeDrain {
 
     private AdhocFoeDrain() {}
 
+    /** A hull that burns in reports its ROOT wire id (&gt; 0) + stable id: the drive-lock watch's intake. */
+    @FunctionalInterface
+    public interface FlyInSink {
+        void noteFlyInHull(long rootWireId, String stableId);
+    }
+
+    /** {@link #spawnOne} with no fly-in sink (the older shape; the scripted contract row's entry). */
+    public static AdhocFoeSpawner.Entry spawnOne(AdhocFoeSpawner adhocFoes,
+            AdhocFoeSpawner.Entry adhocEntry, NPeerHooks.WaveSpawnHook waveSpawn,
+            ShipNetworkIdRegistry stableIdRegistry, Set<String> growthKnownKeysOrNull,
+            List<RosterAppendFrameCodec.AppendRow> appendRows, float mapHalf, int round,
+            long tick, PickableVariants shipsOrNull) {
+        return spawnOne(adhocFoes, adhocEntry, waveSpawn, stableIdRegistry, growthKnownKeysOrNull,
+                appendRows, mapHalf, round, tick, shipsOrNull, null);
+    }
+
     /**
      * Spawn ONE polled entry unit: the engine spawn (pose-aware, officered when the entry asks and
      * the boot-warmed table has a pick), the wave-hull intern, the RAPP append row into
@@ -42,12 +58,15 @@ public final class AdhocFoeDrain {
      *     hull's name ({@link AdhocFoeSpawner#spawnShipName}: a kept id's typed name, bounded, else
      *     the id) - the engine spawn and the append row carry it; the row's variant field, the
      *     officer key and every log token keep the id. Null = every hull named by its id.
+     * @param flyInSinkOrNull told the ROOT wire id (&gt; 0) + stable id of a hull
+     *     that BURNS in (an un-posed entry; a posed one is at rest and reports nothing), right after
+     *     its intern, inside the fail-soft try. Null = no registration.
      */
     public static AdhocFoeSpawner.Entry spawnOne(AdhocFoeSpawner adhocFoes,
             AdhocFoeSpawner.Entry adhocEntry, NPeerHooks.WaveSpawnHook waveSpawn,
             ShipNetworkIdRegistry stableIdRegistry, Set<String> growthKnownKeysOrNull,
             List<RosterAppendFrameCodec.AppendRow> appendRows, float mapHalf, int round,
-            long tick, PickableVariants shipsOrNull) {
+            long tick, PickableVariants shipsOrNull, FlyInSink flyInSinkOrNull) {
         String adhocVariantId = adhocEntry.variantId();
         AdhocFoeSpawner.Entry adhocExhausted = null;
         // The poll→record discipline allows ONE record per polled unit —
@@ -100,6 +119,9 @@ public final class AdhocFoeDrain {
                             adhocOfficer);
             long adhocWireId = PersistentPilotIntentCombatServer.internWaveHull(
                     stableIdRegistry, growthKnownKeysOrNull, spawned, adhocVariantId);
+            if (flyInSinkOrNull != null && !spawned.atRest() && adhocWireId > 0L) {
+                flyInSinkOrNull.noteFlyInHull(adhocWireId, spawned.stableId()); // The wave site's law
+            }
             // The row names the id the roster FIELDED — the realized mint when
             // a mod hook rolled the hull — the /spawnfoe Aleste arm fork — else
             // the typed id; the captain re-keyed to it. The at-rest bit rides inside.

@@ -97,10 +97,12 @@ final class ListPickerLane {
     private static final long SAVE_DEBOUNCE_NANOS = 750_000_000L;
 
     /** Whether the picker panel owns the keyboard — the voice
-     * PTT relay's "no picker open" gate (render thread only, like the law). */
+     * PTT relay's and the key-level sampler's "no picker open" gate (render thread only, like the law). It answers
+     * {@link ListPickerLaw#holdsKeyboard}, never {@link ListPickerLaw#isOpen}: the non-modal help panel shows
+     * without holding the ship keys, the key levels or push-to-talk. */
     boolean isPanelOpen() {
         ListPickerLaw l = law;
-        return l != null && l.isOpen();
+        return l != null && l.holdsKeyboard();
     }
     private int lawRows;
     private boolean pickerLaneDead;
@@ -236,7 +238,8 @@ final class ListPickerLane {
      * contract verbatim: skip consumed/non-keyboard, read all four values BEFORE any consume,
      * consume on every verdict except PASS. A SELECTED verdict deposits the law's command
      * string on the chat lane's render→net send queue (the unchanged CHTU path). While the
-     * panel is open, engine-POLLED ship verbs are additionally blocked per frame — the
+     * panel holds the keyboard ({@link ListPickerLaw#holdsKeyboard}: OPEN on every kind but the
+     * non-modal help), engine-POLLED ship verbs are additionally blocked per frame — the
      * chat-open key-block generalized to chat-open OR picker-open.
      */
     void feedPickerInput(List<InputEventAPI> events) {
@@ -245,8 +248,8 @@ final class ListPickerLane {
         }
         try {
             // The EDGE frame — the panel may close on this pass's key, and the sampler that latches a
-            // still-held key runs later in advance; blocking on wasOpen too covers that frame.
-            boolean wasOpen = law.isOpen();
+            // still-held key runs later in advance; blocking on wasHeld too covers that frame.
+            boolean wasHeld = law.holdsKeyboard();
             for (InputEventAPI event : events) {
                 if (event.isConsumed() || !event.isKeyboardEvent()) {
                     continue;
@@ -290,7 +293,7 @@ final class ListPickerLane {
                             + " (" + command.length() + " chars)");
                 }
             }
-            if (wasOpen || law.isOpen()) {
+            if (wasHeld || law.holdsKeyboard()) {
                 plugin.blockShipKeyCommandsWhileTyping();
             }
         } catch (Throwable t) {
@@ -707,7 +710,9 @@ final class ListPickerLane {
             header.append("  ").append(hint);
         }
         String filter = law.filterText();
-        if (filter.isEmpty()) {
+        if (law.kind() == ListPickerLaw.KIND_LOCAL_HELP) {
+            header.append("  (up/down: scroll, esc: close)"); // help takes no filter: a typed key steers the ship
+        } else if (filter.isEmpty()) {
             header.append("  (type to filter)");
         } else {
             header.append("  filter: ").append(filter).append('_');

@@ -762,7 +762,8 @@ public final class EngineCombatBinding {
      * {@code observeHull} against the stale baseline and mint a FAKE hulldelta into the
      * audit-dmg-delta seat sum; clearing the hull/armor baselines + the reseed-log tick makes the
      * first post-wrap read the {@code type=reseed prev=null} first seed instead (and releases the
-     * outgoing round's engine bodies from the identity map).
+     * outgoing round's engine bodies from the identity map). It also empties the fly-in travel-drive watch,
+     * which holds the outgoing round's bodies under wire ids that recur.
      */
     public void clearOwnedBodyRound() {
         ownedLastBody.clear();
@@ -775,6 +776,7 @@ public final class EngineCombatBinding {
         rosterHullBaseline.clear();
         rosterArmorBaseline.clear();
         rosterReseedLogTick.clear();
+        pilotCommands.clearFlyInWatch(); // the fly-in drive watch's bodies die with the round; its counters stay
     }
 
     /**
@@ -4852,6 +4854,32 @@ public final class EngineCombatBinding {
         return pilotCommands.driveLockWirePredicateOrNull();
     }
 
+    /** The fly-in travel-drive watch's capacity in hulls (public re-export of the package constant). */
+    public static final int FLY_IN_WATCH_CAPACITY = MountProbeLane.FLY_IN_WATCH_CAPACITY;
+    /** Non-blocking predicate reads a PENDING fly-in id survives (public re-export; arithmetic at the source). */
+    public static final int FLY_IN_PENDING_READS = MountProbeLane.FLY_IN_PENDING_READS;
+
+    /**
+     * Register a mid-match fly-in hull with the travel-drive watch
+     * behind {@link #driveLockWirePredicateOrNull} (body + law in {@link PilotCommandApplier#noteFlyInHull},
+     * then the mount-probe lane). {@code wireId} = the hull's ROOT wire id (> 0); {@code stableId} = its
+     * roster stable id, used only to take the body and never logged. The body is resolved once, at
+     * registration, by {@link #flyInBodyOrNull}. Serve (sim) thread only.
+     */
+    public void noteFlyInHull(long wireId, String stableId) {
+        pilotCommands.noteFlyInHull(wireId, stableId);
+    }
+
+    /** @see PilotCommandApplier#flyInWatchDrops */
+    public int flyInWatchDrops() {
+        return pilotCommands.flyInWatchDrops();
+    }
+
+    /** @see PilotCommandApplier#flyInWatchUnresolved */
+    public int flyInWatchUnresolved() {
+        return pilotCommands.flyInWatchUnresolved();
+    }
+
     /** @see PilotCommandApplier#fireLockReadErrors */
     public int fireLockReadErrors() {
         return pilotCommands.fireLockReadErrors();
@@ -5970,6 +5998,17 @@ public final class EngineCombatBinding {
 
         /** Whether the map is authoritative right now (a roster is deployed with live seats). */
         boolean live();
+
+        /**
+         * The engine body of the mid-match fly-in hull deployed under
+         * {@code stableId} this round, taken from the roster's hand-off (an override consumes its entry), or
+         * null. Called once per registration by {@link EngineCombatBinding#flyInBodyOrNull}, on the serve
+         * thread. The default answers null: a resolver that does not override it registers no fly-in hull,
+         * so the drive-lock bit stays on seat hulls only.
+         */
+        default Object takeFlyInShipOrNull(String stableId) {
+            return null;
+        }
     }
 
     /**
@@ -5981,12 +6020,29 @@ public final class EngineCombatBinding {
      * for every fake binding and the pre-descriptor path. ALL seat-addressed resolve sites route
      * through here (intent/command/useSystem/idle-AI/name/pose/facing); snapshot/walker enumeration
      * lanes stay repository-walk BY DESIGN (they enumerate the world, they don't resolve seats).
+     * Public so the runtime's belt-1 drain can match a confessing engine ship to its seat by identity.
      */
-    Object shipForWireIdOrNull(long shipId) { // pkg-private: PilotCommandApplier
+    public Object shipForWireIdOrNull(long shipId) {
         if (liveShipResolver != null && liveShipResolver.live()) {
             return liveShipResolver.shipForWireIdOrNull(shipId);
         }
         return shipAtRepositoryIdOrNull(shipId);
+    }
+
+    /**
+     * The fly-in travel-drive watch's ONE body resolve, at registration
+     * (the mount-probe lane's {@code noteFlyInHull} calls it first). A wave hull is not a seat: the live seat
+     * map never holds its wire id, so with a LIVE resolver the body comes from
+     * {@link LiveWireShipResolver#takeFlyInShipOrNull} by stable id (a null stable id = a null body) and NEVER
+     * from {@link #shipForWireIdOrNull}'s seat map. No resolver, or not live (every fake binding, the legacy
+     * path) = the repository-position read by wire id.
+     */
+    Object flyInBodyOrNull(long wireId, String stableId) {
+        LiveWireShipResolver resolver = liveShipResolver;
+        if (resolver != null && resolver.live()) {
+            return stableId == null ? null : resolver.takeFlyInShipOrNull(stableId);
+        }
+        return shipAtRepositoryIdOrNull(wireId);
     }
 
     /**

@@ -139,6 +139,34 @@ public final class SyncDefectLawProbe {
         return UnwiredOwnFireLaw.classify(systemSlot, autofireNonSelected, secondsSinceFireHeld, autopilot).name();
     }
 
+    /** The 5-arg discharge-site verdict: a burst {@code tail} files
+     *  {@code WIRED_AUTOFIRE} after the system-slot test and before the held law. */
+    public String ownFireVerdict(boolean systemSlot, boolean autofireNonSelected, boolean tail,
+            float secondsSinceFireHeld, boolean autopilot) {
+        return UnwiredOwnFireLaw.classify(systemSlot, autofireNonSelected, tail, secondsSinceFireHeld, autopilot).name();
+    }
+
+    /** The burst latch expiry armed at a discharge ({@code NaN} = no latch). */
+    public double ownFireBurstLatchArm(double nowSec, float burstRemainingSec, boolean interruptibleBurst,
+            float advanceRate, float frameSec) {
+        return UnwiredOwnFireLaw.armBurstLatch(nowSec, burstRemainingSec, interruptibleBurst, advanceRate, frameSec);
+    }
+
+    /** Is a latch armed at {@code armedSec} live at {@code nowSec}? */
+    public boolean ownFireBurstLatchLive(double nowSec, double armedSec, double expiresSec) {
+        return UnwiredOwnFireLaw.burstLatchLive(nowSec, armedSec, expiresSec);
+    }
+
+    /** Does the latch map drop this entry at {@code nowSec}? */
+    public boolean ownFireBurstLatchExpired(double nowSec, double armedSec, double expiresSec) {
+        return UnwiredOwnFireLaw.burstLatchExpired(nowSec, armedSec, expiresSec);
+    }
+
+    /** Is a discharge a burst tail (live latch armed under autofire-unselected, group no longer so)? */
+    public boolean ownFireBurstTail(boolean latchLive, boolean latchAutofireNonSelected, boolean autofireNonSelectedNow) {
+        return UnwiredOwnFireLaw.burstTail(latchLive, latchAutofireNonSelected, autofireNonSelectedNow);
+    }
+
     /** Is a verdict name one the server's own twin never reproduces? */
     public boolean ownFireUnwired(String verdict) {
         return UnwiredOwnFireLaw.unwired(UnwiredOwnFireLaw.Verdict.valueOf(verdict));
@@ -188,5 +216,49 @@ public final class SyncDefectLawProbe {
     /** Is the one-per-combat player notice due? */
     public boolean ownFireNoticeDue(boolean shown, int unwiredTotal) {
         return AutopilotFireServeLaw.noticeDue(shown, unwiredTotal);
+    }
+
+    /**
+     * Does a pending own discharge's queue exit
+     * ({@code PAIRED|EXPIRED_CLIENT_ONLY|EARLY_RETIRE_AMMO|EXPIRED_WALL_AGE|REFUSED_AT_CAP}; null = none) prove the
+     * server fired no twin?
+     * {@code siblingPaired} = a same-(mount, tick) sibling of it paired.
+     */
+    public boolean ownFireNoTwinProven(boolean unwired, boolean siblingPaired, String exit) {
+        return AutopilotFireServeLaw.noTwinProven(unwired, siblingPaired,
+                exit == null ? null : AutopilotFireServeLaw.PendingExit.valueOf(exit));
+    }
+
+    /** -- the saturating {@code a - b} the pending own-discharge tick walks use. */
+    public long ownFireSaturatingDelta(long a, long b) {
+        return AutopilotFireServeLaw.saturatingDelta(a, b);
+    }
+
+    /** -- is a local pending entry stamped at {@code sinceMillis} past the wall-age bound? */
+    public boolean ownFireHeldPastAge(long nowMillis, long sinceMillis, long maxMillis) {
+        return AutopilotFireServeLaw.heldPastAge(nowMillis, sinceMillis, maxMillis);
+    }
+
+    /** Is (tickA, mountA) the same own discharge as (tickB, mountB)? */
+    public boolean ownFireSameDischarge(long tickA, int mountA, long tickB, int mountB) {
+        return AutopilotFireServeLaw.sameDischarge(tickA, mountA, tickB, mountB);
+    }
+
+    /**
+     * Feed ONE fresh per-combat no-twin tally the proven events ({@code mounts[i]}, {@code ticks[i]})
+     * in order. Slot i = 0 not counted, 1 counted, 2 counted and the notice fell due on it; the last slot = the
+     * final count.
+     */
+    public int[] ownFireNoTwinFeed(boolean eventReplay, int[] mounts, long[] ticks) {
+        AutopilotFireServeLaw.NoTwinTally tally = new AutopilotFireServeLaw.NoTwinTally(eventReplay);
+        int n = Math.min(mounts.length, ticks.length);
+        int[] out = new int[n + 1];
+        for (int i = 0; i < n; i++) {
+            int before = tally.count();
+            boolean due = tally.noteNoticeDue(mounts[i], ticks[i]);
+            out[i] = due ? 2 : (tally.count() != before ? 1 : 0);
+        }
+        out[n] = tally.count();
+        return out;
     }
 }

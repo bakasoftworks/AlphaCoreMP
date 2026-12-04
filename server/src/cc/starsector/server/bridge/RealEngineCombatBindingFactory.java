@@ -670,6 +670,12 @@ public final class RealEngineCombatBindingFactory {
                         public boolean live() {
                             return RealEngineDemoRoster.liveShipMapActive();
                         }
+
+                        @Override
+                        public Object takeFlyInShipOrNull(String stableId) {
+                            // The fly-in drive watch's body = the roster's hand-off
+                            return RealEngineDemoRoster.takeFlyInShipOrNull(stableId);
+                        }
                     })
                     .build();
             binding = built;

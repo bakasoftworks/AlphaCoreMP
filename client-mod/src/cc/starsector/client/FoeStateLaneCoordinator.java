@@ -336,6 +336,11 @@ final class FoeStateLaneCoordinator {
                     plugin.respawnRemote(re);
                     continue;
                 }
+                if (re.driveEdge != FlyinBurnLaw.ReplicaDriveEdge.UNWATCHED) {
+                    // A live replica falling-edge watch (one int test a bound row when unwatched;
+                    // a watched row = the handler's two pose reads + two pure calls a frame, its javadoc)
+                    plugin.remoteFlyin.replicaDriveEdge(re, pose, freshSnapshot, snapshot.simTick());
+                }
                 plugin.godMirror.maintain(re.ship, pose); // The wire bit alone gates
                 plugin.remotePilotMark.maintain(re.ship, pose); // The pose's pilot pair alone gates
                 if (!re.stationModule) {
