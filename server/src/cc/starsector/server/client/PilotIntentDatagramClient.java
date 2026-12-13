@@ -1791,7 +1791,11 @@ public final class PilotIntentDatagramClient {
                 // put on the wire is a family member by law (ReservedCtrlGoldenContract pins the
                 // list), so the synthetic seat now survives whatever a real match emits. A magic
                 // OUTSIDE the family still dies loudly below — unknown stays unknown.
-                cc.starsector.server.runtime.DownFrameFamily.demux(payload, java.util.Map.of());
+                // A PSTB riding behind the leading kind is read at the
+                // live width, never through the recorded reader's narrow-block lift, so a narrow block here
+                // fails the seat on the corrupt path exactly as it does as the leading frame.
+                cc.starsector.server.runtime.DownFrameFamily.demux(payload, java.util.Map.of(
+                        PostureFrameCodec.BLOCK_MAGIC, (frameMagic, frameIn) -> PostureFrameCodec.readBlock(frameIn)));
                 familyTolerated.merge(magic, 1L, Long::sum);
             } else {
                 sessionFailure = new IOException("pilot datagram client CTRL bad magic: 0x"

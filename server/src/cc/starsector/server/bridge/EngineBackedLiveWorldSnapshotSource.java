@@ -26,6 +26,7 @@ import cc.starsector.server.protocol.ShipManeuverCommandSnapshot;
 import cc.starsector.server.protocol.ShipPhaseCloakStateSnapshot;
 import cc.starsector.server.protocol.ShipSystemStateSnapshot;
 import cc.starsector.server.protocol.ShipWeaponMountSnapshot;
+import cc.starsector.server.runtime.AdoptServeRegistry;
 import cc.starsector.server.runtime.ArmorCellBook;
 import cc.starsector.server.runtime.ContentIdRegistry;
 import cc.starsector.server.runtime.LiveWorldSnapshotSource;
@@ -44,6 +45,7 @@ import java.util.Set;
 import java.util.TreeSet;
 import java.util.function.BooleanSupplier;
 import java.util.function.LongConsumer;
+import java.util.function.LongFunction;
 import java.util.function.LongPredicate;
 import java.util.function.Supplier;
 
@@ -308,6 +310,9 @@ public final class EngineBackedLiveWorldSnapshotSource implements LiveWorldSnaps
             boolean matchOverArming) {
         this.step = Objects.requireNonNull(step, "step");
         this.binding = Objects.requireNonNull(binding, "binding");
+        // The seat track fill's two constants, set here so no capture allocates or links for the fill.
+        this.seatTrackWireIds = seatWireIdsOf(this.binding.ownedShipIds);
+        this.seatTrackShipOfSeat = this.binding::shipForWireIdOrNull;
         if (expectedFrames < 1) {
             throw new IllegalArgumentException("expectedFrames must be >= 1; got " + expectedFrames);
         }
@@ -954,7 +959,8 @@ public final class EngineBackedLiveWorldSnapshotSource implements LiveWorldSnaps
      * wire-width sampling entry point: same views, same folds, same fail-closed
      * checks, same snapshot bytes as a published tick. Increments the internal
      * {@code simTick} per capture (the snapshot's tick counts captures, not engine
-     * frames, when driven externally).
+     * frames, when driven externally). Each capture also hands its seat hulls' centres
+     * to the hop track under that tick ({@link #recordSeatTrack}).
      */
     public AuthoritativeWorldSnapshot captureCurrentTick() throws IOException {
         List<ShipMotionView> motions = binding.shipMotionsOrNull();
@@ -1016,8 +1022,103 @@ public final class EngineBackedLiveWorldSnapshotSource implements LiveWorldSnaps
             probeFluxReadInstant(snapshot, built.entityIdByPositionShipId(),
                     fluxAfterFold, fluxAfterFoldNanos);
         }
+        recordSeatTrack(snapshot);
         simTick++;
         return snapshot;
+    }
+
+    // The seat track fill's state: the binding's owned seat ids (a final set, copied once) and
+    // the seat-to-ship resolver, both fixed at construction.
+    private final long[] seatTrackWireIds;
+    private final LongFunction<Object> seatTrackShipOfSeat;
+    private long seatTrackFillFaults;
+
+    /**
+     * Hand each seat hull's centre in this capture to the
+     * hop track, one row a seat a capture, under the snapshot's own tick: the centre AFTER that
+     * tick's step, in the tick count the serve stamps its fire dispatch and its declaration
+     * arrivals with. The centres are the capture's own motion read, already in the snapshot, so
+     * no engine location read is added. The seats are the binding's owned ids, staged or not;
+     * a capture allocates nothing for the fill. A throw is counted in
+     * {@link #seatTrackFillFaults()} and ends here: the fill never fails a capture.
+     */
+    private void recordSeatTrack(AuthoritativeWorldSnapshot snapshot) {
+        try {
+            fillSeatTrack(snapshot.simTick(), snapshot.entities(), seatTrackWireIds, seatTrackShipOfSeat);
+        } catch (RuntimeException e) {
+            seatTrackFillFaults++;
+        }
+    }
+
+    /** The owned seat wire ids as an array, in the set's order. */
+    private static long[] seatWireIdsOf(Set<Long> owned) {
+        long[] seats = new long[owned.size()];
+        int n = 0;
+        for (long id : owned) {
+            seats[n++] = id;
+        }
+        return seats;
+    }
+
+    /** Captures whose seat track fill threw: that capture wrote no further row and was not otherwise affected. */
+    public long seatTrackFillFaults() {
+        return seatTrackFillFaults;
+    }
+
+    /**
+     * The fill itself, free of the binding so a game-free
+     * caller can drive it. For each seat id, find its entity in the list and hand that centre to
+     * {@link AdoptServeRegistry#recordSeatPose} under the ship {@code shipOfSeat} resolves, the
+     * identity the hop gate later compares with the firing ship. A seat hull's entity id is its
+     * seat wire id: the stable-id mode reserves each seat's entity id at its wire id, and the
+     * position mode keys both on the repository id. A seat id at or below 0, or one with no
+     * entity (no live hull), hands nothing. A seat whose ship resolves to null is still handed
+     * over, so the registry counts the refusal. Allocates nothing; no argument may be null.
+     *
+     * @param tick the serve tick the centres belong to (signed)
+     * @param entities a snapshot's ship entities, ascending by unique {@code entityId} (above 0)
+     * @param seatWireIds the seat wire ids to fill (a hull holder's is above 0)
+     * @param shipOfSeat seat wire id to its engine ship, or null when none is live
+     * @return the centres handed over with a ship and a finite position; the registry can still
+     *     refuse one, and counts it
+     */
+    public static int fillSeatTrack(long tick, List<AuthoritativeEntitySnapshot> entities, long[] seatWireIds,
+            LongFunction<Object> shipOfSeat) {
+        int handed = 0;
+        for (int i = 0; i < seatWireIds.length; i++) {
+            long seat = seatWireIds[i];
+            int at = seat <= 0L ? -1 : indexOfEntity(entities, seat);
+            if (at < 0) {
+                continue;
+            }
+            AuthoritativeEntitySnapshot entity = entities.get(at);
+            Object ship = shipOfSeat.apply(seat);
+            float x = entity.locX();
+            float y = entity.locY();
+            AdoptServeRegistry.recordSeatPose(seat, ship, tick, x, y);
+            if (ship != null && Float.isFinite(x) && Float.isFinite(y)) {
+                handed++;
+            }
+        }
+        return handed;
+    }
+
+    /** Binary search of an ascending-unique {@code entityId} list; -1 = absent. Allocates nothing. */
+    private static int indexOfEntity(List<AuthoritativeEntitySnapshot> entities, long entityId) {
+        int lo = 0;
+        int hi = entities.size() - 1;
+        while (lo <= hi) {
+            int mid = (lo + hi) >>> 1;
+            long id = entities.get(mid).entityId();
+            if (id < entityId) {
+                lo = mid + 1;
+            } else if (id > entityId) {
+                hi = mid - 1;
+            } else {
+                return mid;
+            }
+        }
+        return -1;
     }
 
     /**

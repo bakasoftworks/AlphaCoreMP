@@ -17,8 +17,8 @@ import com.fs.starfarer.combat.entities.Missile;
 import com.fs.starfarer.combat.entities.MovingRay;
 import com.fs.starfarer.combat.entities.PlasmaShot;
 import com.fs.starfarer.combat.entities.Ship;
-import com.fs.starfarer.loading.specs.return_;
-import com.fs.starfarer.loading.specs.dosuper;
+import com.fs.starfarer.loading.specs.D;
+import com.fs.starfarer.loading.specs.d;
 import com.fs.starfarer.renderers.damage.DebrisParticleSystem;
 import org.json.JSONObject;
 import org.lwjgl.util.vector.Vector2f;
@@ -161,8 +161,8 @@ final class MissileSplitLane {
             // Except the engine weapon class, whose name was a Java keyword
             // on 0.98.5a-RC4: it alone loads by name through EngineNames.cls, like the damage class below.
             Class<?> engineWeapon = Class.forName(EngineNames.cls("com.fs.starfarer.combat.systems.Q"));
-            factory = lookup.findStatic(com.fs.starfarer.loading.specs.a.class,
-                    EngineNames.member("com.fs.starfarer.loading.specs.a", "o00000",
+            factory = lookup.findStatic(com.fs.starfarer.loading.specs.ifsuper.class,
+                    EngineNames.member("com.fs.starfarer.loading.specs.ifsuper", "super",
                             "(Lcom/fs/starfarer/combat/entities/Ship;Lcom/fs/starfarer/combat/systems/Q;"
                                     + "Ljava/lang/Object;Lorg/lwjgl/util/vector/Vector2f;F"
                                     + "Lorg/lwjgl/util/vector/Vector2f;)Ljava/lang/Object;"),
@@ -178,10 +178,10 @@ final class MissileSplitLane {
             // not cosmetics. Placed AFTER the factory try: the ordering law above still holds
             // (the pixel-minting piece resolves FIRST and ALONE). On 0.98.5a-RC4 the type was reachable
             // only by string — `com.fs.starfarer.combat.E` was a class AND a package there.
-            Class<?> dmg = Class.forName(EngineNames.cls("com.fs.starfarer.combat.o0OO.F"));
+            Class<?> dmg = Class.forName(EngineNames.cls("com.fs.starfarer.combat.E.F"));
             dmgCtor = lookup.findConstructor(dmg, java.lang.invoke.MethodType.methodType(
                     void.class, float.class, boolean.class, DamageType.class));
-            setDamage = lookup.findVirtual(return_.class, "setDamage",
+            setDamage = lookup.findVirtual(D.class, "setDamage",
                     java.lang.invoke.MethodType.methodType(void.class, dmg));
         } catch (Throwable t) {
             // All-or-nothing: the call site needs BOTH, and half a pair is a null-deref waiting.
@@ -204,14 +204,14 @@ final class MissileSplitLane {
             // The smoke spec's JSON factory was named with a Java keyword on
             // 0.98.5a-RC4, so it is a handle too, its name keyed through EngineNames like the factory above. It
             // resolves FIRST in this try, so a resolved smoke burst always has its spec parser.
-            smokeSpecParse = lookup.findStatic(dosuper.class,
-                    EngineNames.member("com.fs.starfarer.loading.specs.dosuper", "super",
-                            "(Lorg/json/JSONObject;)Lcom/fs/starfarer/loading/specs/dosuper;"),
-                    java.lang.invoke.MethodType.methodType(dosuper.class, JSONObject.class));
+            smokeSpecParse = lookup.findStatic(d.class,
+                    EngineNames.member("com.fs.starfarer.loading.specs.d", "o00000",
+                            "(Lorg/json/JSONObject;)Lcom/fs/starfarer/loading/specs/d;"),
+                    java.lang.invoke.MethodType.methodType(d.class, JSONObject.class));
             Class<?> fxHolder = Class.forName(
-                    EngineNames.cls("com.fs.starfarer.combat.entities.ship.A.E"));
+                    EngineNames.cls("com.fs.starfarer.combat.entities.ship.oOOO.o0OO"));
             smoke = lookup.findStatic(fxHolder, "o00000", java.lang.invoke.MethodType.methodType(
-                    void.class, dosuper.class, Vector2f.class, float.class, Vector2f.class));
+                    void.class, d.class, Vector2f.class, float.class, Vector2f.class));
         } catch (Throwable t) {
             failures.append("[SMOKE_BURST] ").append(t).append(' ');
         }
@@ -480,7 +480,7 @@ final class MissileSplitLane {
             Vector2f smokeVel = explode ? new Vector2f() : vel; //
             if (SMOKE_BURST != null) {
                 try {
-                    dosuper smokeSpec = (dosuper) SMOKE_SPEC_PARSE.invoke(params.getJSONObject("smokeSpec"));
+                    d smokeSpec = (d) SMOKE_SPEC_PARSE.invoke(params.getJSONObject("smokeSpec"));
                     SMOKE_BURST.invoke(smokeSpec, fxLoc, fxFacing, smokeVel);
                 } catch (Throwable ignore) {
                     // fail-soft: skip smoke, keep sound+debris
@@ -604,10 +604,10 @@ final class MissileSplitLane {
             // Every arm of this gate now NAMES itself. Before, four distinct declines AND a
             // swallowed clone throw all arrived at the same untokened `child == null`, which is
             // how an earlier read came to attribute the failure to a method that cannot return null.
-            return_ vanillaChildSpec = null;
+            D vanillaChildSpec = null;
             String gate = null;
             boolean cloneThrew = false;
-            if (!(childSpec instanceof return_)) {
+            if (!(childSpec instanceof D)) {
                 gate = "spec_not_F:" + childSpec.getClass().getName();
             } else if (SPLIT_FACTORY == null) {
                 gate = "factory_unresolved";
@@ -627,7 +627,7 @@ final class MissileSplitLane {
                 // (predict_missile_split_clone_threw) is unchanged; graders join on it.
                 String prep = "clone";
                 try {
-                    vanillaChildSpec = ((return_) childSpec).clone();
+                    vanillaChildSpec = ((D) childSpec).clone();
                     prep = "range";
                     vanillaChildSpec.setMaxRange(projectileRange);
                     prep = "damage";
@@ -663,7 +663,7 @@ final class MissileSplitLane {
                 String factoryFail = null;
                 String fallbackFail = null;
                 splitAttempts++; // SHOTS, not events (an earlier count conflated the two units)
-                if (childSpec instanceof return_) {
+                if (childSpec instanceof D) {
                     // Vanilla passes the RAW parent velocity — the direction
                     // spread rides the factory's moveSpeed·dir(ang) add.
                     childVel = new Vector2f(vel);

@@ -1,6 +1,7 @@
 package cc.starsector.client;
 
 import cc.starsector.client.net.ClientGameplayEdgeEvent;
+import cc.starsector.client.net.WireWorldLaw;
 import com.fs.starfarer.api.combat.DamagingProjectileAPI;
 import com.fs.starfarer.api.combat.MissileAPI;
 import com.fs.starfarer.api.combat.ShipAPI;
@@ -71,6 +72,8 @@ final class AimRebaseLane {
     // preserved-local magnitude (the m2 twin of the replica speed override) + the max-|Δ| meter
     // (|wire |v0| − local muzzle speed| — the own-side speed-estimate error, measured).
     int dischargeSpeedRebased;           // predict_event_rebase_own_discharge_speed_rebase_applied
+    // FLOWN ray bodies whose velocity write was skipped (rebaseFlightVelocity).
+    int dischargeSpeedRebaseRaySkipped;  // predict_event_rebase_own_discharge_speed_rebase_ray_skipped
     float dischargeSpeedRebaseMaxAbsUps; // predict_event_rebase_own_discharge_speed_rebase_max_abs_ups
     // Applied rebases on a MISSILE — the
     // live velocity was ROTATED by the birth-line Δ with |v| kept; the wire birth speed was NOT
@@ -386,6 +389,26 @@ final class AimRebaseLane {
     // rebase snaps a live bolt onto the wrong shot's bearing mid-flight.
     int dischargeCrossshotSuspect;   // ..._aim_rebase_crossshot_suspect
 
+    // The rebase's TRANSLATION half ({@link #shiftOntoMuzzleLine}): every
+    // APPLIED rebase lands in exactly one of the four counts (shifted + the three skips == applied; graded by
+    // watch-verdict.ps1).
+    int dischargeMuzzleShifted;          // predict_event_rebase_own_discharge_muzzle_shifted
+    int dischargeMuzzleShiftSkipAbsent;  // ..._muzzle_shift_skip_absent: no usable wire muzzle (legacy / NaN / implausible pair)
+    int dischargeMuzzleShiftSkipDrift;   // ..._muzzle_shift_skip_drift: refused by the drift bound (or an unreadable body)
+    int dischargeMuzzleShiftSkipMissile; // ..._muzzle_shift_skip_missile: a missile body keeps the rotation only
+    double dischargeMuzzleShiftSumSu;    // ..._muzzle_shift_sum_su (sum / shifted = the mean sideways move)
+    float dischargeMuzzleShiftMaxSu;     // ..._muzzle_shift_max_su
+    // How many of the moves a player could SEE. The barrel phase is
+    // a few su, but a strafing hull adds its sideways travel over the fire-tick gap (MODELLED at about 27 su on a
+    // frigate, more under a mobility system), and the bolt then hops in flight or appears off its barrel. A METER
+    // ONLY: a cap on the move would leave the bolt off the server's line (it hides the gap, it does not close it).
+    int dischargeMuzzleShiftOver10Su;    // ..._muzzle_shift_gt10_su
+    int dischargeMuzzleShiftOver30Su;    // ..._muzzle_shift_gt30_su
+    /** The two sizes (su) above which a sideways move is counted apart: a hop a player can see, and about one
+     *  strafing frigate's sideways travel over the fire-tick gap. Meter thresholds; no behaviour reads them. */
+    static final float MUZZLE_SHIFT_SEEN_SU = 10f;
+    static final float MUZZLE_SHIFT_HOP_SU = 30f;
+
     /**
      * The aim the own-discharge rebase should fly: the v2 wire-carried TRUE
      * initial flight bearing (the server's engine-faithful {@code shooterVel + projSpeed·û(ray)}
@@ -410,7 +433,8 @@ final class AimRebaseLane {
      * with the raw ray as the legacy/unbound fallback): rotate the flown offset
      * about the first-sighting anchor by Δ = (wire aim − the local BIRTH velocity heading, captured
      * at sighting; the live heading only when that is NaN) and fix the
-     * velocity via {@link #rebaseVelocity}: a non-missile gets exactly the wire aim (speed = the v6
+     * velocity via {@link #rebaseFlightVelocity}: a ray body takes no velocity write (its extender rewrites that
+     * vector on every advance); any other non-missile gets exactly the wire aim (speed = the v6
      * wire {@code |v0|} when usable — the full server vector — else the
      * preserved-local muzzle speed, the pre-v6 behavior); a MISSILE keeps its live |v| and has its
      * live velocity ROTATED by Δ — both sides of Δ are birth quantities, so thrust physics since
@@ -446,10 +470,15 @@ final class AimRebaseLane {
      * capped naming row, {@link #noteBirthHeadingLiveFallback}); a MissileAPI body on the
      * nospread branch folds into the _nospread_missile maxes + strict class 'm', never the
      * graded _nospread maxes / strict ns. The rebase mutation itself is unchanged.
+     *
+     * <p>The sideways move: {@code wireMuzzleX}/{@code wireMuzzleY} = the paired event's wire
+     * muzzle, NaN when it may not steer a body ({@link #wireMuzzleXOrNaN}). After the rotation an applied
+     * non-missile rebase is also moved sideways onto the server bolt's line ({@link #shiftOntoMuzzleLine}).
      */
     void rebaseOwnProjectile(DamagingProjectileAPI proj, float anchorX, float anchorY,
             float authAimDeg, float localBirthHeadingDeg, float wireBirthSpeedUps, long tick,
-            long pairDtick, int mount, long spawnTick, boolean afAtFire) {
+            long pairDtick, int mount, long spawnTick, boolean afAtFire,
+            float wireMuzzleX, float wireMuzzleY) {
         try {
             if (!Float.isFinite(authAimDeg)) {
                 dischargeAimRebaseSkipUnbound++;
@@ -533,16 +562,19 @@ final class AimRebaseLane {
             }
             // (z): a ray-birth rebase makes NO velocity write — the vector is the extender's own
             // (0,0), and the engine rewrites it from the two ends on its first advance.
+            // A FLOWN ray body makes none either: the extender
+            // rewrites that vector on EVERY advance, so a write there never lands (rebaseFlightVelocity).
             //
             // A ray's two ends turn by the DIRECTION delta that lands its
             // flown bearing on the wire's (the engine composes dir·speed + the ship velocity it copied
             // at spawn, so turning the ends by the bearing delta under-turns the bearing by the ship's
             // share — rayDirectionDeltaDeg), and a ray still at birth pivots on its TAIL = the muzzle
             // (the anchor is the sighting head: pivoting there swung the muzzle end by width/2·Δ).
-            // Computed BEFORE the velocity write below: rebaseVelocity rotates `vel` in place, and the
-            // flown ray's u is read back from the vector the engine composed.
+            // The flown ray's u is read back from the vector the engine composed (a ray body takes no
+            // velocity write below).
             float rotDeg = deltaDeg;
-            if (rayBirth || isRaySpawnBody(proj)) {
+            boolean rayBody = rayBirth || isRaySpawnBody(proj);
+            if (rayBody) {
                 float dirDeg = rayDirectionDeltaDeg(proj, vel, authAimDeg);
                 if (Float.isFinite(dirDeg)) {
                     rotDeg = dirDeg;
@@ -560,9 +592,11 @@ final class AimRebaseLane {
             }
             if (!rayBirth) {
                 float localSpeed = (float) Math.hypot(vel.x, vel.y);
-                int velOutcome = rebaseVelocity(vel, authAimDeg, deltaDeg,
+                int velOutcome = rebaseFlightVelocity(rayBody, vel, authAimDeg, deltaDeg,
                         proj instanceof MissileAPI, wireBirthSpeedUps);
-                if (velOutcome == REBASE_VEL_MISSILE_ROTATED) {
+                if (velOutcome == REBASE_VEL_RAY_SKIPPED) {
+                    dischargeSpeedRebaseRaySkipped++;
+                } else if (velOutcome == REBASE_VEL_MISSILE_ROTATED) {
                     dischargeSpeedRebaseSkippedAgedMissile++;
                 } else if (velOutcome == REBASE_VEL_WIRE_SPEED) {
                     dischargeSpeedRebased++;
@@ -575,6 +609,10 @@ final class AimRebaseLane {
             // A ray body moves BOTH ends — see rebaseBodyLocation; the ray
             // rotation + anchor = the direction-delta block above.
             rebaseBodyLocation(proj, anchorX, anchorY, rotDeg);
+            // The translation half, AFTER the rotation (it reads the rotated body). It counts its bucket as its
+            // LAST act and the applied count follows at once, so a throw inside it lands in SKIP-threw with
+            // neither counted: shifted + the three skips == applied holds.
+            shiftOwnBodyOntoMuzzleLine(proj, authAimDeg, wireMuzzleX, wireMuzzleY, tick);
             // NO setFacing — native (fired-ray) pointing stands; see the method javadoc.
             dischargeAimRebased++;
             if (rayBirth) {
@@ -725,6 +763,113 @@ final class AimRebaseLane {
     }
 
     /**
+     * The rebase's TRANSLATION half. WHY: the rotation lands the
+     * own bolt on the wire BEARING but pivots about the client's own sighting anchor, so the bolt kept flying a
+     * line PARALLEL to the server's, offset by what the two muzzles differ by (an alternating-barrel weapon's
+     * barrel phase, about 4 su on a vulcan, plus the two simulations' hull-pose difference at the fire tick).
+     * On the edge of a fighter that offset decided hit against miss on one side only: 17 of 161 one-sided
+     * vulcan hits in the offline re-score (MODELLED).
+     *
+     * <p>This moves the body SIDEWAYS, perpendicular to the wire bearing, until its travel line passes through
+     * the wire muzzle. The wire muzzle is the server bolt's {@code getLocation()} at its fresh-spawn scan (a
+     * ray's HEAD: server {@code FreshSpawnScan}), so the reference on this side is {@code head} =
+     * {@code getLocation()} too, for every class. The ALONG-line component is deliberately untouched: pulling
+     * a bolt back along its ray delays the hit the player sees, pushing it forward would hide the
+     * timing gap. A ray's tail moves by the same vector (a rigid shift: the b1 two-end law of
+     * {@link #rotateBodyAbout}).
+     *
+     * <p>Returns the distance moved in su (0 = already on the line), or NaN when NOTHING moved: a null head,
+     * a non-finite bearing or muzzle, or a muzzle farther from the body than
+     * {@link WireWorldLaw#MAX_MUZZLE_DRIFT_SU} ({@link WireWorldLaw#muzzleDriftOk}: the host chooses the muzzle;
+     * the same PLACE bound, refused and never clamped, as a presented shot's spawn point, so the sideways
+     * move is at most that bound). Pure.
+     */
+    static float shiftOntoMuzzleLine(Vector2f head, Vector2f tailOrNull, float bearingDeg,
+            float muzzleX, float muzzleY) {
+        if (head == null || !Float.isFinite(bearingDeg)
+                || !WireWorldLaw.muzzleDriftOk(head.x, head.y, muzzleX, muzzleY)) {
+            return Float.NaN;
+        }
+        double rad = Math.toRadians(bearingDeg);
+        double ux = Math.cos(rad);
+        double uy = Math.sin(rad);
+        double dx = (double) muzzleX - head.x;
+        double dy = (double) muzzleY - head.y;
+        double along = dx * ux + dy * uy;
+        float px = (float) (dx - along * ux);
+        float py = (float) (dy - along * uy);
+        head.set(head.x + px, head.y + py);
+        if (tailOrNull != null && tailOrNull != head) {
+            tailOrNull.set(tailOrNull.x + px, tailOrNull.y + py);
+        }
+        return (float) Math.hypot(px, py);
+    }
+
+    /**
+     * The sideways move's body seam, the twin of {@link #rebaseBodyLocation} ("tail iff ray"): the ONE call
+     * {@link #rebaseOwnProjectile} and {@code AimRebaseVectorSmoke} V11 both make. NaN = nothing moved.
+     */
+    static float shiftBodyOntoMuzzleLine(DamagingProjectileAPI proj, float bearingDeg,
+            float muzzleX, float muzzleY) {
+        return shiftOntoMuzzleLine(proj.getLocation(), isRaySpawnBody(proj) ? proj.getTailEnd() : null,
+                bearingDeg, muzzleX, muzzleY);
+    }
+
+    /** The paired event's wire muzzle X when the pair may steer a body ({@code muzzleUsable}), else NaN. */
+    static float wireMuzzleXOrNaN(ClientGameplayEdgeEvent event) {
+        return event != null && event.muzzleUsable() ? event.muzzleX() : Float.NaN;
+    }
+
+    /** The paired event's wire muzzle Y when the pair may steer a body ({@code muzzleUsable}), else NaN. */
+    static float wireMuzzleYOrNaN(ClientGameplayEdgeEvent event) {
+        return event != null && event.muzzleUsable() ? event.muzzleY() : Float.NaN;
+    }
+
+    /**
+     * The sideways move at the rebase site: classifies one APPLIED rebase into its four counts and moves the body.
+     * A MissileAPI body keeps the rotation only (it burns along its FACING, so its path is no straight line
+     * through the muzzle, and a tube-to-tube move of a slow missile is a visible pop: unmeasured, not built).
+     * The capped rows build their text only while their kind has room (no string per bolt).
+     * Each branch counts as its LAST act, after its row: a throw from the row leaves the pair uncounted here and
+     * the caller's catch files it under SKIP-threw, so the four counts never outrun the applied count.
+     *A move above {@link #MUZZLE_SHIFT_SEEN_SU} has its own row
+     * kind, so the small barrel-phase moves cannot spend the visible ones' 40 rows.
+     */
+    private void shiftOwnBodyOntoMuzzleLine(DamagingProjectileAPI proj, float authAimDeg,
+            float wireMuzzleX, float wireMuzzleY, long tick) {
+        if (proj instanceof MissileAPI) {
+            dischargeMuzzleShiftSkipMissile++;
+            return;
+        }
+        if (!Float.isFinite(wireMuzzleX) || !Float.isFinite(wireMuzzleY)) {
+            dischargeMuzzleShiftSkipAbsent++;
+            return;
+        }
+        float movedSu = shiftBodyOntoMuzzleLine(proj, authAimDeg, wireMuzzleX, wireMuzzleY);
+        if (Float.isNaN(movedSu)) {
+            logAimRebase("muzzle-shift-refused", tick, authAimDeg, Float.NaN);
+            dischargeMuzzleShiftSkipDrift++;
+            return;
+        }
+        boolean seen = movedSu > MUZZLE_SHIFT_SEEN_SU;
+        String kind = seen ? "muzzle-shift-big" : "muzzle-shift";
+        if (aimRebaseLogOpen(kind)) {
+            logAimRebase(kind + ":su=" + movedSu, tick, authAimDeg, Float.NaN);
+        }
+        dischargeMuzzleShifted++;
+        dischargeMuzzleShiftSumSu += movedSu;
+        if (movedSu > dischargeMuzzleShiftMaxSu) {
+            dischargeMuzzleShiftMaxSu = movedSu;
+        }
+        if (seen) {
+            dischargeMuzzleShiftOver10Su++;
+            if (movedSu > MUZZLE_SHIFT_HOP_SU) {
+                dischargeMuzzleShiftOver30Su++;
+            }
+        }
+    }
+
+    /**
      * The birth heading, in the WIRE's frame, of a ray body the engine
      * has not advanced yet. WHY: a MovingRay's {@code getVelocity()} is its extender's velocity
      * vector, (0,0) until the first advance, so an own ray paired AT sighting — the wire birth
@@ -820,6 +965,23 @@ final class AimRebaseLane {
     static final int REBASE_VEL_WIRE_SPEED = 1;
     /** {@link #rebaseVelocity} outcome: non-missile — heading = auth, local |v| kept (wire NaN/implausible). */
     static final int REBASE_VEL_LOCAL_SPEED = 2;
+    /** {@link #rebaseFlightVelocity} outcome: a ray body — no velocity write (the vector is its extender's own). */
+    static final int REBASE_VEL_RAY_SKIPPED = 3;
+
+    /**
+     * The velocity half of a FLOWN body's rebase: a ray body
+     * ({@code rayBody}) takes no write and reads {@link #REBASE_VEL_RAY_SKIPPED}; any other body goes through
+     * {@link #rebaseVelocity} as before. WHY: a ray's velocity getter hands back its extender's own vector, which
+     * the engine recomposes from the ray's two ends on every advance, so a write there never lands and a speed
+     * rebase counted on it would count a no-op. The ray's turn is its two ends' ({@link #rebaseBodyLocation}).
+     */
+    static int rebaseFlightVelocity(boolean rayBody, Vector2f vel, float authAimDeg, float deltaDeg, boolean missile,
+            float wireBirthSpeedUps) {
+        if (rayBody) {
+            return REBASE_VEL_RAY_SKIPPED;
+        }
+        return rebaseVelocity(vel, authAimDeg, deltaDeg, missile, wireBirthSpeedUps);
+    }
 
     /** Shortest signed arc {@code a − b} in (−180, 180]
      *  deg, the fold the rebase always used (lifted pure so {@code AimRebaseVectorSmoke} pins the
@@ -932,6 +1094,12 @@ final class AimRebaseLane {
         }
     }
 
+    /** True while {@code kind}'s capped line still has room, so a caller can skip building its text. */
+    private boolean aimRebaseLogOpen(String kind) {
+        Integer n = aimRebaseKindLogLines.get(kind);
+        return n == null || n.intValue() < DISCHARGE_MISS_LOG_MAX;
+    }
+
     /** The capped per-rebase line (counters keep counting past the cap; cap is
      * per outcome kind). */
     void logAimRebase(String what, long tick, float authAimDeg, float deltaDeg) {
@@ -939,7 +1107,8 @@ final class AimRebaseLane {
         // ':' discriminator) — the old single shared cap let 'applied' exhaust all 40 slots
         // before one SKIP-zero-vel line landed (269 skips, zero samples). Kind
         // cardinality is bounded by the caller (applied/SKIP-unbound/SKIP-gone/SKIP-zero-vel/
-        // SKIP-guided/SKIP-crossshot/SKIP-threw/ray-birth/ray-dir-nan), so the worst case stays ≤9×40 one-liners.
+        // SKIP-guided/SKIP-crossshot/SKIP-threw/ray-birth/ray-dir-nan/muzzle-shift/muzzle-shift-big/
+        // muzzle-shift-refused), so the worst case stays ≤12×40 one-liners.
         int colon = what.indexOf(':');
         String kind = colon >= 0 ? what.substring(0, colon) : what;
         Integer prev = aimRebaseKindLogLines.get(kind);

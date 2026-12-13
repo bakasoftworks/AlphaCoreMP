@@ -12,6 +12,7 @@ import org.lwjgl.util.vector.Vector2f;
 
 import com.fs.starfarer.api.combat.ArmorGridAPI;
 import com.fs.starfarer.api.combat.BeamAPI;
+import com.fs.starfarer.api.combat.CombatAsteroidAPI;
 import com.fs.starfarer.api.combat.CombatEngineAPI;
 import com.fs.starfarer.api.combat.CombatEntityAPI;
 import com.fs.starfarer.api.combat.DamagingProjectileAPI;
@@ -108,7 +109,7 @@ final class DamageWitness {
     /** Flood-fold census: max distinct (source→victim) pairs tracked (overflow counted, not lined). */
     static final int FLOOD_PAIR_MAX = 64;
 
-    private final boolean enabled;
+    final boolean enabled;
     /** The plugin's live replay-driven replica set (read-only view; render thread). */
     private final Set<ShipAPI> replicaShips;
     /** Mtrack + session handle for the own-predicted register arm. */
@@ -253,6 +254,7 @@ final class DamageWitness {
         long lastTick;
         float lastX, lastY, lastElapsed;
         float lastHp = Float.NaN;    // missiles only: last live-scan getHitpoints() (NaN = never read)
+        boolean stream;              // own only: a round the own-autofire stream tagged ({@link #tagOwnStream})
 
         Shot(DamagingProjectileAPI proj, String role, long shooterEntityId, int mount,
                 String weaponId, String specId, long spawnTick, float spawnX, float spawnY,
@@ -561,6 +563,16 @@ final class DamageWitness {
         }
     }
 
+    /** FLAG-ONLY. A round the own-autofire stream tagged, already tracked
+     *  here as an own discharge, gains the stream flag (its retire row then names the target class); an untracked
+     *  round gets nothing, never a second record. */
+    void tagOwnStream(Object round) {
+        Shot s = enabled ? tracked.get(round) : null;
+        if (s != null && "own".equals(s.role)) {
+            s.stream = true;
+        }
+    }
+
     /** Lane-2 source attribution: the presented-tag map (identity), for the cap hooks. */
     private Shot presentTag(Object proj) {
         Shot s = tracked.get(proj);
@@ -652,9 +664,14 @@ final class DamageWitness {
     private void retireShot(Shot s) {
         boolean hit = false;
         String target = "none";
+        String tgt = "none";
         try {
             hit = s.proj != null && s.proj.didDamage();
             CombatEntityAPI t = s.proj != null ? s.proj.getDamageTarget() : null;
+            if (s.stream) {
+                tgt = t instanceof MissileAPI ? "missile" : t instanceof CombatAsteroidAPI ? "asteroid"
+                        : !(t instanceof ShipAPI) ? "none" : ((ShipAPI) t).isHulk() ? "hulk" : "ship";
+            }
             if (t != null) {
                 seamTag = "retire";
                 seamCtx = " spec=" + s.specId + " role=" + s.role + " outLines=" + outLines;
@@ -673,6 +690,7 @@ final class DamageWitness {
         // the graders' regexes anchor on the prefix. On EVERY
         // row `frame=` is the last token before the cap suffix = s.lastFrame, the last frame the body was in getProjectiles() (its
         // track frame if never scanned) — the SAME `frame` field (the plugin's advFrames) dmg-apply prints.
+        // A stream-tagged round adds own=1 tgt=<class> just before frame=.
         boolean missile = s.proj instanceof MissileAPI;
         MissileKillerFeed.Killer k = missile ? killerFeed.take(s.proj) : null;
         if (outLines < OUT_LINE_MAX) {
@@ -686,6 +704,7 @@ final class DamageWitness {
                     + " ageTicks=" + (s.lastTick - s.spawnTick) + " flightSec=" + s.lastElapsed
                     + (missile ? missileRetireTokens(s, k) : "")
                     + (s.presentAgeTicks != 0L ? " presentAge=" + s.presentAgeTicks : "")
+                    + (s.stream ? " own=1 tgt=" + tgt : "")
                     + " frame=" + s.lastFrame
                     + (outLines == OUT_LINE_MAX ? " [line cap reached; counters continue]" : ""));
         }
@@ -765,6 +784,10 @@ final class DamageWitness {
      *  {@code drop} / {@code res} / {@code fail}; {@code ""} = unarmed) — printed on the per-hit row only (a beam
      *  tick folds into its aggregate; the meters count it). */
     String rogTok = "";
+    /** The own-stream hit bracket's one-shot for a tagged hit on a capped
+     *  body, set at the bracket's own report (the engine runs it before the cap's) and taken here as {@link #rogTok}
+     *  is; the bracket's close clears one no cap took. Printed on the per-hit row only. */
+    String streamTok = "";
 
     /**
      * Lane 2 emit — in the victim cap's {@code reportDamageApplied}, after the raw-ledger
@@ -782,6 +805,8 @@ final class DamageWitness {
             ApplyDamageResultAPI result, float clampUpper, ArmorCellLane.ReplayArm replay) {
         String rog = rogTok; // D1: one-shot — a replica cap sets it right before this call
         rogTok = "";
+        String stream = streamTok;
+        streamTok = "";
         if (!enabled || result == null) {
             return;
         }
@@ -932,6 +957,7 @@ final class DamageWitness {
                         + armorPoolSuffix(target, st)
                         + replayTokens(replay)
                         + rog
+                        + stream
                         + remoteKinTokens(victim, source, target)
                         + capTag);
             } else {

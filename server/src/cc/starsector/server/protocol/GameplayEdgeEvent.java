@@ -113,6 +113,13 @@ import cc.starsector.server.runtime.PilotIntentFrame;
  * ({@code (0, }{@link #BLAST_AMOUNT_CEIL}{@code ]}), {@code muzzleX} = {@link #blastEmp()}
  * ({@code [0, }{@link #BLAST_AMOUNT_CEIL}{@code ]}), {@code muzzleY} = {@link #blastApplied()}
  * ({@code [0, }{@link #BLAST_APPLIED_CEIL}{@code ]}). Every other value is corruption (fail-closed).
+ *
+ * <p>{@code WEAPON_DISCHARGE} AUTO (schema v18):
+ * {@link #auto()} marks a discharge fired under autofire. It rides the wire as bit 8 ({@link #PHASE_AUTO_BIT}) of the phase int
+ * (golden {@code 0x101} = ONE_SHOT | AUTO), never in a slot, so the frame width is unchanged. Legal ONLY on
+ * {@code WEAPON_DISCHARGE} with {@code targetWireId == }{@link #TARGET_ABSENT} (no declared wait); AUTO on any
+ * other kind or beside a wait is corruption (fail-closed). Set only through {@link #withAuto()}; every
+ * factory and the 11-component constructor mint {@code false}.
  */
 public record GameplayEdgeEvent(
         long simTick,
@@ -125,7 +132,8 @@ public record GameplayEdgeEvent(
         float birthSpeed,
         float muzzleX,
         float muzzleY,
-        long targetWireId) {
+        long targetWireId,
+        boolean auto) {
 
     /** Canonical {@link #mountIndex()} for the non-mount (window) kinds. */
     public static final int NO_MOUNT = -1;
@@ -138,6 +146,15 @@ public record GameplayEdgeEvent(
     /** {@code WEAPON_DISCHARGE} (v16): the highest legal declared wait in ticks
      *  (inclusive; the server clamps a longer wait here). */
     public static final int DECLARED_WAIT_MAX_TICKS = 255;
+
+    /** v18: the phase code's bits (0-7) of the wire's phase int — the codec resolves the phase from
+     *  {@code phaseInt & PHASE_CODE_MASK}; a set bit above them other than {@link #PHASE_AUTO_BIT} (the
+     *  sign bit included) is corruption. */
+    public static final int PHASE_CODE_MASK = 0xFF;
+
+    /** v18: the {@code WEAPON_DISCHARGE} AUTO flag's bit in the wire's phase int (bit 8; a discharge's
+     *  AUTO phase int = {@code 0x101}). Carried by {@link #auto()}, never by a slot. */
+    public static final int PHASE_AUTO_BIT = 0x100;
 
     /** {@code AUTOFIRE_TARGET} payload: the server's pick was CLEARED — the client reverts
      *  to its local autofire pick (mirror of {@code PilotIntentFrame.TARGET_NONE}). */
@@ -211,6 +228,17 @@ public record GameplayEdgeEvent(
     /** {@code BLAST_HIT} ceiling (inclusive) of the applied meter (hull + armor, or shield). */
     public static final float BLAST_APPLIED_CEIL = 1e6f;
 
+    /**
+     * The pre-v18 shape: every edge minted without the AUTO flag ({@code auto = false}), so the factories
+     * and the NDJSON reader keep their 11-component form.
+     */
+    public GameplayEdgeEvent(long simTick, long entityId, GameplayEdgeEventKind kind,
+            GameplayEdgeEventPhase phase, int mountIndex, float aimFacingDeg, float flightBearingDeg,
+            float birthSpeed, float muzzleX, float muzzleY, long targetWireId) {
+        this(simTick, entityId, kind, phase, mountIndex, aimFacingDeg, flightBearingDeg, birthSpeed,
+                muzzleX, muzzleY, targetWireId, false);
+    }
+
     public GameplayEdgeEvent {
         if (simTick < 0L) {
             throw new IllegalArgumentException("simTick must be >= 0; got " + simTick);
@@ -223,6 +251,11 @@ public record GameplayEdgeEvent(
         }
         if (phase == null) {
             throw new IllegalArgumentException("phase must not be null");
+        }
+        // The v18 AUTO slot law, kind half — the flag is a
+        // WEAPON_DISCHARGE fact; on any other kind it can only be corruption.
+        if (auto && kind != GameplayEdgeEventKind.WEAPON_DISCHARGE) {
+            throw new IllegalArgumentException("AUTO is WEAPON_DISCHARGE-only; got " + kind);
         }
         switch (kind) {
             case WEAPON_DISCHARGE -> {
@@ -263,6 +296,13 @@ public record GameplayEdgeEvent(
                             "WEAPON_DISCHARGE targetWireId (declared wait) must be TARGET_ABSENT ("
                                     + TARGET_ABSENT + ") or 0.." + DECLARED_WAIT_MAX_TICKS + "; got "
                                     + targetWireId);
+                }
+                // The v18 AUTO slot law, wait half — AUTO and a
+                // declared wait never share one edge; either alone is legal, both = corruption.
+                if (auto && targetWireId != TARGET_ABSENT) {
+                    throw new IllegalArgumentException(
+                            "WEAPON_DISCHARGE AUTO requires targetWireId TARGET_ABSENT (" + TARGET_ABSENT
+                                    + ", no declared wait); got " + targetWireId);
                 }
             }
             case VENT_WINDOW -> {
@@ -948,6 +988,7 @@ public record GameplayEdgeEvent(
      * the serve loop's post-step stamp). {@code waitTicks} = -1 (absent) or
      * {@code 0..}{@link #DECLARED_WAIT_MAX_TICKS} — the constructor's slot law rejects anything else
      * ({@link IllegalArgumentException}); any other kind is rejected too (its slot carries no wait).
+     * The v18 {@link #auto()} flag is carried through unchanged, so a wait on an AUTO edge is refused.
      *
      */
     public GameplayEdgeEvent withDeclaredWait(int waitTicks) {
@@ -955,7 +996,21 @@ public record GameplayEdgeEvent(
             throw new IllegalArgumentException("declared wait is WEAPON_DISCHARGE-only; got " + kind);
         }
         return new GameplayEdgeEvent(simTick, entityId, kind, phase, mountIndex, aimFacingDeg,
-                flightBearingDeg, birthSpeed, muzzleX, muzzleY, waitTicks);
+                flightBearingDeg, birthSpeed, muzzleX, muzzleY, waitTicks, auto);
+    }
+
+    /**
+     * A copy of this {@code WEAPON_DISCHARGE} edge with ONLY the v18 AUTO flag set (the
+     * {@link #withDeclaredWait(int)} idiom): the discharge fired under autofire. Any other kind is
+     * rejected, and so is an edge carrying a declared wait (the constructor's slot law); both throw
+     * {@link IllegalArgumentException}.
+     */
+    public GameplayEdgeEvent withAuto() {
+        if (kind != GameplayEdgeEventKind.WEAPON_DISCHARGE) {
+            throw new IllegalArgumentException("AUTO is WEAPON_DISCHARGE-only; got " + kind);
+        }
+        return new GameplayEdgeEvent(simTick, entityId, kind, phase, mountIndex, aimFacingDeg,
+                flightBearingDeg, birthSpeed, muzzleX, muzzleY, targetWireId, true);
     }
 
     private static void requireWindowPayload(int mountIndex, float aimFacingDeg, float flightBearingDeg,

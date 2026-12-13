@@ -95,6 +95,13 @@ package cc.starsector.client.net;
  * {@link #blastEmp()} {@code [0, }{@link #BLAST_AMOUNT_CEIL}{@code ]}, {@link #blastApplied()}
  * {@code [0, }{@link #BLAST_APPLIED_CEIL}{@code ]}. Any other value is corruption, rejected at
  * construction — the server constructor's law exactly.
+ *
+ * <p>{@code WEAPON_DISCHARGE} AUTO (schema v18): {@link #auto()} marks a discharge the
+ * server fired under autofire. It rides the wire as bit 8 ({@link #PHASE_AUTO_BIT}) of the phase int
+ * (golden {@code 0x101} = ONE_SHOT | AUTO), never in a slot, so the width is unchanged (66 B). Legal ONLY
+ * on {@code WEAPON_DISCHARGE} with {@code targetWireId == }{@link #TARGET_ABSENT} (no declared wait); AUTO
+ * on any other kind or beside a wait is corruption, rejected at construction — the server constructor's
+ * v18 slot law bound for bound.
  */
 public final class ClientGameplayEdgeEvent {
 
@@ -314,6 +321,17 @@ public final class ClientGameplayEdgeEvent {
      *  clamps a longer wait to it, the decode law rejects anything above it). */
     public static final int DECLARED_WAIT_MAX_TICKS = 255;
 
+    /** v18, the phase code's bits (0-7) of the wire's phase int. The reader resolves
+     *  {@link Phase} from {@code phaseInt & PHASE_CODE_MASK}; a set bit above them other than
+     *  {@link #PHASE_AUTO_BIT} (the sign bit included) is corruption. Mirror of the server's constant of
+     *  the same name. */
+    public static final int PHASE_CODE_MASK = 0xFF;
+
+    /** v18: the {@code WEAPON_DISCHARGE} AUTO flag's bit in the wire's phase int (bit 8; a stamped
+     *  discharge's phase int = {@code 0x101}), carried by {@link #auto()}, never by a slot. Mirror of the
+     *  server's constant of the same name. */
+    public static final int PHASE_AUTO_BIT = 0x100;
+
     private final long simTick;
     private final long entityId;
     private final Kind kind;
@@ -325,15 +343,28 @@ public final class ClientGameplayEdgeEvent {
     private final float muzzleX;
     private final float muzzleY;
     private final long targetWireId;
+    private final boolean auto;
 
     /**
-     * Fail-closed construction: rejects the same field/payload contradictions the server
-     * record rejects (kind↔phase mismatch, non-canonical window payload), so a corrupt
-     * frame can never become a plausible-looking event.
+     * The pre-v18 shape, an edge without the AUTO flag ({@code auto = false}), so
+     * every factory and test-authoring caller keeps its 11-argument form.
      */
     public ClientGameplayEdgeEvent(long simTick, long entityId, Kind kind, Phase phase,
             int mountIndex, float aimFacingDeg, float flightBearingDeg, float birthSpeed,
             float muzzleX, float muzzleY, long targetWireId) {
+        this(simTick, entityId, kind, phase, mountIndex, aimFacingDeg, flightBearingDeg, birthSpeed,
+                muzzleX, muzzleY, targetWireId, false);
+    }
+
+    /**
+     * Fail-closed construction: rejects the same field/payload contradictions the server
+     * record rejects (kind↔phase mismatch, non-canonical window payload, the v18 AUTO flag off a
+     * {@code WEAPON_DISCHARGE} or beside a declared wait), so a corrupt frame can never become a
+     * plausible-looking event.
+     */
+    public ClientGameplayEdgeEvent(long simTick, long entityId, Kind kind, Phase phase,
+            int mountIndex, float aimFacingDeg, float flightBearingDeg, float birthSpeed,
+            float muzzleX, float muzzleY, long targetWireId, boolean auto) {
         if (simTick < 0L) {
             throw new IllegalArgumentException("simTick must be >= 0; got " + simTick);
         }
@@ -343,6 +374,11 @@ public final class ClientGameplayEdgeEvent {
         boolean moteTargetForm = false; // v12: set by the SYSTEM_WINDOW branch below
         if (kind == null || phase == null) {
             throw new IllegalArgumentException("kind/phase must not be null");
+        }
+        // The v18 AUTO slot law, kind half (the server constructor's bound): the
+        // flag is a WEAPON_DISCHARGE fact; on any other kind it can only be corruption.
+        if (auto && kind != Kind.WEAPON_DISCHARGE) {
+            throw new IllegalArgumentException("AUTO is WEAPON_DISCHARGE-only; got " + kind);
         }
         if (kind == Kind.WEAPON_DISCHARGE) {
             if (phase != Phase.ONE_SHOT) {
@@ -382,6 +418,12 @@ public final class ClientGameplayEdgeEvent {
                     && (targetWireId < 0L || targetWireId > DECLARED_WAIT_MAX_TICKS)) {
                 throw new IllegalArgumentException("WEAPON_DISCHARGE declared wait must be TARGET_ABSENT ("
                         + TARGET_ABSENT + ") or 0.." + DECLARED_WAIT_MAX_TICKS + "; got " + targetWireId);
+            }
+            // The v18 AUTO slot law, wait half (the server constructor's bound):
+            // AUTO and a declared wait never share one edge; either alone is legal, both = corruption.
+            if (auto && targetWireId != TARGET_ABSENT) {
+                throw new IllegalArgumentException("WEAPON_DISCHARGE AUTO requires targetWireId TARGET_ABSENT ("
+                        + TARGET_ABSENT + ", no declared wait); got " + targetWireId);
             }
         } else if (kind == Kind.SYSTEM_JUMP) {
             // ONE_SHOT marker whose float slots carry the authoritative
@@ -644,6 +686,7 @@ public final class ClientGameplayEdgeEvent {
         this.muzzleX = muzzleX;
         this.muzzleY = muzzleY;
         this.targetWireId = targetWireId;
+        this.auto = auto;
     }
 
     /**
@@ -761,6 +804,15 @@ public final class ClientGameplayEdgeEvent {
 
     public Phase phase() {
         return phase;
+    }
+
+    /**
+     * v18, true only on a {@code WEAPON_DISCHARGE} the server fired under autofire
+     * (bit 8 of the wire's phase int, {@link #PHASE_AUTO_BIT}); false on every other edge, which the
+     * construction law guarantees. The server record's component of the same name.
+     */
+    public boolean auto() {
+        return auto;
     }
 
     public int mountIndex() {

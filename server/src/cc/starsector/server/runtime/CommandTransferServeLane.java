@@ -287,6 +287,7 @@ public final class CommandTransferServeLane {
             rebindArbiter.vacateSeat(seatId);
             long wireId = wireIdFor(seatId);
             boolean stagedDropped = pilotStep.clearStagedIntentOnGraceVacate(wireId);
+            binding.onSeatHullLeft(wireId); // the follow leaves the vacated seat's hull
             System.out.println("npeer-serve seat_vacate seat=" + seatId
                     + " wire_id=" + wireId + " staged_dropped=" + stagedDropped
                     + " round=" + round + " tick=" + tick);
@@ -1007,6 +1008,7 @@ public final class CommandTransferServeLane {
         // (applyStateByShipId), never the seat id.
         int flushedDecls = pilotStep.flushDeclarationsOnHullLoss(seatWireId);
         pilotStep.clearStagedIntentOnHullLoss(seatWireId);
+        binding.onSeatHullLeft(seatWireId); // the follow leaves the source hull (S answers the pod now)
         int gpeeReset = fireLaneDischargeDetector.resetShipBaselines(seatWireId);
         // F-B module-SOURCE inserts: the seat transferred OUT of a fortress
         // module. Arbiter truth FIRST — noteDismounted mirrors the /module-off drain's table
@@ -1219,8 +1221,7 @@ public final class CommandTransferServeLane {
                     + " round=" + round + " tick=" + tick);
         }
         int gpeeReset = fireLaneDischargeDetector.resetShipBaselines(seatWireId);
-        binding.installFastTimeReinjectShim(seatWireId);
-        int autofireOff = binding.disarmBuildTimeAutofire(seatWireId);
+        int autofireOff = binding.onSeatHullTaken(seatWireId).autofireOff();
         if (moduleSeatOrNull != null) {
             // module-commit inserts: arbiter truth FIRST — the seat now RIDES a
             // fortress module (winnerAbort's isMounted then denies /transfer FROM it;

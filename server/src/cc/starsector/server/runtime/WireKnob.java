@@ -18,7 +18,7 @@ import java.util.Locale;
  * values are indexes into {@link #choices()}. Every violation is fail-closed at decode (value past
  * the table, duplicate or unsorted ids, non-zero padding past {@code knobCount}; an unknown id too on
  * the SERVER, while the kit's reader skips and counts one since handshake 22).
- * The server ALWAYS encodes the whole census (no deviation bitset — seven rows today; an earlier
+ * The server ALWAYS encodes the whole census (no deviation bitset — nine rows today; an earlier
  * design critique's "only knobs that genuinely vary" holds by the census being this small), so a block
  * is the complete set its server knows. Absent = a row newer than that server: the client holder keeps
  * its value ({@link #DEPARTED_BODY_RELEASE} = on).
@@ -119,10 +119,41 @@ public enum WireKnob {
      * {@code 1} = on). Absent = on: a pre-knob-7 server's block has no row 7 and the client's admit
      * reset holds ON, so such a server cannot switch it off.
      */
-    DEPARTED_BODY_RELEASE(7, "cc.predict.departedBodyRelease", "bodyrelease", new String[] {"off", "on"}, 1);
+    DEPARTED_BODY_RELEASE(7, "cc.predict.departedBodyRelease", "bodyrelease", new String[] {"off", "on"}, 1),
+
+    /**
+     * The autofire-follow mode. WHY: a seat's autofire gun was decided twice, once by
+     * the kit and once by the server, and the two picks split (the same missile on only about 58 % of
+     * gun-ticks): every split shot is a hit the kit shows and the server never dealt. {@code on} = the
+     * kit sends its own autofire choice up ({@link AutofireFollowBlock}) and the server's gun follows it
+     * inside vanilla's own eligibility clauses; {@code off} (the default, and the host's rollback lever)
+     * = exactly the pre-follow behaviour on both sides. A server-settable match behaviour,
+     * flipped mid-flight through the admin verb. Value domain: the choice index {@code 0..1}
+     * ({@code 0} = off, {@code 1} = on). Absent = off: the kit's holder resets to off at admit. This
+     * row filled the last of the original eight slots; knob 9 took the last slot of the buffer
+     * widened to nine.
+     */
+    AUTOFIRE_FOLLOW(8, "cc.match.autofireFollow", "affollow", new String[] {"off", "on"}, 0),
+
+    /**
+     * The own-autofire stream switch. WHY: a seat's own
+     * autofire shots are the server's to decide; this switch lets a host move the kit from its own
+     * autofire guess to the server's stream, and A/B how the kit draws that stream. The wire contract
+     * for the client holder: {@code off} (the default) = today's behaviour; {@code on} = every
+     * autofire shot of an in-scope gun in an unselected group fires on the server's cue, the kit's
+     * real gun firing it when it can (the kit makes no autofire guess); {@code spawn} = the same stream with
+     * the native shot shut (every round is the server's copy). No consumer reads it yet: every value
+     * behaves as {@code off} on both sides. A server-settable match behaviour, flipped
+     * mid-flight through the admin verb, whose flip also says the new word to every seat. Value
+     * domain: the choice index {@code 0..2} ({@code 0} = off, {@code 1} = on, {@code 2} = spawn).
+     * Absent = off. Removing the switch keeps id 9 RESERVED: shrinking the frame would refuse every
+     * built kit again. This row takes the LAST of the {@link #KNOB_SLOTS} slots: a tenth knob
+     * widens the wire buffer again.
+     */
+    OWN_AUTOFIRE_STREAM(9, "cc.match.ownAutofireStream", "ownstream", new String[] {"off", "on", "spawn"}, 0);
 
     /** Fixed slot count of the schema-2 knob buffer — 2 bytes per slot (id, value). */
-    public static final int KNOB_SLOTS = 8;
+    public static final int KNOB_SLOTS = 9;
 
     private final int id;
     private final String key;

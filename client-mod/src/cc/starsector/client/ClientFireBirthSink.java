@@ -95,6 +95,16 @@ final class ClientFireBirthSink {
     }
 
     /**
+     * Whether the sweep recorded an ORIGINAL onFire plugin for {@code projSpec} (identity
+     * key): a table read, nothing constructed. The own-autofire stream's scope test asks it to keep a gun whose shot
+     * runs a plugin out of the stream; it must not build that plugin to learn a yes or no (that would run a third
+     * party's constructor), so it never calls {@link #newDelegateOrNull}.
+     */
+    static boolean wrapsOriginal(Object projSpec) {
+        return delegationByProjSpec.containsKey(projSpec);
+    }
+
+    /**
      * Emitter-side lazy resolve: a FRESH instance of the original plugin wrapped for
      * {@code projSpec}, or {@code null} when the spec wraps nothing. Fresh-per-wrapper preserves
      * the engine's per-weapon instance semantics. Construction failure counts

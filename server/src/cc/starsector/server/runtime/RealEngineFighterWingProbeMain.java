@@ -133,7 +133,6 @@ public final class RealEngineFighterWingProbeMain {
                 EngineSym.VARIANT_REGISTRY_CLASS.load(loader));
 
         long tick = 0;
-        step.withEngagedCarrierBandSnap(false);
         for (int f = 0; f < preFrames; f++) {
             step.step(fixedDt, tick++);
         }

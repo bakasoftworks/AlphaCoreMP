@@ -73,10 +73,11 @@ public final class EngineMapAgentTransformer implements ClassFileTransformer, Su
      * marker of the four builds before it is an entry of BOTH engine jars there, and a Linux start would have read
      * as the Windows build, never armed the map and failed to link. The pick = a class row's Windows key from the
      * build's engine map (a class the mod itself links, renamed on Linux by the map's own measurement); at this build
-     * no Linux jar holds this entry in any letter case. THE GATE: the engine-map build check's marker leg reads this
+     * no Linux jar holds this entry in any letter case (at 0.98.5a-RC10 the RC8 pick had left the Windows jar and sat
+     * in the Linux one, so it was re-picked again). THE GATE: the engine-map build check's marker leg reads this
      * constant and fails the kit build when a jar of the pinned Linux download holds it or no Windows jar does.
      */
-    public static final String WINDOWS_MARKER = "com/fs/starfarer/loading/specs/dosuper.class";
+    public static final String WINDOWS_MARKER = "com/fs/starfarer/loading/specs/ifsuper.class";
     /** The game's launcher class: the jar holding it is the engine jar whose sha-256 picks the map. */
     public static final String LAUNCHER_RESOURCE = "com/fs/starfarer/StarfarerLauncher.class";
     /** The row prefix (the agent's own tag). */

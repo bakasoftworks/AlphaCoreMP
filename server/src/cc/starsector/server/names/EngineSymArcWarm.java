@@ -14,7 +14,7 @@ public final class EngineSymArcWarm {
 
     // EMP arc flavor: the arc entity, its impact-set field type, and the static store lookup (spec class, id) -> spec.
     public static final EngineRow ARCWARM_EMP_ARC_CLASS = EngineRow.cls("ARCWARM_EMP_ARC_CLASS", "com/fs/starfarer/combat/systems/EmpArcEntity"); //
-    public static final EngineRow ARCWARM_IMPACT_SET_CLASS = EngineRow.cls("ARCWARM_IMPACT_SET_CLASS", "com/fs/starfarer/loading/specs/K"); //
+    public static final EngineRow ARCWARM_IMPACT_SET_CLASS = EngineRow.cls("ARCWARM_IMPACT_SET_CLASS", "com/fs/starfarer/loading/specs/float"); //
     public static final EngineRow ARCWARM_SPEC_LOOKUP_METHOD = EngineRow.staticMethod("ARCWARM_SPEC_LOOKUP_METHOD", "com/fs/starfarer/loading/SpecStore", "o00000", "(Ljava/lang/Class;Ljava/lang/String;)Ljava/lang/Object;"); //
 
     // Fuse-family missile AIs: each holds the burst spec object its explosion carries (also a boot-warm first use).

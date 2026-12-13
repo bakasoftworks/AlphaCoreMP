@@ -14,5 +14,5 @@ public final class EngineSymProbesB {
     }
 
     public static final EngineRow PROBES_B_DEPLOY_REQUEST_CLASS = EngineRow.cls("PROBES_B_DEPLOY_REQUEST_CLASS", "com/fs/starfarer/combat/CombatFleetManager$oo"); //
-    public static final EngineRow PROBES_B_FIGHTER_WING_CLASS = EngineRow.cls("PROBES_B_FIGHTER_WING_CLASS", "com/fs/starfarer/combat/ai/oO0O"); //
+    public static final EngineRow PROBES_B_FIGHTER_WING_CLASS = EngineRow.cls("PROBES_B_FIGHTER_WING_CLASS", "com/fs/starfarer/combat/ai/M"); //
 }

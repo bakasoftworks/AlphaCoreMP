@@ -23,7 +23,7 @@ final class SoundReinitAdapter {
      * binds by name through {@link EngineNames} (Windows-build owner + descriptor), resolved ONCE in the static block. First touch = {@code onApplicationLoad}, after the link
      * probe latches; a resolve failure fails this class's init, which the caller's {@code Throwable} catch reports.
      */
-    private static final String SOUND_OWNER = "sound.ooOO";
+    private static final String SOUND_OWNER = "sound.new";
     private static final String SETTINGS_OWNER = "com.fs.starfarer.settings.StarfarerSettings";
     /** The singleton getter. */
     private static final java.lang.invoke.MethodHandle INSTANCE;
@@ -35,10 +35,10 @@ final class SoundReinitAdapter {
     static {
         java.lang.invoke.MethodHandles.Lookup lookup = java.lang.invoke.MethodHandles.lookup();
         try {
-            INSTANCE = lookup.findStatic(sound.ooOO.class,
-                    EngineNames.member(SOUND_OWNER, "ö00000", "()Lsound/ooOO;"),
-                    java.lang.invoke.MethodType.methodType(sound.ooOO.class));
-            IS_CREATED = lookup.findVirtual(sound.ooOO.class,
+            INSTANCE = lookup.findStatic(sound.new_.class,
+                    EngineNames.member(SOUND_OWNER, "ö00000", "()Lsound/new;"),
+                    java.lang.invoke.MethodType.methodType(sound.new_.class));
+            IS_CREATED = lookup.findVirtual(sound.new_.class,
                     EngineNames.member(SOUND_OWNER, "oO0000", "()Z"),
                     java.lang.invoke.MethodType.methodType(boolean.class));
             IS_ENABLED = lookup.findStatic(StarfarerSettings.class,
@@ -52,8 +52,8 @@ final class SoundReinitAdapter {
     private SoundReinitAdapter() { }
 
     /** The engine's sound singleton. */
-    private static sound.ooOO engine() throws Throwable {
-        return (sound.ooOO) INSTANCE.invokeExact();
+    private static sound.new_ engine() throws Throwable {
+        return (sound.new_) INSTANCE.invokeExact();
     }
 
     /** The "AL created" flag {@code AL.create()} success sets. */
@@ -75,7 +75,7 @@ final class SoundReinitAdapter {
      *  init call verbatim. Throws whatever the engine throws ({@code AL10.alDistanceModel} is un-guarded
      *  after a failed create) — the caller reports it. */
     static void reinit() throws Throwable {
-        engine().new_(200, com.fs.starfarer.String.do_.Ô00000,
-                (int) StarfarerSettings.if_("maxFXSources"), (int) StarfarerSettings.if_("maxUISources"));
+        engine().new_(200, com.fs.starfarer.String.oO0O.Ô00000,
+                (int) StarfarerSettings.ö00000("maxFXSources"), (int) StarfarerSettings.ö00000("maxUISources"));
     }
 }

@@ -427,7 +427,15 @@ final class EdgeEventLane {
         } else if (event.kind() == ClientGameplayEdgeEvent.Kind.WEAPON_DISCHARGE) {
             if (own) {
                 plugin.eventReplayOwnDischarge++;
-                plugin.fireLanes.matchAuthDischarge(event);
+                // The own-autofire stream is offered every own discharge first. An event it
+                // TAKES (a server-stamped autofire round on a mount it owns) is drawn by the stream alone, once,
+                // and never reaches the pairing ledger, so it can never expire into a second, adopted round.
+                // Not taken = the ledger as before. A hand shot costs one bit test in there; the switch off, a few
+                // field tests more.
+                OwnAutofireStreamLane stream = plugin.ownStream;
+                if (stream == null || !stream.offerOwnDischarge(event, snapshotTick)) {
+                    plugin.fireLanes.matchAuthDischarge(event);
+                }
             } else {
                 plugin.eventReplayFoeDischarge++;
                 // The foe's fire must be SEEN, not just counted. This plugin resolves
@@ -795,6 +803,9 @@ final class EdgeEventLane {
             FallbackAnnounce.announceOnce("f1-mount-legacy",
                     "weapon/group resolve threw; mount=-1 legacy pair-any");
         }
+        // Past the autofire return = a HAND round as the server reads it (declared below):
+        // flag its pending pairing entry, so its server round pairs by ORDER (FireLaneCoordinator#pollOldestHand).
+        plugin.fireLanes.markHandFiredPending(p);
         // The fall-through = a SELECTED/manual-group (or unresolved-weapon)
         // own discharge. It is declared below, but the server ignores PDCL by default — so classify
         // it against the held-fire level sample + whether a ship-AI drives the own hull: held within
@@ -1045,9 +1056,13 @@ final class EdgeEventLane {
                 + " predict_event_rebase_own_discharge_aim_rebase_skip_flare=" + plugin.fireLanes.aimRebase.dischargeAimRebaseSkipFlare
                 + " predict_event_rebase_own_discharge_aim_rebase_max_abs_deg=" + plugin.fireLanes.aimRebase.dischargeAimRebaseMaxAbsDeg
                 // GPEE v6: applied rebases whose speed came from the wire |v0|
-                // (bar: == applied on a current-schema wire) + the max |wire−local| magnitude
+                // (bar: == applied less the missile and ray bodies on a current-schema wire) + the max
+                // |wire−local| magnitude
                 // (INFO: the own-side speed-estimate error the v6 field exists to kill).
                 + " predict_event_rebase_own_discharge_speed_rebase_applied=" + plugin.fireLanes.aimRebase.dischargeSpeedRebased
+                // Flown ray bodies whose velocity write was skipped (the
+                // extender rewrites that vector on every advance, so the write never landed).
+                + " predict_event_rebase_own_discharge_speed_rebase_ray_skipped=" + plugin.fireLanes.aimRebase.dischargeSpeedRebaseRaySkipped
                 + " predict_event_rebase_own_discharge_speed_rebase_max_abs_ups=" + plugin.fireLanes.aimRebase.dischargeSpeedRebaseMaxAbsUps
                 // MISSILE rebases rotate the live vector by the birth-line Δ and
                 // never write the wire birth speed (the −117.65° true-twin stall) — so the
@@ -1122,10 +1137,24 @@ final class EdgeEventLane {
                 + " predict_event_rebase_own_discharge_aim_rebase_pair_any_fallback=" + plugin.fireLanes.dischargePairAnyFallback
                 // Total formed pairs — pair_any's RATE denominator.
                 + " predict_event_rebase_own_discharge_aim_rebase_pairs_formed=" + plugin.fireLanes.dischargePairsFormed
+                // Of those, the pairs formed by ORDER (a hand round's oldest hand-fired local).
+                + " predict_event_rebase_own_discharge_aim_rebase_order_pairs=" + plugin.fireLanes.dischargeOrderPairs
                 // Formed pairs wider than the mount's OBSERVED shot period — the
                 // geometric rebase skipped (a mispaired rebase snaps a live bolt onto the wrong
                 // shot's bearing mid-flight). Expected: melee-only, small vs agree.
                 + " predict_event_rebase_own_discharge_aim_rebase_crossshot_suspect=" + plugin.fireLanes.aimRebase.dischargeCrossshotSuspect
+                // The applied rebases also moved sideways onto the wire muzzle line:
+                // shifted + skip_absent + skip_drift + skip_missile == aim_rebase_applied. sum / shifted = the mean
+                // move in su (barrel phase = a few su; a large max = a hull-pose gap at the fire tick); gt10 / gt30
+                // = the moves a player could see (a strafing hull's sideways travel over the fire-tick gap).
+                + " predict_event_rebase_own_discharge_muzzle_shifted=" + plugin.fireLanes.aimRebase.dischargeMuzzleShifted
+                + " predict_event_rebase_own_discharge_muzzle_shift_skip_absent=" + plugin.fireLanes.aimRebase.dischargeMuzzleShiftSkipAbsent
+                + " predict_event_rebase_own_discharge_muzzle_shift_skip_drift=" + plugin.fireLanes.aimRebase.dischargeMuzzleShiftSkipDrift
+                + " predict_event_rebase_own_discharge_muzzle_shift_skip_missile=" + plugin.fireLanes.aimRebase.dischargeMuzzleShiftSkipMissile
+                + " predict_event_rebase_own_discharge_muzzle_shift_sum_su=" + (float) plugin.fireLanes.aimRebase.dischargeMuzzleShiftSumSu
+                + " predict_event_rebase_own_discharge_muzzle_shift_max_su=" + plugin.fireLanes.aimRebase.dischargeMuzzleShiftMaxSu
+                + " predict_event_rebase_own_discharge_muzzle_shift_gt10_su=" + plugin.fireLanes.aimRebase.dischargeMuzzleShiftOver10Su
+                + " predict_event_rebase_own_discharge_muzzle_shift_gt30_su=" + plugin.fireLanes.aimRebase.dischargeMuzzleShiftOver30Su
                 // The client confessing-gun decl lane — birth/foreign/
                 // presented_skip are plugin counters (round-persistent like the pairing
                 // cumulatives), prebind/thread_miss/cb_errors/deleg_errors are the sink's
@@ -1143,9 +1172,20 @@ final class EdgeEventLane {
                 // present (hairpin baseline ±1 tick; multi-tick BEHIND at real WAN arms the catch-up).
                 + " predict_event_rebase_ahead_max=" + plugin.eventReplayAheadMaxTicks
                 + " predict_event_rebase_age_max=" + plugin.eventReplayAgeMaxTicks
-                // Foe presentations advanced downrange by the catch-up (age>0
-                // at present time; hairpin baseline expects a small share, near-zero on LAN).
+                // Foe presentations moved downrange by the catch-up (age>0
+                // at present time, a ray only when its head moved; hairpin baseline expects a small share, near-zero on LAN).
                 + " predict_event_rebase_foe_fire_catchup_advanced=" + plugin.presenter.foeFireCatchupAdvanced()
+                // The catch-up's ray copies, any role: took at least one own
+                // engine step; aged but took no step (no reach, no usable range, fading or dealt, a throw before the
+                // first step); left longer than its spec pulse (always 0); older than the stream's ray age cap and took
+                // every capped label, so placed at the cap. The steps the copies
+                // took, summed; the late-ray ages that threw, both age sites (the stream's own rays too).
+                + " predict_event_rebase_catchup_ray_stretched=" + plugin.presenter.catchupRayStretched()
+                + " predict_event_rebase_catchup_ray_unstretched=" + plugin.presenter.catchupRayUnstretched()
+                + " predict_event_rebase_catchup_ray_long=" + plugin.presenter.catchupRayLong()
+                + " predict_event_rebase_catchup_ray_age_capped=" + plugin.presenter.catchupRayAgeCapped()
+                + " predict_event_rebase_catchup_ray_steps=" + plugin.presenter.catchupRaySteps()
+                + " predict_event_rebase_catchup_ray_age_throws=" + MovingRayAgeStep.ageThrowCount()
                 // decrement-on-present: ammo rounds spent on remote mounts + dry re-arms.
                 + " predict_event_rebase_foe_fire_ammo_decremented=" + plugin.presenter.foeFireAmmoDecremented()
                 + " predict_event_rebase_foe_fire_ammo_rearmed=" + plugin.presenter.foeFireAmmoRearmed()

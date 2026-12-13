@@ -14,9 +14,9 @@ public final class EngineSymPlatformGate {
 
     // The game's launcher-settings class: its class file is the drift guard's hashed entry; the gate calls exactly
     // the static singleton accessor (returns the class itself) and the instance activation check on it.
-    public static final EngineRow PLATFORM_GATE_LAUNCHER_CLASS = EngineRow.cls("PLATFORM_GATE_LAUNCHER_CLASS", "com/fs/starfarer/launcher/Object"); //
-    public static final EngineRow PLATFORM_GATE_LAUNCHER_SINGLETON_METHOD = EngineRow.staticMethod("PLATFORM_GATE_LAUNCHER_SINGLETON_METHOD", "com/fs/starfarer/launcher/Object", "\u00D300000", "()Lcom/fs/starfarer/launcher/Object;"); //
-    public static final EngineRow PLATFORM_GATE_ACTIVATION_CHECK_METHOD = EngineRow.method("PLATFORM_GATE_ACTIVATION_CHECK_METHOD", "com/fs/starfarer/launcher/Object", "\u00D600000", "()Z"); //
+    public static final EngineRow PLATFORM_GATE_LAUNCHER_CLASS = EngineRow.cls("PLATFORM_GATE_LAUNCHER_CLASS", "com/fs/starfarer/launcher/C"); //
+    public static final EngineRow PLATFORM_GATE_LAUNCHER_SINGLETON_METHOD = EngineRow.staticMethod("PLATFORM_GATE_LAUNCHER_SINGLETON_METHOD", "com/fs/starfarer/launcher/C", "\u00D300000", "()Lcom/fs/starfarer/launcher/C;"); //
+    public static final EngineRow PLATFORM_GATE_ACTIVATION_CHECK_METHOD = EngineRow.method("PLATFORM_GATE_ACTIVATION_CHECK_METHOD", "com/fs/starfarer/launcher/C", "\u00D600000", "()Z"); //
 
     // The game's version holder (a non-renamed class) and the compiled version constant the drift guard compares.
     public static final EngineRow PLATFORM_GATE_VERSION_FIELD = EngineRow.staticField("PLATFORM_GATE_VERSION_FIELD", "com/fs/starfarer/Version", "versionOnly", "Ljava/lang/String;"); //

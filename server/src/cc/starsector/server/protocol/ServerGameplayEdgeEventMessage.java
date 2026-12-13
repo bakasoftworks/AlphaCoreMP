@@ -134,7 +134,17 @@ public final class ServerGameplayEdgeEventMessage {
      *  victim wire id, packed type/shield/family code, blast centre, amount, EMP, applied in the existing
      *  slots), one record per victim; DOWN-only. Pin = {@link #BLAST_HIT_MIN_SCHEMA}. Re-pack the joiner
      *  kit (no handshake bump: the client reader exact-matches the schema). */
-    public static final int SCHEMA_VERSION = 17;
+    /** v18: width UNCHANGED (66 B) — SEMANTIC widening of {@code WEAPON_DISCHARGE(1)} (the v16 form): bit 8
+     *  ({@code 0x100}, {@code GameplayEdgeEvent.PHASE_AUTO_BIT}) of the phase int = AUTO, a discharge fired
+     *  under autofire (golden phase int {@code 0x101}); no slot changes, so every non-AUTO edge encodes v17's
+     *  bytes but for this schema short. The codec read masks the phase code to bits 0-7 before the resolve and
+     *  refuses any other bit above 7 (the sign bit included), AUTO in a pre-v18 frame, AUTO on any other kind
+     *  and AUTO beside a declared wait. Pin = {@link #DISCHARGE_AUTO_MIN_SCHEMA}; DOWN-only.
+     * */
+    public static final int SCHEMA_VERSION = 18;
+    /** v17 = the 66 B BLAST_HIT schema every pre-v18 archive carries — READ-only tolerance: no AUTO phase
+     *  bit in its taxonomy. */
+    public static final int SCHEMA_VERSION_V17 = 17;
     /** v16 = the 66 B declared-wait schema every pre-v17 archive carries — READ-only tolerance: no
      *  {@code BLAST_HIT} in its taxonomy. */
     public static final int SCHEMA_VERSION_V16 = 16;
@@ -261,6 +271,14 @@ public final class ServerGameplayEdgeEventMessage {
      * a kind 11 in an older frame).
      */
     public static final int BLAST_HIT_MIN_SCHEMA = 17;
+
+    /**
+     * The lowest schema whose {@code WEAPON_DISCHARGE(1)} may carry AUTO (phase-int bit 8; v18) — a SEMANTIC
+     * pin like {@link #DECLARED_WAIT_MIN_SCHEMA}: the bytes are v17's exactly, but an older archive may never
+     * claim one (the codec read rejects a pre-v18 frame whose phase int carries the AUTO bit).
+     *
+     */
+    public static final int DISCHARGE_AUTO_MIN_SCHEMA = 18;
     public static final String CODEC_OWNER = "server.protocol.gameplay_edge_event.codec";
     public static final String VALIDATION_OWNER = "server.protocol.gameplay_edge_event.validation";
     public static final String RELEVANCE_RULE_ID = "gameplay_edge_event.tick_stamped_window_discharge_edge";

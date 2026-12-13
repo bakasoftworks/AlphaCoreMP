@@ -22,7 +22,7 @@
 #   client-mod/mod/jre-cc, client-mod/mod/kit-jvm.args  -KitRuntime only: the kit's own Java runtime + its launch options
 #
 # NEEDS: PowerShell 7; a JDK 17 or newer (javac + jar + java); for the client, a JDK 25 as well; an installed
-# Starsector 0.98.5a-RC8 (its jars are on the compile class path; nothing in the game folder is written). The same script
+# Starsector 0.98.5a-RC10 (its jars are on the compile class path; nothing in the game folder is written). The same script
 # runs on Linux under pwsh with Linux JDKs and a copy of the WINDOWS game's starsector-core folder (the Linux download
 # is a different build of the game: the client does not compile against it and the server does not start on it; the
 # server alone builds against either); only -KitRuntime is a Windows step (below).
@@ -167,15 +167,15 @@ if (-not $SkipClient) { $gameJars += @("starfarer_obf.jar", 'fs.common_obf.jar',
 $absent = @($gameJars | Where-Object { -not (Test-Path -LiteralPath (Join-Path $core $_) -PathType Leaf) })
 if ($absent.Count -gt 0) { throw "game jar(s) missing under ${core}: $($absent -join ', ') (pass -GameDir <Starsector folder>)" }
 $jsonJar = Join-Path $core 'json.jar'
-# The client sources name the engine's class names as the WINDOWS download of 0.98.5a-RC8 has them; the Linux download
+# The client sources name the engine's class names as the WINDOWS download of 0.98.5a-RC10 has them; the Linux download
 # is a separate build of the same version (its internal names differ), so a client build against it fails deep in
-# javac. Tell the two apart up front by the engine jar's sha256: the Windows download's jar (6,151,983 bytes) is the one
+# javac. Tell the two apart up front by the engine jar's sha256: the Windows download's jar (6,152,104 bytes) is the one
 # the client sources match, and the one the server runs from.
 if (-not $SkipClient) {
     $engineJar = Join-Path $core "starfarer_obf.jar"
     $engineSha = (Get-FileHash -LiteralPath $engineJar -Algorithm SHA256).Hash.ToLowerInvariant()
-    $windowsBuild = $engineSha -eq 'b6aa266d667c0e1701e96c05a8b5e5142e99c6f50f7c75453366e66034b7719f'
-    if (-not $windowsBuild) { throw "client: $core does not hold the Windows build of Starsector 0.98.5a-RC8 that the client sources (and the server at start) need (its engine jar's sha256 is $engineSha; the Linux download's jars are a separate build): point -GameDir at a copy of the Windows game's folder (the one with starsector-core), the folder a Linux host serves from; or pass -SkipClient (the server alone builds against either)" }
+    $windowsBuild = $engineSha -eq 'bc886c6a1fc7af9ac47c66d4f8b967c6eb32fd8d42d14e2ec65bfd46b2ae80ed'
+    if (-not $windowsBuild) { throw "client: $core does not hold the Windows build of Starsector 0.98.5a-RC10 that the client sources (and the server at start) need (its engine jar's sha256 is $engineSha; the Linux download's jars are a separate build): point -GameDir at a copy of the Windows game's folder (the one with starsector-core), the folder a Linux host serves from; or pass -SkipClient (the server alone builds against either)" }
 }
 
 # The ASM library ships beside the sources with its sha256; a missing or changed jar stops the build before any use.
@@ -434,6 +434,7 @@ $fold = @(
     'cc\starsector\server\runtime\PilotIntentFrame.class',
     'cc\starsector\server\runtime\PilotControlNames.class',
     'cc\starsector\server\runtime\PilotIntentWireCodec.class',
+    'cc\starsector\server\runtime\AutofireFollowBlock.class',
     'cc\starsector\server\runtime\PilotWorldViewFrame.class',
     'cc\starsector\server\runtime\PilotWorldViewWireCodec.class',
     'cc\starsector\server\runtime\WireByteOps.class',
@@ -466,7 +467,6 @@ $fold = @(
     'cc\starsector\server\runtime\WireKnob.class',
     'cc\starsector\server\runtime\TickRecordCodec.class',
     'cc\starsector\server\runtime\TerrainStatLaw.class',
-    'cc\starsector\server\runtime\EngagedCarrierBandLaw.class',
     'cc\starsector\server\runtime\SnapDeflateCodec.class',
     # the match-document frame codec: its nested classes are named one by one, as the internal build's list names
     # them (the loop below copies them either way)

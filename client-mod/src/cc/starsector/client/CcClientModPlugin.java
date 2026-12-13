@@ -313,9 +313,12 @@ public class CcClientModPlugin extends BaseModPlugin {
     /**
      * The autofire designation-bracket install door. Fires once per
      * weapon at group-add for ALL ships: acquire the
-     * plugin the engine would have used (mod picks first, else the vanilla keyword-named class —
-     * unconstructable from Java source, hence the engine-typed {@code ModManager.pickWeaponAIPlugin}
-     * acquisition) and wrap it in an
+     * plugin the engine would have used (mod picks first, else the vanilla engine class — its
+     * name changes every release and its constructor takes an engine-internal weapon type;
+     * hence the engine-typed {@code ModManager.pickWeaponAIPlugin} acquisition, which also keeps the
+     * mod-priority order)
+     *
+     * and wrap it in an
      * {@link AutofireTargetAiPlugin}. The wrapper is a PURE PASS-THROUGH unless the active
      * combat plugin's {@link AutofireTargetCoordinator} serves a live server pick for
      * (own ship, that mount) — offline play/sim are zero-delta. Fail-soft: ANY trouble returns

@@ -7,7 +7,7 @@ You need your own purchased copy of Starsector - this package does not include t
 
 For hosts who know their way around - everything here is covered in full below.
 
-1. You need Windows 64-bit or Linux x86-64, Starsector 0.98.5a-RC8 installed and activated on this computer, and a UDP port players can reach (ProtonVPN port forwarding, or a router forward of UDP 51337).
+1. You need Windows 64-bit or Linux x86-64, Starsector 0.98.5a-RC10 installed and activated on this computer, and a UDP port players can reach (ProtonVPN port forwarding, or a router forward of UDP 51337).
 2. Extract the whole zip into a new, empty folder of its own on a local disk, outside OneDrive and other synced folders, such as `C:\AlphaCoreMP-server`.
 3. Run `ops-web.bat` (Linux: `sh ops-web.sh`, after the steps under [Linux](#linux-x86-64)). A black window opens, and your browser opens the ops GUI page, `http://127.0.0.1:7717/#<key>`.
 4. On "Setup": in "Network", press "Fill from ProtonVPN", or with a router forward leave "Listen on host" at `0.0.0.0`, type the forwarded port and put your public address into "Players connect to". Type your Starsector folder into "Game folder". Set a "Match password" (8 to 64 letters, digits or hyphens).
@@ -30,7 +30,7 @@ This folder runs an AlphaCoreMP server: it hosts multiplayer matches for players
 ## What you need
 
 - Windows 64-bit, or Linux x86-64.
-- A purchased copy of Starsector 0.98.5a-RC8, installed on this computer and activated under the Windows user account that runs the server (start the game from its launcher once and enter your key).
+- A purchased copy of Starsector 0.98.5a-RC10, installed on this computer and activated under the Windows user account that runs the server (start the game from its launcher once and enter your key).
 - A UDP port players can reach: (a) ProtonVPN port forwarding (Windows): connect the ProtonVPN app with port forwarding on, then press "Fill from ProtonVPN" in the ops GUI - my own test servers run this way; or (b) a router port forward (UDP 51337 as shipped) allowed in your firewall - not yet tested with players from outside. If your router's status page shows an internet address from `100.64` to `100.127`, you are behind carrier-grade NAT and (b) cannot work. For an always-on server, I highly recommend (b), as VPN leases are unstable.
 - A folder of its own for this package on this computer's own disk, writable by your account and outside cloud-synced folders (OneDrive, Google Drive, Dropbox and the like; Desktop and Documents may be synced by OneDrive), such as `C:\AlphaCoreMP-server`: the server rewrites its files in place at every start and update, and a syncing folder can hold them back or change them.
 
@@ -56,7 +56,7 @@ For Windows; on Linux, first do the steps under [Linux](#linux-x86-64), then sta
 4. In "Before start", set the "Match password" players type to join (required: 8 to 64 letters, digits or hyphens, starting with a letter or digit, not a common password). "Admin password" is optional (12 to 64 characters, not the match password): it unlocks the admin commands in game; the host on this computer needs none. Leave "Match shape" (the game mode) and the rest as they are.
 5. Press "Start server" ("SERVER" group, bottom bar). The headline at the top reads STARTING, with a count of seconds, while the engine loads (often about a minute). The first time, Windows may ask whether to allow "OpenJDK Platform binary": click "Allow access". LISTENING: the server is ready for players. REFUSED or FAILED: the line under it says why.
 6. Press "Copy join brick" (end of "Network"): it copies the connect code, `<address>:<port>:<match password>`, checked against the running server's port, and shows it for 45 seconds. It refuses, saying why (and calling "Players connect to" "Advertise"), while `<public IP>` is not replaced, the port is not the running server's or no server runs.
-7. Send each player the kit zip from the `kits` folder and, privately, the code: anyone who has it can join. The kit's `README.md` tells players (who need Starsector 0.98.5a-RC8 too) how to join; they press "Play" when you say GO. Each player who joins shows as a row on "Players". One player with a ship may join per internet address unless you raise "Seats per address" (see [Kicking, muting and banning players](#kicking-muting-and-banning-players)).
+7. Send each player the kit zip from the `kits` folder and, privately, the code: anyone who has it can join. The kit's `README.md` tells players (who need Starsector 0.98.5a-RC10 too) how to join; they press "Play" when you say GO. Each player who joins shows as a row on "Players". One player with a ship may join per internet address unless you raise "Seats per address" (see [Kicking, muting and banning players](#kicking-muting-and-banning-players)).
 8. When you are done, press "End match" ("MATCH" group) and confirm. Players cannot connect? See [Troubleshooting](#troubleshooting).
 
 ## Stopping the server
@@ -322,6 +322,7 @@ Admin only; the ship editor's "Ships on this server" panel sends them for you.
 
 - `knob list`: list them
 - `knob <name> show|<value>`: show or change one
+- `knob ownstream on|off|show`: players' autofire guns fire when the server's shot arrives (`on`, the default), or each player's game draws its own guess of those shots, some never fired by the server (`off`); a change prints a chat line for everyone. `match.ownAutofireStream=off` in `cc-server.properties` starts the server with it off.
 
 ### Voice chat
 
@@ -415,7 +416,7 @@ Everything below is inside this folder.
 - 2: refused before starting: one "serve-launcher refused:" line says why and what to change (see [Why a start was refused](#why-a-start-was-refused))
 - 3: a file is missing or changed - run `update.bat` again with the zip you downloaded (Linux: `sh update.sh <zip>`). `serve.bat` also ends with 3 when `jre\bin\java.exe` is missing.
 - 4: a stop (`stop.bat` or the ops GUI's "Kill (fallback)") arrived while the server was starting; nothing started. Start again when you mean to.
-- 78: the game's activation or version check on this computer refused; the line above the code says which. Activation: start the game from its launcher once, enter your key, then start the server again. Version ("cannot check the installed game"): the game folder is not Starsector 0.98.5a-RC8, or it holds the Linux download (see [Linux (x86-64)](#linux-x86-64)). Unlike code 1, the launcher does not retry after this one.
+- 78: the game's activation or version check on this computer refused; the line above the code says which. Activation: start the game from its launcher once, enter your key, then start the server again. Version ("cannot check the installed game"): the game folder is not Starsector 0.98.5a-RC10, or it holds the Linux download (see [Linux (x86-64)](#linux-x86-64)). Unlike code 1, the launcher does not retry after this one.
 - 130: Ctrl+C in the `serve.bat` window stopped the server.
 
 ## Why a start was refused

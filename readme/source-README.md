@@ -1,6 +1,6 @@
 # AlphaCoreMP
 
-AlphaCoreMP is a multiplayer mod for Starsector 0.98.5a-RC8, together with the dedicated server that runs its
+AlphaCoreMP is a multiplayer mod for Starsector 0.98.5a-RC10, together with the dedicated server that runs its
 battles. This tree is the source of both. Each player flies their own ship: together against AI ships or in two
 teams against each other, depending on the match the host picks. The server package's own match holds 32 players
 defending a station against waves of AI ships (the host can switch it to two player teams); the other included
@@ -13,7 +13,7 @@ For readers who know their way around - everything here is covered in full below
 - To play, you do not need this source: use the joiner kit. To host on the released server, use
   the server package. This tree is for building the mod and the server, or for hosting on your own build.
 - Build, from the tree's root folder (the one holding `build.ps1`), on Windows or Linux with PowerShell 7,
-  Starsector 0.98.5a-RC8, a JDK 17 or newer and a JDK 25:
+  Starsector 0.98.5a-RC10, a JDK 17 or newer and a JDK 25:
 
       .\build.ps1 -GameDir "<Starsector folder>" -Jdk17Bin "<JDK 17>\bin" -Jdk25Bin "<JDK 25>\bin"
 
@@ -53,7 +53,7 @@ The build runs on Windows or Linux, installs nothing and writes nothing into the
 - PowerShell 7 (`pwsh`). On Windows, not the older Windows PowerShell that comes with Windows. On Linux, install it
   as Microsoft describes (apt or dnf packages, or a tar.gz):
   https://learn.microsoft.com/powershell/scripting/install/installing-powershell-on-linux
-- Starsector 0.98.5a-RC8's game files: the build compiles against the game's jars; nothing from the game is copied
+- Starsector 0.98.5a-RC10's game files: the build compiles against the game's jars; nothing from the game is copied
   into this tree. On Windows, the installed game. On Linux, a copy of the Windows install's `starsector-core`
   folder (`scp` or a USB stick, about 220 MB): the Linux download of the same version is a different build of the
   game, which the mod does not compile against and the server refuses to start on.
@@ -165,14 +165,18 @@ address and the game has no place to type one. To play on your build,
 
 This is a pre-release, and a player will still see these:
 
-- Brief "ghost" bursts from your own autofire guns: shots the server did not fire.
+- Brief "ghost" bursts from your own autofire guns: shots the server did not fire. Firing autofire guns on the server's shots (on by default) cuts some of them, not all; with a host's `/knob ownstream off` more show.
+- With autofire on the server's shots (the default), your autofire guns start about one ping late after a weapon-group switch, an autofire toggle and the like. Some shots (up to about 1 in 4 at very high frame rates) are drawn without recoil or barrel movement, or start a little off the barrel or at a small angle to it.
 - Damage shown on an enemy that is then taken back: about a tenth of the damage shown on ships, about half on fighters.
-- A ship flying into the battle may still show its travel drive about a second too long: the fix is new, and no test has yet shown it cutting a late drive short.
 - Fire is sent to the server only from its first binding, and only from a single key (not right Ctrl, Shift or Alt) or a mouse button.
 - In a fortress match, `/module` may still list a station module destroyed in battle as free: the fix is covered by automated tests only.
 - With a mod that changes a fortress station's modules, `/module` can list a changed module as free until a claim on it is turned down at the claimant's next respawn, then as destroyed. Covered by automated tests only.
 - On Linux, the voice chat's delay to the speaker has not been measured.
 - Over a long session, especially with carriers, the player's game can still grow in memory: 0.7.3 frees most ships that leave the battle, but growth over hours has not been re-measured.
+- A late fast shot is moved ahead along its path (up to 0.2 s); the stretch it skips is not checked for hits, so on your screen it can pass through a fighter, missile or thin hull there, or show its hit a little off.
+- Teleport jumps (phase skimmer, Hyperion): the landing can end in a short snap (Hyperion from about 100 ms, skimmer at a high ping), larger if a ship bumps you mid-jump; a refused jump shows your ship at the wrong spot for up to 0.75 s; now and then a jump lands in two steps, or a third press makes no jump.
+- A hand-fired shot that fails the server's start-point check starts at the server's gun, not where your screen drew it, so now and then one shot flies or hits differently on the server (more often at point-blank range).
+- Above about 600 frames a second (it varies by ship), an elite-Helmsmanship carrier with fighters set to engage can speed up on your screen, then be pulled back: the server gives no boost. Not measured.
 
 ## For mod authors: the pilot contract
 

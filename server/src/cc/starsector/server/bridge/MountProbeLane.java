@@ -3,6 +3,7 @@ package cc.starsector.server.bridge;
 import static cc.starsector.server.bridge.EngineCombatBinding.asBoolean;
 import static cc.starsector.server.bridge.EngineCombatBinding.numberAsFloat;
 
+import cc.starsector.server.runtime.ServerConfig;
 import cc.starsector.server.runtime.SimTickRate;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
@@ -114,6 +115,9 @@ final class MountProbeLane {
     private int flyInUnresolved;
     private final Method shipGetWeaponGroupsCopy; // nullable: group/autofire mirror unavailable
     private final Method shipGetSelectedGroupAPI; // nullable: group mirror unavailable
+    private final Method weaponGroupIsAutofiring; // nullable: the discharge AUTO bit stays clear
+    /** Throws of the discharge AUTO read (saturating; the first logged; no round-line token). */
+    private int groupAutofireReadErrors;
     /**
      * {@code ProjectileWeaponSpecAPI.getChargeTime()} (public API),
      * resolved off the bound
@@ -132,6 +136,20 @@ final class MountProbeLane {
      *
      */
     private final MirvSpecReads mirvSpecReads;
+
+    /**
+     * The charge-cadence ledger for every weapon this lane serves: an INSTANCE, not a static holder,
+     * because a test JVM builds many bindings while production builds one lane per server JVM (a
+     * static would share entries across unrelated bindings). Born empty with the lane, it lives
+     * across every round of the JVM: a round restart clears it on its first tick (the tick count
+     * restarts). Sim thread only (it has no lock). Its slack runs in the mode {@link #chargeBlockGateOn}
+     * reads at construction (a counting shadow by default, or the gate).
+     */
+    private final ChargeCadenceLedger chargeLedger;
+
+    /** Read names whose fail-open fault has been logged (one row per read name per JVM). */
+    private static final java.util.Set<String> CHARGE_LEDGER_FAULTS_LOGGED =
+            java.util.concurrent.ConcurrentHashMap.newKeySet();
     private int mirvSpecReadErrors;
 
     /**
@@ -179,9 +197,15 @@ final class MountProbeLane {
         this.fireLockBlockedKey = b.fireLockBlockedKey;
         this.shipGetWeaponGroupsCopy = b.shipGetWeaponGroupsCopy;
         this.shipGetSelectedGroupAPI = b.shipGetSelectedGroupAPI;
+        this.weaponGroupIsAutofiring = b.weaponGroupIsAutofiring;
         this.vector2fCtor = b.vector2fCtor;
         this.projSpecGetChargeTime = resolveProjSpecGetChargeTime(b.projectileWeaponSpecApi);
         this.mirvSpecReads = resolveMirvSpecReads(b.weaponGetSpec);
+        // The hop track's settings resolve and print once per JVM; a later construction's call does nothing.
+        cc.starsector.server.runtime.AdoptServeRegistry.loadHopTrackSettings();
+        // LAST: the ledger's reads use the handle copies above.
+        this.chargeLedger = new ChargeCadenceLedger(ChargeCadenceLedger.FORGIVENESS_SECONDS,
+                ChargeCadenceLedger.DEFAULT_GRACE_SECONDS, chargeBlockGateOn(), new LedgerReads(b.weaponIsFiring));
     }
 
     /**
@@ -385,6 +409,12 @@ final class MountProbeLane {
             public boolean declaredRayInArc(int mountIndex, float muzzleX, float muzzleY, float bearingDeg) {
                 return declaredRayInArcNow(shipForWireIdOrNull(shipId), mountIndex,
                         muzzleX, muzzleY, bearingDeg);
+            }
+
+            /** The charge gate's live answer: see {@link MountProbeLane#mountChargePaidNow(Object, int)}. */
+            @Override
+            public boolean mountChargePaidNow(int mountIndex) {
+                return MountProbeLane.this.mountChargePaidNow(shipForWireIdOrNull(shipId), mountIndex);
             }
         };
     }
@@ -684,10 +714,20 @@ final class MountProbeLane {
      * The bearing read shared by the adopt serve fence and the continuation-credit fence: a far
      * point down the DECLARED ray ({@code muzzle + 1000·û(bearing)}) through the engine's own
      * {@code distanceFromArc} (the weaponsThatWouldBeFiredAtPoint read), so the answer
-     * is angular off-arc degrees.
+     * is angular off-arc degrees; a bearing outside the bound whose home is
+     * {@link cc.starsector.server.runtime.AdoptServeRegistry#declaredBearingInBound} answers
+     * positive infinity instead, so both fences refuse it (the adopt law as off-arc, the credit
+     * fence as not finite).
      */
     private float declaredRayArcDistDeg(Object weapon, float muzzleX, float muzzleY, float bearingDeg)
             throws ReflectiveOperationException {
+        // Refused BEFORE any trigonometry, never repaired. The far
+        // point below is built in double radians while the engine turns a facing into a direction in
+        // float radians without normalising it, so past the bound the line tested here would not be the
+        // line the engine flies. NaN and both infinities are out of bound too.
+        if (!cc.starsector.server.runtime.AdoptServeRegistry.declaredBearingInBound(bearingDeg)) {
+            return Float.POSITIVE_INFINITY;
+        }
         double brgRad = Math.toRadians(bearingDeg);
         Object farPoint = vector2fCtor.newInstance(
                 muzzleX + (float) (1000.0 * Math.cos(brgRad)),
@@ -711,6 +751,327 @@ final class MountProbeLane {
             System.out.println("pilot-fire-decl futile-belt off reason=isInBurst-unresolved err="
                     + t.getClass().getSimpleName());
             return null;
+        }
+    }
+
+    /**
+     * The charge gate's production answer for one mount: may its declared shot be pre-paid now?
+     * The weapon resolves exactly as {@link #mountDischargeableNow} resolves it (a null ship, a bad
+     * index, an unbound handle or a non-list weapon read answers TRUE), then
+     * {@link ChargeCadenceLedger#chargePaid} answers. A throw here answers TRUE and logs once per JVM:
+     * a broken seam never wedges an honest player.
+     */
+    private boolean mountChargePaidNow(Object ship, int mountIndex) {
+        if (ship == null || mountIndex < 0 || shipGetAllWeapons == null
+                || weaponGetCooldownRemaining == null || weaponIsFiring == null) {
+            return true;
+        }
+        try {
+            Object raw = shipGetAllWeapons.invoke(ship);
+            if (!(raw instanceof List<?> weapons) || mountIndex >= weapons.size()) {
+                return true;
+            }
+            return chargeLedger.chargePaid(weapons.get(mountIndex));
+        } catch (Throwable t) {
+            chargeLedgerFault("gate-weapon", t);
+            return true;
+        }
+    }
+
+    /**
+     * The ledger's once-a-step tick: the serve's step calls it BEFORE its apply loop, so before any
+     * charge gate read, pre-pay or ray post of the step; sim thread only.
+     */
+    void chargeLedgerTick(long simTick, float stepAmount) {
+        chargeLedger.tick(simTick, stepAmount);
+    }
+
+    /** The ledger's cumulative round-line tokens (they start with a space): see {@link ChargeCadenceLedger#tokens}. */
+    String chargeLedgerTokens() {
+        return chargeLedger.tokens();
+    }
+
+    /**
+     * The charge ledger's slack mode, read once per lane at construction: {@code shadow} (the default)
+     * computes and counts the slack while the credit alone gates, so no fire decision moves; {@code gate}
+     * ANDs the slack into the charge gate. An unknown value THROWS naming the key, so a typo fails the
+     * boot instead of silently picking a mode.
+     */
+    static boolean chargeBlockGateOn() {
+        String mode = ServerConfig.resolve(
+                "cc.server.chargeBlockGate", "CC_SERVER_CHARGE_BLOCK_GATE", "server.chargeBlockGate", "shadow");
+        return switch (mode) {
+            case "shadow" -> false;
+            case "gate" -> true;
+            default -> throw new IllegalArgumentException(
+                    "cc.server.chargeBlockGate must be 'shadow' or 'gate'; got '" + mode + "'");
+        };
+    }
+
+    /** One bounded row per read name per JVM (the read name + the exception's SimpleName, its cause's for a wrapped one). */
+    private static void chargeLedgerFault(String read, Throwable t) {
+        if (CHARGE_LEDGER_FAULTS_LOGGED.add(read)) {
+            Throwable shown = t instanceof java.lang.reflect.InvocationTargetException && t.getCause() != null
+                    ? t.getCause() : t;
+            System.out.println("charge-ledger read-fault read=" + read + " err=" + shown.getClass().getSimpleName()
+                    + " fail=open logged=once");
+        }
+    }
+
+    /**
+     * The charge-cadence ledger's live engine reads ({@link ChargeCadenceLedger.Reads}), through the
+     * public combat API. The extra handles resolve ONCE, off the interface that declares the
+     * binding's {@code isFiring} handle (WeaponAPI in production): {@code getShip} / {@code getType}
+     * there, {@code getMutableStats} / {@code isAlive} / {@code isHulk} on its ship type, the three
+     * RoF mults + {@code getTimeMult} on the stats type, {@code getModifiedValue} on the stat type,
+     * then {@code isForceNoFireOneFrame} on the weapon type and {@code getState} on the return type of
+     * the binding's ship {@code getSystem} handle (looked up last, so an earlier miss stays the one row).
+     * A null base leaves them quietly null; a failed lookup on a present base logs ONE row.
+     *
+     * <p>Fail direction (the ledger's law: a broken seam OPENS the gate AND counts): every read but
+     * {@code burstSize} THROWS on a failure, so the ledger drops that weapon's entry (full credit)
+     * and counts {@code chg_faults}; {@code rof} / {@code timeMult} also log one row per read name
+     * per JVM. No read answers a guess: a mult read as 1 NARROWS the gate for an honest player under
+     * an RoF or time-mult buff, a broken {@code isFiring} read as idle credits a machine that may be
+     * firing, and a chargeTime read as "nothing to gate" opens it uncounted.
+     *{@code burstSize} answers 1: it only
+     * sizes the serve-frame correction.
+     *
+     * <p>{@code fireBlocked} fails the OPPOSITE way: it THROWS on an unresolved handle, a reflective
+     * failure, a null ship or flux tracker, a non-boolean flag or a non-enum system state, and the
+     * ledger answers NOT blocked and counts {@code chg_block_faults}; it never drops the entry. A null
+     * system is no system: not blocked, no fault. It reads only the states that ABORT a running
+     * chargeup: the ship overloaded or venting, the weapon disabled, a ship system's forced idle. The
+     * states that KEEP the chargeup are out of the read (phase / cloak, the bare force-no-fire flag,
+     * flux short, no ammo): they stay the credit's idle gap, the slack crediting their steps like any
+     * idle step.
+     *
+     * <p>The forced idle has no getter ({@code forceIdle} is a void command), so it reads as the
+     * weapon's force-no-fire flag AND its ship's system in state {@code IN}: vanilla's one
+     * {@code forceIdle} caller sets the flag beside it in that state, while a system that sets the flag
+     * ALONE keeps the chargeup (Lidar Array in ACTIVE / OUT, Fragment Volley in ACTIVE), so neither the
+     * flag alone nor the state alone reads blocked.
+     * The flag lives one frame yet is up at the ledger's read:
+     * the ship's advance runs its weapons (whose advance clears the flag first) BEFORE its system,
+     * whose advance steps its state and then runs the script that sets the flag for that state, and
+     * the serve reads the ledger before the next engine frame.
+     *
+     *
+     *
+     * <p>The RoF mult mirrors the engine weapon's own pick: the weapon's spec type selects the
+     * ballistic / energy / missile mult off its ship's stats, any other type reads 1.
+     *
+     *
+     */
+    private final class LedgerReads implements ChargeCadenceLedger.Reads {
+        private final Method weaponGetShip;
+        private final Method weaponGetType;
+        private final Method shipGetMutableStats;
+        private final Method shipIsAlive;
+        private final Method shipIsHulk;
+        private final Method statsBallisticRof;
+        private final Method statsEnergyRof;
+        private final Method statsMissileRof;
+        private final Method statsTimeMult;
+        private final Method statGetModifiedValue;
+        private final Method weaponIsForceNoFire;
+        private final Method systemGetState;
+        private String firstMiss;
+        private String firstMissErr;
+
+        LedgerReads(Method isFiringHandle) {
+            Class<?> weaponApi = isFiringHandle == null ? null : isFiringHandle.getDeclaringClass();
+            weaponGetShip = look(weaponApi, "getShip");
+            weaponGetType = look(weaponApi, "getType");
+            Class<?> shipApi = returnTypeOrNull(weaponGetShip);
+            shipGetMutableStats = look(shipApi, "getMutableStats");
+            shipIsAlive = look(shipApi, "isAlive");
+            shipIsHulk = look(shipApi, "isHulk");
+            Class<?> statsApi = returnTypeOrNull(shipGetMutableStats);
+            statsBallisticRof = look(statsApi, "getBallisticRoFMult");
+            statsEnergyRof = look(statsApi, "getEnergyRoFMult");
+            statsMissileRof = look(statsApi, "getMissileRoFMult");
+            statsTimeMult = look(statsApi, "getTimeMult");
+            statGetModifiedValue = look(returnTypeOrNull(statsTimeMult), "getModifiedValue");
+            weaponIsForceNoFire = look(weaponApi, "isForceNoFireOneFrame");
+            systemGetState = look(returnTypeOrNull(fireLockGetSystem), "getState");
+            if (firstMiss != null) {
+                System.out.println("charge-ledger reads-unresolved first=" + firstMiss + " err=" + firstMissErr
+                        + " fail=open");
+            }
+        }
+
+        private Method look(Class<?> owner, String name) {
+            if (owner == null) {
+                return null;
+            }
+            try {
+                return owner.getMethod(name);
+            } catch (Throwable t) {
+                if (firstMiss == null) {
+                    firstMiss = name;
+                    firstMissErr = t.getClass().getSimpleName();
+                }
+                return null;
+            }
+        }
+
+        private Class<?> returnTypeOrNull(Method m) {
+            return m == null ? null : m.getReturnType();
+        }
+
+        private boolean readBoolean(Method handle, Object target, String read) {
+            if (handle == null) {
+                throw new IllegalStateException(read + "-unresolved");
+            }
+            Object raw;
+            try {
+                raw = handle.invoke(target);
+            } catch (ReflectiveOperationException e) {
+                throw new IllegalStateException(read + "-threw", e);
+            }
+            if (raw instanceof Boolean b) {
+                return b;
+            }
+            throw new IllegalStateException(read + "-non-boolean");
+        }
+
+        /** A stat's modified value; non-finite or {@code <= 0} reads 1. An unresolved handle or a non-number THROWS. */
+        private float statMult(Method stat, Object stats, String read) throws ReflectiveOperationException {
+            if (stat == null || statGetModifiedValue == null) {
+                throw new IllegalStateException(read + "-stat-unresolved");
+            }
+            if (!(statGetModifiedValue.invoke(stat.invoke(stats)) instanceof Number n)) {
+                throw new IllegalStateException(read + "-non-number");
+            }
+            float f = n.floatValue();
+            return f > 0f && Float.isFinite(f) ? f : 1f;
+        }
+
+        @Override
+        public boolean firing(Object weapon) {
+            return readBoolean(weaponIsFiring, weapon, "isFiring");
+        }
+
+        @Override
+        public float chargeTime(Object weapon) {
+            return WeaponChargeupPreAdvance.liveChargeTimeOrThrow(weapon);
+        }
+
+        @Override
+        public float rof(Object weapon) {
+            if (weaponGetShip == null || weaponGetType == null || shipGetMutableStats == null) {
+                throw new IllegalStateException("rof-unresolved");
+            }
+            try {
+                if (!(weaponGetType.invoke(weapon) instanceof Enum<?> type)) {
+                    throw new IllegalStateException("rof-type-non-enum");
+                }
+                Method mult;
+                switch (type.name()) {
+                    case "BALLISTIC" -> mult = statsBallisticRof;
+                    case "ENERGY" -> mult = statsEnergyRof;
+                    case "MISSILE" -> mult = statsMissileRof;
+                    default -> {
+                        return 1f; // the engine's default branch: any other type fires at mult 1
+                    }
+                }
+                return statMult(mult, shipGetMutableStats.invoke(weaponGetShip.invoke(weapon)), "rof");
+            } catch (Throwable t) {
+                chargeLedgerFault("rof", t);
+                throw new IllegalStateException("rof-unreadable", t);
+            }
+        }
+
+        @Override
+        public float timeMult(Object ship) {
+            if (shipGetMutableStats == null) {
+                throw new IllegalStateException("timeMult-unresolved");
+            }
+            try {
+                return statMult(statsTimeMult, shipGetMutableStats.invoke(ship), "timeMult");
+            } catch (Throwable t) {
+                chargeLedgerFault("timeMult", t);
+                throw new IllegalStateException("timeMult-unreadable", t);
+            }
+        }
+
+        @Override
+        public boolean alive(Object ship) {
+            return readBoolean(shipIsAlive, ship, "isAlive") && !readBoolean(shipIsHulk, ship, "isHulk");
+        }
+
+        /**
+         * The weapon's own engine refuses its trigger on the step about to run, for a state that aborts
+         * a running chargeup (the class doc's list). Every handle is checked first, so one unresolved
+         * handle faults every read, never only the reads that reach it; the flag is read before the
+         * system, so the common read costs no system call.
+         */
+        @Override
+        public boolean fireBlocked(Object weapon) {
+            if (weaponGetShip == null || shipGetFluxTracker == null || fluxIsOverloaded == null
+                    || fluxIsVenting == null || weaponIsDisabled == null || weaponIsForceNoFire == null
+                    || fireLockGetSystem == null || systemGetState == null) {
+                throw new IllegalStateException("fireBlocked-unresolved");
+            }
+            Object ship = readNonNull(weaponGetShip, weapon, "getShip");
+            Object tracker = readNonNull(shipGetFluxTracker, ship, "getFluxTracker");
+            if (readBoolean(fluxIsOverloaded, tracker, "isOverloaded")
+                    || readBoolean(fluxIsVenting, tracker, "isVenting")
+                    || readBoolean(weaponIsDisabled, weapon, "isDisabled")) {
+                return true;
+            }
+            if (!readBoolean(weaponIsForceNoFire, weapon, "isForceNoFireOneFrame")) {
+                return false;
+            }
+            Object system = readObject(fireLockGetSystem, ship, "getSystem");
+            if (system == null) {
+                return false; // no ship system, so no forced idle: not a fault
+            }
+            if (!(readObject(systemGetState, system, "getState") instanceof Enum<?> state)) {
+                throw new IllegalStateException("getState-non-enum");
+            }
+            return "IN".equals(state.name());
+        }
+
+        /** One reflective read; a reflective failure THROWS (the calling read's fail direction applies). */
+        private Object readObject(Method handle, Object target, String read) {
+            try {
+                return handle.invoke(target);
+            } catch (ReflectiveOperationException e) {
+                throw new IllegalStateException(read + "-threw", e);
+            }
+        }
+
+        private Object readNonNull(Method handle, Object target, String read) {
+            Object value = readObject(handle, target, read);
+            if (value == null) {
+                throw new IllegalStateException(read + "-null");
+            }
+            return value;
+        }
+
+        @Override
+        public boolean birthSeen(Object ship, int mountIndex) {
+            return !cc.starsector.server.runtime.FireBirthSink.enabled()
+                    || !cc.starsector.server.runtime.AdoptServeRegistry.pendingFor(ship, mountIndex);
+        }
+
+        @Override
+        public int burstSize(Object weapon) {
+            if (weaponGetSpec == null || projectileWeaponSpecApi == null || projSpecGetBurstSize == null) {
+                return 1;
+            }
+            try {
+                Object spec = weaponGetSpec.invoke(weapon);
+                if (!projectileWeaponSpecApi.isInstance(spec)) {
+                    return 1;
+                }
+                return projSpecGetBurstSize.invoke(spec) instanceof Integer n ? Math.max(1, n) : 1;
+            } catch (Throwable t) {
+                chargeLedgerFault("burstSize", t);
+                return 1;
+            }
         }
     }
 
@@ -925,37 +1286,70 @@ final class MountProbeLane {
     /**
      * The production {@link PilotApplyState.MountFireDriver} — the OPTION-A
      * adopt serve (a scoped force-fire exception). Cache-free
-     * per-call wire-id lookup like {@link #mountReadinessProbeForShip}; the per-mount rate
-     * memory lives in the closure (one apply state per round ⇒ the memory dies with the round,
-     * no cross-round tick-clock staleness). Fake bindings leave the seams unbound, so every
+     * per-call wire-id lookup like {@link #mountReadinessProbeForShip}; the driver holds the
+     * seat's wire id and nothing else. Fake bindings leave the seams unbound, so every
      * ray head rejects {@code adopt-seam} LOUD — the adopt lane is fail-CLOSED end to end,
      * deliberately unlike the press path's fail-open law (a guessed press only wastes a press;
      * a guessed FORCED fire would be a server-minted shot the client never committed).
      */
     public PilotApplyState.MountFireDriver mountFireDriverForShip(final long shipId) {
-        return (simTick, head) -> adoptForceFireNamedMount(
-                shipForWireIdOrNull(shipId), simTick, head);
+        return new SeatFireDriver(shipId);
+    }
+
+    /**
+     * The production driver as a named class, because the
+     * seam has two forms and a lambda carries one. The form without track values serves with
+     * none (arrival not known, echo 0, the age cap alone); either way the posted ray names its
+     * seat. {@code shipId} is the seat's wire id, above 0 for a hull holder.
+     */
+    private final class SeatFireDriver implements PilotApplyState.MountFireDriver {
+        private final long shipId;
+
+        SeatFireDriver(long shipId) {
+            this.shipId = shipId;
+        }
+
+        @Override
+        public String forceFireNamedMount(long simTick,
+                cc.starsector.server.runtime.FireDischargeDeclaration head) {
+            return forceFireNamedMount(simTick, head, -1L, 0, Long.MIN_VALUE);
+        }
+
+        @Override
+        public String forceFireNamedMount(long simTick,
+                cc.starsector.server.runtime.FireDischargeDeclaration head,
+                long arrivalTick, int echoMaxTicks, long oldestTick) {
+            return adoptForceFireNamedMount(shipForWireIdOrNull(shipId), simTick, head,
+                    shipId, arrivalTick, echoMaxTicks, oldestTick);
+        }
     }
 
     /**
      * Validate + serve one ray-carrying declaration by force-firing its NAMED mount
      * ({@code WeaponAPI.setForceFireOneFrame(true)} — engine consume is one-shot self-clearing
      * with ammo/cooldown/flux gates preserved, so S1
-     * resource authority survives; an engine-refused force-fire leaves the head pending for
-     * the ε-clock retry). Returns {@code null} = force-fire issued + ray posted to
+     * resource authority survives for flux / ammo / cooldown; an engine-refused force-fire leaves
+     * the head pending for the ε-clock retry. The chargeup is pre-paid below and its rate is held
+     * by {@link ChargeCadenceLedger}: a pre-paid chargeup must be covered by idle time the weapon's
+     * own machine spent, so a declared stream cannot skip chargeups).
+     * Returns {@code null} = force-fire issued + ray posted to
      * {@link cc.starsector.server.runtime.AdoptServeRegistry} for the in-callback newborn
      * re-pose; else the LOUD reject reason ({@code adopt-range/adopt-eps/adopt-arc/adopt-speed/
      * adopt-seam}) — fail-CLOSED including every unreadable seam.
      * The tick-based per-mount rate cap ({@code adopt-rate}) is RETIRED — the
      * engine's own cooldown gate on a force-fire (the engine's force-fire consume keeps
-     * {@code getCooldownRemaining} authority) plus the readiness probe ARE the physical rate
-     * floor; a spec-derived tick cap sat ABOVE the live floor under ROF stat mults (Accelerated
+     * {@code getCooldownRemaining} authority) plus the readiness probe ARE the physical REFIRE
+     * floor (the chargeup is pre-paid, so its rate is the {@link ChargeCadenceLedger}'s); a spec-derived tick cap sat ABOVE the live floor under ROF stat mults (Accelerated
      * Ammo Feeder 2× · armoredweapons S-mod 1.1× ⇒ 55-tick volleys vs a 60-tick cap) and
      * dropped REAL volleys LOUD ({@code adopt_rejects=52(adopt-rate:52)}), the
      * HVEL desync seed.
+     * The ray is posted with {@code seatWireId} (the seat's
+     * wire id, above 0 for a hull holder) and the caller's three track values, which only the
+     * birth's hop gate reads; none of the four moves this method's verdict.
      */
     private String adoptForceFireNamedMount(Object ship, long simTick,
-            cc.starsector.server.runtime.FireDischargeDeclaration head) {
+            cc.starsector.server.runtime.FireDischargeDeclaration head,
+            long seatWireId, long arrivalTick, int echoMaxTicks, long oldestTick) {
         if (ship == null || shipGetAllWeapons == null || weaponGetLocation == null
                 || weaponSetForceFireOneFrame == null || weaponDistanceFromArc == null
                 || vector2fCtor == null) {
@@ -1003,8 +1397,13 @@ final class MountProbeLane {
             // weapon's chargeup before it declared — pre-pay it on the engine's own state machine
             // so the forced fire discharges on this advance like a chargeup-0 gun (a live test
             // measured +16-19 ticks for a 0.25-s gun vs +4-5 for chargeup-0). Fail-closed inside:
-            // UNBOUND = one loud row and the lane behaves as before; never throws.
-            WeaponChargeupPreAdvance.preAdvance(weapon, weaponGetSpec, head.shipId(), mount);
+            // UNBOUND = one loud row and the lane behaves as before; never throws. A positive pre-pay
+            // is booked on the charge-cadence ledger BEFORE the ray post below (the next tick's birth
+            // read sees the post); onPrepaid never throws.
+            float paid = WeaponChargeupPreAdvance.preAdvance(weapon, weaponGetSpec, head.shipId(), mount);
+            if (paid > 0f) {
+                chargeLedger.onPrepaid(weapon, ship, mount, paid);
+            }
             // PDCL v5: the posted ray is the SHIP-frame launch ray (fired
             // bearing + relative launch speed) — the emitter composes the newborn's velocity as
             // serverShipVel + speed·û(bearing). The sub-floor server recompose is
@@ -1012,7 +1411,8 @@ final class MountProbeLane {
             // relative speed IS 50.0 (float noise below the old floor would have re-posed it at
             // |shipVel + 400·û|).
             cc.starsector.server.runtime.AdoptServeRegistry.post(ship, mount,
-                    head.muzzleX(), head.muzzleY(), head.bearingDeg(), head.speed(), simTick);
+                    head.muzzleX(), head.muzzleY(), head.bearingDeg(), head.speed(), simTick,
+                    seatWireId, head.clientTick(), arrivalTick, echoMaxTicks, oldestTick);
             return null;
         } catch (Throwable t) {
             return "adopt-seam"; // fail-CLOSED: an unreadable seam never serves a forced shot
@@ -1359,25 +1759,93 @@ final class MountProbeLane {
 
     /** Mount ordinal → owning group ordinal on a resolved ship; -1 = unresolvable (legacy pairing). */
     int groupOrdinalForMountOnShip(Object ship, int mountIndex) {
-        if (mountIndex < 0 || shipGetAllWeapons == null || shipGetWeaponGroupFor == null
-                || shipGetWeaponGroupsCopy == null) {
-            return -1;
-        }
-        Object rawWeapons = invoke(shipGetAllWeapons, ship, "ShipAPI.getAllWeapons");
-        if (!(rawWeapons instanceof List<?>)) {
-            return -1;
-        }
-        List<?> weapons = (List<?>) rawWeapons;
-        if (mountIndex >= weapons.size()) {
-            return -1; // bounds miss (V4 parity fault or stale declaration) — legacy pairing
-        }
-        Object group = invoke(shipGetWeaponGroupFor, ship, "ShipAPI.getWeaponGroupFor",
-                weapons.get(mountIndex));
+        Object group = owningGroupOrNull(ship, mountIndex);
         if (group == null) {
             return -1;
         }
         List<?> groups = weaponGroupsCopyOrNull(ship);
         return groups == null ? -1 : groups.indexOf(group);
+    }
+
+    /**
+     * The group object owning {@code mountIndex} on a resolved ship (the engine answers the FIRST group
+     * listing the mount's weapon), or null: unbound seams (every fake binding), a non-list weapon read, a
+     * bounds miss, an ungrouped weapon. A failing reflective read throws, as it always did. Its body is the
+     * former head of {@link #groupOrdinalForMountOnShip}, unchanged, shared so the discharge read below
+     * resolves the very same group.
+     */
+    private Object owningGroupOrNull(Object ship, int mountIndex) {
+        if (mountIndex < 0 || shipGetAllWeapons == null || shipGetWeaponGroupFor == null
+                || shipGetWeaponGroupsCopy == null) {
+            return null;
+        }
+        Object rawWeapons = invoke(shipGetAllWeapons, ship, "ShipAPI.getAllWeapons");
+        if (!(rawWeapons instanceof List<?>)) {
+            return null;
+        }
+        List<?> weapons = (List<?>) rawWeapons;
+        if (mountIndex >= weapons.size()) {
+            return null; // bounds miss (V4 parity fault or stale declaration) — legacy pairing
+        }
+        return invoke(shipGetWeaponGroupFor, ship, "ShipAPI.getWeaponGroupFor", weapons.get(mountIndex));
+    }
+
+    /**
+     * The AUTO flag of {@link #groupOrdinalAndAutofireForMountOnShip}'s packed answer: bit 30, far above any
+     * group ordinal (a hull carries a handful of groups), so a flagged answer stays non-negative and -1 stays
+     * the one unresolved value. The runtime's discharge dispatch decodes it with a constant of the same value.
+     */
+    static final int GROUP_AUTOFIRING_BIT = 1 << 30;
+
+    /**
+     * The post-step discharge dispatch's ONE group read: the owning-group ordinal exactly as
+     * {@link #groupOrdinalForMountOnShip} answers it (same reads in the same order, same -1 law, a failing
+     * ordinal read still throws), plus {@link #GROUP_AUTOFIRING_BIT} when that SAME group object answers
+     * {@code isAutofiring()} at this read. Range: -1 (unresolvable), else an ordinal in
+     * {@code [0, groupCount)} with the bit optionally set.
+     * <p>WHY read live and not memoised per hull tenure: the engine shrinks a hull's group list inside a
+     * tenure (a permanent weapon malfunction drops the weapon from its group and removes a group it
+     * empties, so every later group's ordinal shifts; a hull split clears the list), so a memoised ordinal
+     * could disagree with this live one.
+     * The autofire half rides the group object the ordinal read
+     * already resolved: one more reflective call, no allocation. It fails soft: an unbound handle (every
+     * fake binding) or a throwing read leaves the bit clear, the throw counted and its first logged.
+     *
+     */
+    int groupOrdinalAndAutofireForMountOnShip(Object ship, int mountIndex) {
+        Object group = owningGroupOrNull(ship, mountIndex);
+        if (group == null) {
+            return -1;
+        }
+        List<?> groups = weaponGroupsCopyOrNull(ship);
+        int ordinal = groups == null ? -1 : groups.indexOf(group);
+        if (ordinal < 0) {
+            return -1;
+        }
+        return groupAutofiringOrFalse(group) ? ordinal | GROUP_AUTOFIRING_BIT : ordinal;
+    }
+
+    /**
+     * The group's live {@code isAutofiring()}; false when the handle is unbound or the read throws (counted
+     * saturating, the first logged with its cause's class name only).
+     */
+    private boolean groupAutofiringOrFalse(Object group) {
+        if (weaponGroupIsAutofiring == null) {
+            return false;
+        }
+        try {
+            return Boolean.TRUE.equals(invoke(weaponGroupIsAutofiring, group, "WeaponGroupAPI.isAutofiring"));
+        } catch (EngineCombatBinding.EngineBindingException e) {
+            if (groupAutofireReadErrors < Integer.MAX_VALUE) {
+                groupAutofireReadErrors++;
+            }
+            if (groupAutofireReadErrors == 1) {
+                Throwable cause = e.getCause() != null ? e.getCause() : e;
+                System.out.println("pilot-discharge group-autofire read-error n=1 err="
+                        + cause.getClass().getSimpleName() + " (AUTO clear; further errors counted only)");
+            }
+            return false;
+        }
     }
     /** The hull's current selected-group ordinal, or -1 (nothing selected / seams unbound). */
     int selectedGroupOrdinalOnShip(Object ship) {

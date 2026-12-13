@@ -39,8 +39,8 @@ final class HulkCutGeometryAdapter {
     private static final java.lang.invoke.VarHandle CUT_POINTS;
     private static final Throwable INIT_FAILURE;
 
-    /** The exact-ring field name, built from char codes (never raw in source). */
-    private static final String EXACT_RING_FIELD = ((char) 0xD3) + "00000";
+    /** The exact-ring field name, plain ASCII in this build. */
+    private static final String EXACT_RING_FIELD = "Object";
 
     /**
      * The three list fields below are found by NAME, which the compat

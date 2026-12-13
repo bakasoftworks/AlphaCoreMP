@@ -20,9 +20,9 @@ public final class EngineSymTestsTable {
     public static final EngineRow TESTS_TABLE_THREAT_CTOR_MOVEMENT_CLASS = EngineRow.cls("TESTS_TABLE_THREAT_CTOR_MOVEMENT_CLASS", "com/fs/starfarer/combat/ai/movement/oOOO"); //
 
     // Fighter launch bay (the FighterLaunchBayAPI impl): the landing-location call-site redirect rewrites this class.
-    public static final EngineRow TESTS_TABLE_LAUNCH_BAY_CLASS = EngineRow.cls("TESTS_TABLE_LAUNCH_BAY_CLASS", "com/fs/starfarer/combat/entities/ship/A/B"); //
+    public static final EngineRow TESTS_TABLE_LAUNCH_BAY_CLASS = EngineRow.cls("TESTS_TABLE_LAUNCH_BAY_CLASS", "com/fs/starfarer/combat/entities/ship/oOOO/C"); //
 
     // Weapon chargeup: the WeaponAPI impl, and the package its charge tracker and state machine live in.
-    public static final EngineRow TESTS_TABLE_WEAPON_IMPL_CLASS = EngineRow.cls("TESTS_TABLE_WEAPON_IMPL_CLASS", "com/fs/starfarer/combat/entities/ship/A/O0oOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOO"); //
+    public static final EngineRow TESTS_TABLE_WEAPON_IMPL_CLASS = EngineRow.cls("TESTS_TABLE_WEAPON_IMPL_CLASS", "com/fs/starfarer/combat/entities/ship/oOOO/O0oOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOO"); //
     public static final EngineRow TESTS_TABLE_SHIP_TRACKERS_PKG = EngineRow.pkg("TESTS_TABLE_SHIP_TRACKERS_PKG", "com/fs/starfarer/combat/entities/ship/trackers"); //
 }

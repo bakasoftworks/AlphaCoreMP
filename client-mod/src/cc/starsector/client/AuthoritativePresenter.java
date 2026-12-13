@@ -7,6 +7,7 @@ import com.fs.starfarer.api.combat.CollisionClass;
 import com.fs.starfarer.api.combat.CombatEngineAPI;
 import com.fs.starfarer.api.combat.CombatEntityAPI;
 import com.fs.starfarer.api.combat.DamageType;
+import com.fs.starfarer.api.combat.DamagingProjectileAPI;
 import com.fs.starfarer.api.combat.GuidedMissileAI;
 import com.fs.starfarer.api.combat.MissileAPI;
 import com.fs.starfarer.api.combat.ShipAPI;
@@ -91,9 +92,22 @@ final class AuthoritativePresenter {
     private int foeFireSkipNoBodyUsed;
     private final long[] foeFireSkipNoBodyIds = new long[FOE_FIRE_SKIP_NO_BODY_KEYS];
     private final int[] foeFireSkipNoBodyCounts = new int[FOE_FIRE_SKIP_NO_BODY_KEYS];
-    // Catch-up: presentations advanced downrange because the event aged
-    // behind the applied snapshot anchor (ageTicks > 0 at present time).
+    // Catch-up: presentations MOVED downrange because the event aged
+    // behind the applied snapshot anchor (ageTicks > 0 at present time); a ray counts only when it took a step.
     private int foeFireCatchupAdvanced; // predict_event_rebase_foe_fire_catchup_advanced
+    // The catch-up's ray copies, any role (see catchUp): took at least one own
+    // engine step; aged but took none (no reach of the engine's ray, no usable range, already fading or dealt, or an
+    // age that threw before its first step: a throw part-way keeps its steps and counts stretched); long = always 0,
+    // the catch-up poses no ray end (the meter stays for its readers).
+    private int catchupRayStretched;   // predict_event_rebase_catchup_ray_stretched
+    private int catchupRayUnstretched; // predict_event_rebase_catchup_ray_unstretched
+    private int catchupRayLong;        // predict_event_rebase_catchup_ray_long
+    // A moved ray copy older than the stream's ray age cap: placed AT the cap, short of its
+    // age; counted only when it took every one of its capped labels, never a copy cut short by a range stop or a throw.
+    //
+    private int catchupRayAgeCapped;   // predict_event_rebase_catchup_ray_age_capped
+    // The own engine steps the catch-up's ray copies took, summed.
+    private long catchupRaySteps;      // predict_event_rebase_catchup_ray_steps
     // Ammo decrement-on-present (see decrementPresentedAmmo).
     private int foeFireAmmoDecremented; // predict_event_rebase_foe_fire_ammo_decremented
     private int foeFireAmmoRearmed;     // predict_event_rebase_foe_fire_ammo_rearmed (dry mount presented again)
@@ -149,12 +163,38 @@ final class AuthoritativePresenter {
      */
     private int foeFireMuzzleDriftFallback;   // predict_event_rebase_foe_fire_muzzle_drift_fallback
     private int ownAdoptMuzzleDriftFallback;  // predict_event_rebase_own_adopt_muzzle_drift_fallback
+    // the own-stream role's share: counted only, read through its getter (no printed meter reads it)
+    private int ownStreamMuzzleDriftFallback;
     private static boolean muzzleDriftWarned;
     // OWN-role adopted presentations share the spawn core below
     // but keep their own capped log lines — the foe counters above stay foe-only (frozen rule:
     // "foe counters/log untouched"; the plugin owns adopt_count/adopt_skip_unresolved off the
     // return value, so the presenter adds no own-role counters of its own).
     private int ownAdoptLogLines;
+    /**
+     * The spawn core's three roles. The two own roles route alike (no foe counter, no onFire
+     * relay, no presented-ammo write); the own-STREAM role differs in these things only: its ray takes the wire
+     * birth-speed term as a foe ray does, it leaves a skip TOKEN instead of a row, it never touches the own-adopt
+     * row cap (the stream writes its own row per round on its own budget), it counts its own muzzle-drift
+     * fallbacks, and a throw after its round was spawned still hands that round back.
+     */
+    static final int ROLE_FOE = 0;
+    static final int ROLE_OWN_ADOPT = 1;
+    static final int ROLE_OWN_STREAM = 2;
+    /** Why the own-stream role drew nothing, one fixed token per null return of the core. */
+    static final String STREAM_SKIP_BODY = "body";
+    static final String STREAM_SKIP_MOUNT = "mount";
+    static final String STREAM_SKIP_BEAM = "beam";
+    static final String STREAM_SKIP_THREW = "threw";
+    static final String STREAM_SKIP_NULL = "null";
+    /** The last own-stream present's skip token (null = it drew a round) and its applied-muzzle cross-check. */
+    private String ownStreamSkip;
+    private float ownStreamMuzzleXcheckU = Float.NaN;
+    /** Muzzle FX pieces the own-stream role skipped (counted, never a row: the own-adopt cap is not its to spend). */
+    private int ownStreamFxSkips;
+    /** Own-stream presents that threw AFTER their round was spawned: the round was handed back all the same
+     *  (counted, never a row). */
+    private int ownStreamSpawnThrew;
     // guided-missile seeker handoff: applied vs no-candidate, plus the
     // one-shot-per-AI-class premise log ("the factory DID attach a seeker") for the re-watch.
     private int seekerHandoffApplied;
@@ -296,6 +336,26 @@ final class AuthoritativePresenter {
 
     int foeFireCatchupAdvanced() {
         return foeFireCatchupAdvanced;
+    }
+
+    int catchupRayStretched() {
+        return catchupRayStretched;
+    }
+
+    int catchupRayUnstretched() {
+        return catchupRayUnstretched;
+    }
+
+    int catchupRayLong() {
+        return catchupRayLong;
+    }
+
+    int catchupRayAgeCapped() {
+        return catchupRayAgeCapped;
+    }
+
+    long catchupRaySteps() {
+        return catchupRaySteps;
     }
 
     int foeFireAmmoDecremented() {
@@ -440,6 +500,11 @@ final class AuthoritativePresenter {
         return ownAdoptMuzzleDriftFallback;
     }
 
+    /** Usable wire muzzles of the own-stream role the drift bound sent to the local fire point ({@code >= 0}). */
+    int ownStreamMuzzleDriftFallback() {
+        return ownStreamMuzzleDriftFallback;
+    }
+
     /**
      * The presented shot's spawn point: a NEW vector at the wire muzzle
      * when the muzzle is usable, the local fire point is known and the two sit within
@@ -460,21 +525,34 @@ final class AuthoritativePresenter {
      * Counts one usable wire muzzle the drift bound sent to the local fire
      * point, by role; the JVM's first writes ONE neutral WARN row (a lawful match can write it: a stall leaves the
      * local body, the bound's anchor, stale), later ones are counted silently.
+     *
+     * <p>BY ROLE means all three: the own-stream role counts its own meter and, when it is
+     * the JVM's first, the WARN row names it, so the own-adopt count holds adopted rounds only.
+     *
+     * @param role a {@code ROLE_*}
      */
-    private void noteMuzzleDriftFallback(boolean ownAdopt) {
-        if (ownAdopt) {
+    private void noteMuzzleDriftFallback(int role) {
+        if (role == ROLE_OWN_STREAM) {
+            ownStreamMuzzleDriftFallback++;
+        } else if (role == ROLE_OWN_ADOPT) {
             ownAdoptMuzzleDriftFallback++;
         } else {
             foeFireMuzzleDriftFallback++;
         }
         if (!muzzleDriftWarned) {
             muzzleDriftWarned = true;
-            PilotWatchLog.warn("predict " + (ownAdopt ? "own-adopt" : "foe-fire") + " present: a shot's wire muzzle"
+            PilotWatchLog.warn("predict " + muzzleDriftRoleLabel(role) + " present: a shot's wire muzzle"
                     + " sat more than " + WireWorldLaw.MAX_MUZZLE_DRIFT_SU + " su from the shooter's local fire point"
                     + " (or the local point was unknown), so the shot spawned at the local fire point; the event still"
                     + " presented whole (a host sending muzzles far from their shooters, or a stall that left the"
                     + " local body stale in a lawful match; later ones are counted silently)");
         }
+    }
+
+    /** The drift WARN row's name for a {@code ROLE_*}: {@code own-stream}, {@code own-adopt}, else
+     *  {@code foe-fire}. */
+    static String muzzleDriftRoleLabel(int role) {
+        return role == ROLE_OWN_STREAM ? "own-stream" : role == ROLE_OWN_ADOPT ? "own-adopt" : "foe-fire";
     }
 
     int foeFireBearingApplied() {
@@ -524,14 +602,14 @@ final class AuthoritativePresenter {
      * (catch-up, clamped at 60 ticks).
      */
     CombatEntityAPI presentFoeDischarge(ClientGameplayEdgeEvent event, ShipAPI shooter, long ageTicks) {
-        return presentDischarge(event, shooter, ageTicks, false);
+        return presentDischarge(event, shooter, ageTicks, ROLE_FOE);
     }
 
     /**
      * ADOPT a server_only OWN discharge:
      * the identical faithful spawn core as {@link #presentFoeDischarge} (vanilla-inherit composed
      * spawn / ray-class wire-bearing spawn, catch-up advance, muzzle FX) with {@code shooter} = the
-     * own ship — save that an adopted ray keeps ZERO inherit (the wire-speed term is foe-only). The PLUGIN consumes the return: non-null ⇒ {@code adopt_count} + the
+     * own ship — save that an adopted ray keeps ZERO inherit (the wire-speed term is not this role's). The PLUGIN consumes the return: non-null ⇒ {@code adopt_count} + the
      * {@code presentedOwnProj} exclusion set (so the scan never re-counts or — critically —
      * re-DECLARES the server's own shot back up the PDCL lane); null ⇒
      * {@code adopt_skip_unresolved}. Foe counters/logs untouched.
@@ -540,15 +618,124 @@ final class AuthoritativePresenter {
      * The residue line
      */
     CombatEntityAPI presentOwnAdoptedDischarge(ClientGameplayEdgeEvent event, ShipAPI shooter, long ageTicks) {
-        return presentDischarge(event, shooter, ageTicks, true);
+        return presentDischarge(event, shooter, ageTicks, ROLE_OWN_ADOPT);
     }
 
-    /** The shared role-parameterized spawn core ({@code ownAdopt} routes counters + log labels). */
+    /**
+     * Draws one server discharge of the own-autofire stream on the LOCAL weapon at the
+     * event's mount: the same faithful spawn core as {@link #presentOwnAdoptedDischarge}, on the own-stream role.
+     * Age 0 by contract, so the core's catch-up advance never runs: the stream owns the ONE age write of its
+     * rounds and makes it on the returned round. Unlike an adopt, a ray here flies at the wire's birth speed
+     * (the round is the server's own, drawn in its frame, not a late respawn). The core writes NO row and spends
+     * none of the own-adopt row cap on this role: a null return leaves one token in {@link #ownStreamSkip()}
+     * ({@code body}, {@code mount}, {@code beam}, {@code threw}, {@code null} = the engine's factory returned
+     * nothing), and {@link #ownStreamMuzzleXcheckU()} carries the applied muzzle's distance from the local fire
+     * point. The caller owns the scan exclusion, the damage witness and the tag.
+     *
+     * @param shooter the own ship (its live local body)
+     * @return the spawned round, or null = not drawn (read the token)
+     */
+    CombatEntityAPI presentOwnStreamDischarge(ClientGameplayEdgeEvent event, ShipAPI shooter) {
+        ownStreamSkip = null;
+        ownStreamMuzzleXcheckU = Float.NaN;
+        return presentDischarge(event, shooter, 0L, ROLE_OWN_STREAM);
+    }
+
+    /** The last {@link #presentOwnStreamDischarge}'s skip token; null = it drew a round. */
+    String ownStreamSkip() {
+        return ownStreamSkip;
+    }
+
+    /** The last {@link #presentOwnStreamDischarge}'s applied wire muzzle against the local fire point, su
+     *  ({@code >= 0}); NaN = no wire muzzle was applied, or nothing was drawn before the muzzle was read. */
+    float ownStreamMuzzleXcheckU() {
+        return ownStreamMuzzleXcheckU;
+    }
+
+    /** Muzzle FX pieces skipped on the own-stream role so far ({@code >= 0}). */
+    int ownStreamFxSkips() {
+        return ownStreamFxSkips;
+    }
+
+    /** Own-stream presents that threw after their round was spawned and still returned it ({@code >= 0}). */
+    int ownStreamSpawnThrew() {
+        return ownStreamSpawnThrew;
+    }
+
+    /**
+     * The own engine steps the last {@link #catchUp} took on a ray, {@code >= 0}
+     * (0 for any other body, or no age): set by each call, read by the present site on the line after its call, so
+     * the outcome stays one {@code CATCHUP_*} int. Frame thread only.
+     */
+    static long lastCatchUpRaySteps;
+
+    /** {@link #catchUp} outcome: nothing moved (no age, or a non-ray body with a null vector). */
+    static final int CATCHUP_NONE = 0;
+    /** {@link #catchUp} outcome: a non-ray body advanced along its own velocity. */
+    static final int CATCHUP_ADVANCED = 1;
+    /** {@link #catchUp} outcome: a ray took at least one own engine step. */
+    static final int CATCHUP_RAY_STRETCHED = 2;
+    /** {@link #catchUp} outcome: never returned, since the catch-up poses no ray end; kept for the meter that
+     *  reads it. */
+    static final int CATCHUP_RAY_LONG = 3;
+    /** {@link #catchUp} outcome: an aged ray that took no step (no reach of the engine's ray, no usable range, a ray
+     *  already fading or dealt, an age that threw before its first step). */
+    static final int CATCHUP_RAY_UNSTRETCHED = 4;
+
+    /**
+     * The catch-up move of a freshly presented copy whose event aged
+     * {@code ageTicks} labels behind the applied anchor: a ray's age clamped at the stream's ray age cap, any other
+     * body's at one second of the server rate {@code tps}.
+     *
+     * <p>A RAY body ({@link AimRebaseLane#isRaySpawnBody}) reads a zero velocity
+     * until its first own advance (the engine composes that vector from the ray's two ends there), so velocity x age
+     * moved nothing and drew the shot its whole age late, at the muzzle. It is aged the way the own stream ages its
+     * rays instead: by its OWN engine step, {@code advance(1 / tps)} once a label of the capped age
+     * ({@link MovingRayAgeStep#age}), ended early by the engine's fade or by the head's travel reaching the weapon's
+     * range. Nothing here writes a ray end or a clock, and no wire speed or bearing enters the count of steps (each
+     * step's head travel still carries the wire speed through the spawn's inherited velocity). A ray that took no step
+     * reads {@link #CATCHUP_RAY_UNSTRETCHED}; the steps it took are left in {@link #lastCatchUpRaySteps}.
+     *
+     * <p>Any other body (a non-projectile entity included) advances along its own velocity, the straight-line
+     * extrapolation the foe dead-reckon uses for pose.
+     *
+     * @return one of the {@code CATCHUP_*} outcomes, for the caller's meters
+     */
+    static int catchUp(CombatEntityAPI spawned, long ageTicks, int tps) {
+        lastCatchUpRaySteps = 0L;
+        if (spawned == null || ageTicks <= 0L) {
+            return CATCHUP_NONE;
+        }
+        if (spawned instanceof DamagingProjectileAPI && AimRebaseLane.isRaySpawnBody((DamagingProjectileAPI) spawned)) {
+            long steps = MovingRayAgeStep.age((DamagingProjectileAPI) spawned,
+                    OwnStreamRoundLaw.ageApplied(ageTicks, true, tps), tps);
+            lastCatchUpRaySteps = steps;
+            return steps > 0L ? CATCHUP_RAY_STRETCHED : CATCHUP_RAY_UNSTRETCHED;
+        }
+        Vector2f vel = spawned.getVelocity();
+        Vector2f loc = spawned.getLocation();
+        if (vel == null || loc == null) {
+            return CATCHUP_NONE;
+        }
+        // Clamp ≈1 s = the server rate (bit-exact at the 60 default).
+        long rate = tps;
+        float catchupSec = Math.min(ageTicks, rate) * (1f / (float) rate);
+        loc.set(loc.x + vel.x * catchupSec, loc.y + vel.y * catchupSec);
+        return CATCHUP_ADVANCED;
+    }
+
+    /** The shared role-parameterized spawn core: {@code role} is a {@code ROLE_*}; {@code ownAdopt} (either own
+     *  role) routes counters + log labels, {@code stream} marks the own-stream role's differences. */
     private CombatEntityAPI presentDischarge(ClientGameplayEdgeEvent event, ShipAPI shooter,
-            long ageTicks, boolean ownAdopt) {
+            long ageTicks, int role) {
+        boolean ownAdopt = role != ROLE_FOE;
+        boolean stream = role == ROLE_OWN_STREAM;
         String skip;
+        String streamSkip;
+        CombatEntityAPI spawned = null; // declared out here so the catch can still see a round already spawned
         try {
             if (engine == null || shooter == null || !shooter.isAlive()) {
+                streamSkip = STREAM_SKIP_BODY;
                 skip = "no live local body for entity " + event.entityId();
                 if (!ownAdopt) {
                     noteFoeFireSkipNoBody(event.entityId(), event.simTick()); // Meter (b)
@@ -560,6 +747,7 @@ final class AuthoritativePresenter {
                 WeaponAPI weapon = weapons != null && event.mountIndex() < weapons.size()
                         ? weapons.get(event.mountIndex()) : null;
                 if (weapon == null) {
+                    streamSkip = STREAM_SKIP_MOUNT;
                     skip = "mount " + event.mountIndex() + " unresolved (mounts="
                             + (weapons == null ? "null" : Integer.toString(weapons.size())) + ")";
                 } else if (weapon.isBeam()) {
@@ -567,6 +755,7 @@ final class AuthoritativePresenter {
                     // CCE; beam presentation is
                     // OWNED by the beam relay lane, so this discharge is a mismatch upstream.
                     beamMountSkips++;
+                    streamSkip = STREAM_SKIP_BEAM;
                     skip = "beam mount " + event.mountIndex() + " (" + weapon.getId()
                             + ") — beam relay lane owns beams";
                 } else {
@@ -596,7 +785,7 @@ final class AuthoritativePresenter {
                     Vector2f spawnPoint = muzzleSpawnPoint(muzzleUsable, point, event.muzzleX(), event.muzzleY());
                     boolean muzzleUsed = spawnPoint != point;
                     if (muzzleUsable && !muzzleUsed) {
-                        noteMuzzleDriftFallback(ownAdopt);
+                        noteMuzzleDriftFallback(role);
                     }
                     float muzzleXcheckU = muzzleUsed
                             ? (float) Math.hypot(point.x - event.muzzleX(),
@@ -638,8 +827,7 @@ final class AuthoritativePresenter {
                     float wireBearingDeg = event.flightBearingDeg();
                     boolean wireFinite = Float.isFinite(wireBearingDeg);
                     boolean composed = wireFinite && composesInheritedVelocity(weapon);
-                    CombatEntityAPI spawned;
-                    Vector2f rayInherit = null; // non-null = a foe ray took the wire-speed term
+                    Vector2f rayInherit = null; // non-null = a foe or own-stream ray took the wire-speed term
                     float raySpecUps = Float.NaN;
                     if (composed) {
                         Vector2f shipVel = shooter.getVelocity();
@@ -653,9 +841,10 @@ final class AuthoritativePresenter {
                         // A FOE ray flies at the wire's birth
                         // speed — the factory's inherited-velocity argument is the lever the engine's
                         // ray honours (wireSpawnVelocity); a null term (legacy NaN speed, a non-ray
-                        // spec, a failed read) and every own-adopt keep the proven zero-inherit spawn.
-                        // Spawn-time only: no hold, no extra frame.
-                        if (!ownAdopt) {
+                        // spec, a failed read) and the own-adopt role keep the proven zero-inherit spawn.
+                        // Spawn-time only: no hold, no extra frame. The own-stream role takes the term as a
+                        // foe ray does: its round is the server's own, drawn once.
+                        if (!ownAdopt || stream) {
                             raySpecUps = raySpecSpeed(weapon, shooter);
                             rayInherit = wireSpawnVelocity(wireBearingDeg, event.birthSpeed(), raySpecUps);
                         }
@@ -770,22 +959,37 @@ final class AuthoritativePresenter {
                     // (T_s−T)·dt seconds before the applied anchor, so advance the spawned projectile
                     // downrange along its own composed velocity — the same straight-line extrapolation
                     // the foe dead-reckon uses for pose. dt = the fixed 60 t/s step. Clamped
-                    // at 60 ticks so a pathological stream stall cannot teleport a bolt off-screen; the
+                    // at 60 ticks (a ray copy: at the stream's ray age cap) so a pathological stream stall cannot
+                    // teleport a bolt off-screen; the
                     // muzzle FX below deliberately stays at the fire point (instantaneous flash).
+                    // A ray copy is aged by its own engine step instead (its
+                    // velocity reads zero until its first own advance): catchUp. The own-stream role presents at age 0,
+                    // so its round never moves here; the stream lane ages that round itself, once.
                     if (spawned != null && ageTicks > 0) {
-                        Vector2f vel = spawned.getVelocity();
-                        Vector2f loc = spawned.getLocation();
-                        if (vel != null && loc != null) {
-                            // Clamp ≈1 s = the server rate (bit-exact at the 60 default).
-                            long rate = ServerTickRate.ticksPerSecond();
-                            float catchupSec = Math.min(ageTicks, rate) * (1f / (float) rate);
-                            loc.set(loc.x + vel.x * catchupSec, loc.y + vel.y * catchupSec);
-                            if (!ownAdopt) {
-                                foeFireCatchupAdvanced++;
+                        int catchupTps = ServerTickRate.ticksPerSecond();
+                        int caught = catchUp(spawned, ageTicks, catchupTps);
+                        long raySteps = lastCatchUpRaySteps;
+                        catchupRaySteps += raySteps;
+                        if (caught == CATCHUP_RAY_STRETCHED || caught == CATCHUP_RAY_LONG) {
+                            catchupRayStretched++;
+                            if (caught == CATCHUP_RAY_LONG) {
+                                catchupRayLong++;
                             }
+                            // Capped only when the copy took every capped label
+                            if (OwnStreamRoundLaw.ageClamped(ageTicks, true, catchupTps)
+                                    && raySteps == OwnStreamRoundLaw.ageApplied(ageTicks, true, catchupTps)) {
+                                catchupRayAgeCapped++; // placed at the stream's cap, short of its true age
+                            }
+                        } else if (caught == CATCHUP_RAY_UNSTRETCHED) {
+                            catchupRayUnstretched++;
+                        }
+                        if (!ownAdopt && caught != CATCHUP_NONE && caught != CATCHUP_RAY_UNSTRETCHED) {
+                            foeFireCatchupAdvanced++;
                         }
                     }
-                    if (ownAdopt ? ++ownAdoptLogLines <= effectiveLogMax() : foeFirePresented <= effectiveLogMax()) {
+                    if (!stream // the own-stream role writes no present row and spends no own-adopt cap
+                            && (ownAdopt ? ++ownAdoptLogLines <= effectiveLogMax()
+                                    : foeFirePresented <= effectiveLogMax())) {
                         // class = the spawned type's simple name — the ray-vs-ballistic
                         // discriminator the FIX-DESIGN sampled line carries (MovingRay = the
                         // vulcan/beam classes the old rebase could never steer).
@@ -821,7 +1025,7 @@ final class AuthoritativePresenter {
                     }
                     // vanilla spawns the flash at the barrel's launch angle = the wire
                     // facing.
-                    SoundAPI fireSound = presentFireFx(shooter, weapon, point, aim, ownAdopt);
+                    SoundAPI fireSound = presentFireFx(shooter, weapon, point, aim, ownAdopt, stream);
                     if (!ownAdopt && spawned != null) {
                         decrementPresentedAmmo(weapon, shooter, event.simTick());
                         // The relay keeps this handle when the weapon spec stops the previous fire sound;
@@ -829,11 +1033,29 @@ final class AuthoritativePresenter {
                         //
                         ReplicaPresentedFireRelay.onFireSoundPlayed(weapon, fireSound);
                     }
+                    if (stream) {
+                        ownStreamMuzzleXcheckU = muzzleXcheckU;
+                        if (spawned == null) {
+                            ownStreamSkip = STREAM_SKIP_NULL;
+                        }
+                    }
                     return spawned;
                 }
             }
         } catch (Throwable t) {
+            if (stream && spawned != null) {
+                // The round is already in the engine. Handing it back lets the stream tag
+                // it and list it as presented; a null here would leave it flying unmarked, for the projectile
+                // scan to book as a local shot. The skip token stays null: a round was drawn.
+                ownStreamSpawnThrew++;
+                return spawned;
+            }
+            streamSkip = STREAM_SKIP_THREW;
             skip = "spawn threw " + t;
+        }
+        if (stream) {
+            ownStreamSkip = streamSkip; // the token is this role's whole report: no SKIP row, no cap spent
+            return null;
         }
         if (ownAdopt) {
             // The plugin counts adopt_skip_unresolved off the null return; the reason logs here.
@@ -1123,7 +1345,7 @@ final class AuthoritativePresenter {
      * previous-sound stop. The handle return
      */
     private SoundAPI presentFireFx(ShipAPI shooter, WeaponAPI weapon, Vector2f point, float aim,
-            boolean ownAdopt) {
+            boolean ownAdopt, boolean stream) {
         SoundAPI played = null;
         try {
             engine.spawnMuzzleFlashOrSmoke(shooter, point, weapon.getSpec(), aim);
@@ -1131,12 +1353,12 @@ final class AuthoritativePresenter {
                 foeFireFxFlash++;
             }
         } catch (Throwable t) {
-            fireFxSkip("flash threw " + t, weapon, ownAdopt);
+            fireFxSkip("flash threw " + t, weapon, ownAdopt, stream);
         }
         try {
             String soundId = FireSoundAdapter.fireSoundId(weapon);
             if (soundId == null) {
-                fireFxSkip("no fire sound id on spec", weapon, ownAdopt);
+                fireFxSkip("no fire sound id on spec", weapon, ownAdopt, stream);
             } else {
                 played = com.fs.starfarer.api.Global.getSoundPlayer()
                         .playSound(soundId, 1f, 1f, point, shooter.getVelocity());
@@ -1149,14 +1371,18 @@ final class AuthoritativePresenter {
                 }
             }
         } catch (Throwable t) {
-            fireFxSkip("sound threw " + t, weapon, ownAdopt);
+            fireFxSkip("sound threw " + t, weapon, ownAdopt, stream);
         }
         return played;
     }
 
     /** Fail-soft counter + capped log for a skipped {@link #presentFireFx} piece
      *  (own-adopt role: log-only under the own-adopt cap — foe counters stay foe-only). */
-    private void fireFxSkip(String why, WeaponAPI weapon, boolean ownAdopt) {
+    private void fireFxSkip(String why, WeaponAPI weapon, boolean ownAdopt, boolean stream) {
+        if (stream) {
+            ownStreamFxSkips++; // counted only: the own-adopt row cap is not the stream role's to spend
+            return;
+        }
         if (ownAdopt) {
             if (++ownAdoptLogLines <= effectiveLogMax()) {
                 PilotWatchLog.info("predict own-adopt FX SKIP: " + why

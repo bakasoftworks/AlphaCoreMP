@@ -109,6 +109,8 @@ public final class PostureRegistry {
             // The departed-body release (WireKnob.DEPARTED_BODY_RELEASE) —
             // the boot value of the wire-delivered client knob (WireKnobState); /knob bodyrelease flips it live.
             new Knob("cc.predict.departedBodyRelease", "CC_PREDICT_DEPARTED_BODY_RELEASE", "predict.departedBodyRelease", KnobClass.BEHAVIOR),
+            new Knob("cc.match.autofireFollow", "CC_MATCH_AUTOFIRE_FOLLOW", "match.autofireFollow", KnobClass.BEHAVIOR),
+            new Knob("cc.match.ownAutofireStream", "CC_MATCH_OWN_AUTOFIRE_STREAM", "match.ownAutofireStream", KnobClass.BEHAVIOR),
             // The asteroid keeper's replay seed (per-round Random =
             // seed ^ round*golden) + the at-rest round-robin REFRESH cadence (ticks; 0 = OFF, default 6).
             new Knob("cc.server.asteroidSeed", "CC_SERVER_ASTEROID_SEED", "server.asteroidSeed", KnobClass.BEHAVIOR),
@@ -129,6 +131,14 @@ public final class PostureRegistry {
             new Knob("cc.server.mountSelectedFlag", "CC_SERVER_MOUNT_SELECTED_FLAG", "server.mountSelectedFlag", KnobClass.BEHAVIOR),
             new Knob("cc.server.fireLane", "CC_SERVER_FIRE_LANE", "server.fireLane", KnobClass.BEHAVIOR),
             new Knob("cc.server.fireClassRouting", "CC_SERVER_FIRE_CLASS_ROUTING", "server.fireClassRouting", KnobClass.BEHAVIOR),
+            // The charge ledger's slack: "shadow" (default) only counts, "gate" ANDs it into the charge gate
+            new Knob("cc.server.chargeBlockGate", "CC_SERVER_CHARGE_BLOCK_GATE", "server.chargeBlockGate", KnobClass.BEHAVIOR),
+            // The adopt hop's track bound: its slack (su), its window's age cap and arrival jitter (ticks), and
+            // its mode: "shadow" (default) only counts a far hop, "gate" withholds its location write
+            new Knob("cc.server.adoptHopSlack", "CC_SERVER_ADOPT_HOP_SLACK", "server.adoptHopSlack", KnobClass.BEHAVIOR),
+            new Knob("cc.server.adoptHopAgeCap", "CC_SERVER_ADOPT_HOP_AGE_CAP", "server.adoptHopAgeCap", KnobClass.BEHAVIOR),
+            new Knob("cc.server.adoptHopJitter", "CC_SERVER_ADOPT_HOP_JITTER", "server.adoptHopJitter", KnobClass.BEHAVIOR),
+            new Knob("cc.server.adoptHopGate", "CC_SERVER_ADOPT_HOP_GATE", "server.adoptHopGate", KnobClass.BEHAVIOR),
             // The declared-shot press pad's boot kill switch (default on)
             new Knob("cc.server.declPad", "CC_SERVER_DECL_PAD", "server.declPad", KnobClass.BEHAVIOR),
             new Knob("cc.server.fireClassOverride", "CC_SERVER_FIRE_CLASS_OVERRIDE", "server.fireClassOverride", KnobClass.BEHAVIOR),
@@ -259,6 +269,8 @@ public final class PostureRegistry {
             new Knob("cc.measure.boostSample", "CC_MEASURE_BOOST_SAMPLE", "measure.boostSample", KnobClass.INSTRUMENT),
             new Knob("cc.measure.systemSample", "CC_MEASURE_SYSTEM_SAMPLE", "measure.systemSample", KnobClass.INSTRUMENT),
             new Knob("cc.measure.afGateSample", "CC_MEASURE_AF_GATE_SAMPLE", "measure.afGateSample", KnobClass.INSTRUMENT),
+            // the seat autofire decision witness (SeatAutofireDecisionWitness): log rows only, the sim unread by it.
+            new Knob("cc.measure.afDecide", "CC_MEASURE_AF_DECIDE", "measure.afDecide", KnobClass.INSTRUMENT),
             // sysprop-or-env read (EngineBackedLiveWorldSnapshotSource field init); no file tier.
             new Knob("cc.probe.fluxReadInstant", "CC_PROBE_FLUX_READ_INSTANT", null, KnobClass.INSTRUMENT),
             // sysprop-only (OwnCarrierZeroFluxProbe.ARMED, Boolean.getBoolean); a one-flight

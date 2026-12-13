@@ -18,7 +18,8 @@ import java.util.function.Consumer;
  * so it never touches the file: it hands {@link HiddenShipSet#render} to
  * {@link #persist} (replaces ONE pending slot — coalescing, the latest render wins — and signals;
  * never blocks on I/O) and this daemon writes {@code <file>.tmp} then {@code ATOMIC_MOVE}s it over
- * the file (the {@link BanPersistSink} idiom). A failed write / move = one
+ * the file (the {@link BanPersistSink} idiom; the rename gets {@value #MOVE_ATTEMPTS} attempts,
+ * {@link #moveWithRetry}). A failed write / move = one
  * {@code hidden_ships_persist_failed} row + {@link #persistFailed}{@code ++}; memory stays
  * authoritative and the next hide / show retries with the then-current render. Before each write
  * the file's mtime is compared with the one this sink last saw (at open, or its own last write): a
@@ -29,6 +30,10 @@ public final class HiddenShipsPersistSink implements AutoCloseable {
 
     public static final String THREAD_NAME = "cc-hidden-ships-persist";
     static final long CLOSE_DRAIN_MILLIS = 2_000L;
+    /** Rename attempts per write ({@link #moveWithRetry}); the {@link BanPersistSink} figures. */
+    public static final int MOVE_ATTEMPTS = 3;
+    /** Backoff before attempt n+1 = n x this (50 ms, then 100 ms): writer thread only. */
+    static final long MOVE_BACKOFF_MILLIS = 50L;
 
     private final Path file;
     private final Path tmp;
@@ -43,6 +48,7 @@ public final class HiddenShipsPersistSink implements AutoCloseable {
     private FileTime lastSeenMtime;
     private volatile long persisted;
     private volatile long persistFailed;
+    private volatile long moveRetries;
     private volatile long coalesced;
     private volatile long externalEdits;
     private volatile long refusedClosed;
@@ -95,6 +101,12 @@ public final class HiddenShipsPersistSink implements AutoCloseable {
 
     public long persistFailed() {
         return persistFailed;
+    }
+
+    /** Renames that were refused and tried again ({@link #moveWithRetry}); a write that lands on a later
+     *  attempt counts here and in {@link #persisted}, never in {@link #persistFailed}. */
+    public long moveRetries() {
+        return moveRetries;
     }
 
     public long coalesced() {
@@ -157,12 +169,7 @@ public final class HiddenShipsPersistSink implements AutoCloseable {
             }
             Files.write(tmp, lines, StandardCharsets.UTF_8, StandardOpenOption.CREATE,
                     StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE);
-            try {
-                Files.move(tmp, file, StandardCopyOption.ATOMIC_MOVE,
-                        StandardCopyOption.REPLACE_EXISTING);
-            } catch (AtomicMoveNotSupportedException noAtomic) {
-                Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING);
-            }
+            moveWithRetry();
             lastSeenMtime = mtimeOrNull();
             persisted++;
             int idLines = 0;
@@ -180,6 +187,45 @@ public final class HiddenShipsPersistSink implements AutoCloseable {
                     + ": " + (failed.getMessage() == null ? "" : failed.getMessage())
                     + " (memory stays authoritative; the next hide or show rewrites)");
             persistFailed++;
+        }
+    }
+
+    /**
+     * The {@code .tmp} to file rename, {@value #MOVE_ATTEMPTS} attempts ({@link BanPersistSink}'s
+     * {@code moveWithRetry}, ported). WHY: on Windows an AV scanner, the indexer or any reader of the target
+     * holds a share-lock for a few milliseconds and {@code Files.move} answers {@code AccessDeniedException};
+     * with no retry the render waited for the NEXT hide / show, which before a restart may never come, so
+     * that hide lived in memory only (seen twice as a red {@code hsp-latest-render-lands} suite row). Every
+     * failed attempt but the last = one {@code hidden_ships_persist_move_retry} row +
+     * {@link #moveRetries}{@code ++} + a backoff of attempt x {@value #MOVE_BACKOFF_MILLIS} ms; the last
+     * rethrows into {@link #writeOnce}'s failed row. Writer thread only: the sleep never touches the frame
+     * loop. An interrupt during the backoff re-sets the flag and gives up this write. The fixture =
+     * {@code HiddenShipSetContractRows} hsp-move-retry (a held reader on the target).
+     */
+    private void moveWithRetry() throws IOException {
+        for (int attempt = 1; ; attempt++) {
+            try {
+                try {
+                    Files.move(tmp, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+                } catch (AtomicMoveNotSupportedException noAtomic) {
+                    Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING);
+                }
+                return;
+            } catch (IOException failed) {
+                if (attempt >= MOVE_ATTEMPTS) {
+                    throw failed;
+                }
+                moveRetries++;
+                long backoff = MOVE_BACKOFF_MILLIS * attempt;
+                log.accept("hidden_ships_persist_move_retry path=" + file + " attempt=" + attempt + "/"
+                        + MOVE_ATTEMPTS + " err=" + failed.getClass().getName() + " backoff_ms=" + backoff);
+                try {
+                    Thread.sleep(backoff);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw failed;
+                }
+            }
         }
     }
 

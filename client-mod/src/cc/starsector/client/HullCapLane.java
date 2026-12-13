@@ -201,25 +201,27 @@ final class HullCapLane implements ReplicaOverflowGuard.Host {
 
     /** REPORT head: opens the FHRL wire-acked window on the replay twins iff THIS cap holds a
      *  same-frame arm for this body — {@code recordApplied} then pushes no replay entry; a stale arm is
-     *  restored as an orphan and nothing opens. */
-    private boolean replayOpen(ArmorCellLane.ReplayArm arm, CombatEntityAPI target) {
+     *  restored as an orphan and nothing opens. Returns the opened
+     *  window's owner serial (never 0), held in the report's own local for its undo and end, or 0 when nothing
+     *  opened. */
+    private long replayOpen(ArmorCellLane.ReplayArm arm, CombatEntityAPI target) {
         if (!arm.armed || arm.ship != target) {
-            return false;
+            return 0L;
         }
         if (arm.frame != plugin.advFrames) {
             if (!plugin.hullLane.wireAckedOpen()) { // not inside the presenter's window
                 plugin.hullLane.armorCells().restoreOrphan(arm);
             }
-            return false;
+            return 0L;
         }
-        plugin.hullLane.beginWireAckedApply(arm.hitTick, true);
-        return true;
+        return plugin.hullLane.beginWireAckedApply(arm.hitTick, true);
     }
 
     /** REPORT tail, inside the window after {@code recordApplied} + {@code emitApply} + the premature-kill
      *  meter: the POST ({@link ArmorCellLane#finishReplay}), then the hull back to its pre-hit value and the
-     *  window's ledger record reversed only when it rose (PRCP {@code applyWireAckedHit}'s idiom). */
-    private void replayClose(ArmorCellLane.ReplayArm arm, ApplyDamageResultAPI result) {
+     *  window's ledger record reversed only when it rose (PRCP {@code applyWireAckedHit}'s idiom), through the
+     *  window's owner serial {@code window}: a window this report no longer owns is not undone. */
+    private void replayClose(ArmorCellLane.ReplayArm arm, ApplyDamageResultAPI result, long window) {
         ShipAPI ship = arm.ship;
         float preHull = arm.preHull;
         boolean alive = ship.isAlive() && !ship.isHulk();
@@ -228,7 +230,7 @@ final class HullCapLane implements ReplicaOverflowGuard.Host {
             float before = ship.getHitpoints();
             plugin.mirrorHull(ship, preHull);
             if (ship.getHitpoints() > before) {
-                plugin.hullLane.undoWireAckedApply();
+                plugin.hullLane.undoWireAckedApply(window);
             }
         }
     }
@@ -419,36 +421,44 @@ final class HullCapLane implements ReplicaOverflowGuard.Host {
         /** D1: a replica-source shield hit never authors this body's overload. */
         private final ReplicaOverflowGuard overflow = new ReplicaOverflowGuard(HullCapLane.this, rog);
 
+        /** The whole report runs in one outer try: its finally hands the own-stream hit
+         *  bracket the close of a capped bracket open on this body, after everything this report books
+         *  ({@link OwnStreamHitBracket#capCloseFoe}; no bracket open = one field test there). */
         @Override
         public void reportDamageApplied(Object source, CombatEntityAPI target, ApplyDamageResultAPI result) {
-            String rogTok = overflow.settle(plugin.foeShip, source, target, result); // D1: FIRST — before the replay window and the witness row
-            boolean acked = replayOpen(replay, target); // The window opens at the head
             try {
-                // raw-ledger record — as-applied hull damage read BEFORE the
-                // restoreFx inflation below rewrites the record; identity-gated (a corpse's stale
-                // listener never records into the fresh hull's ledger).
-                float clampUpper = core.consumeClampUpper();
-                if (plugin.hullLane.foeHullLedger != null && result != null && target == plugin.foeShip) {
-                    plugin.hullLane.foeHullLedger.recordApplied(result.getDamageToHull(), clampUpper,
-                            plugin.hullSourceClass(source, target)); // dead body; kill-window + door det; + REPLICA (credit)
+                String rogTok = overflow.settle(plugin.foeShip, source, target, result); // D1: FIRST — before the replay window and the witness row
+                long window = replayOpen(replay, target); // The window opens at the head
+                boolean acked = window != 0L;
+                try {
+                    // raw-ledger record — as-applied hull damage read BEFORE the
+                    // restoreFx inflation below rewrites the record; identity-gated (a corpse's stale
+                    // listener never records into the fresh hull's ledger).
+                    float clampUpper = core.consumeClampUpper();
+                    if (plugin.hullLane.foeHullLedger != null && result != null && target == plugin.foeShip) {
+                        plugin.hullLane.foeHullLedger.recordApplied(result.getDamageToHull(), clampUpper,
+                                plugin.hullSourceClass(source, target)); // dead body; kill-window + door det; + REPLICA (credit)
+                    }
+                    // as-applied emit BEFORE restoreFx rewrites the record.
+                    plugin.dmgWitness.rogTok = rogTok;
+                    plugin.dmgWitness.emitApply(target == plugin.foeShip ? "foe" : "foe-stale", source, target, result, clampUpper,
+                            acked ? replay : null);
+                    if (plugin.capFoeDamage && target == plugin.foeShip && result != null && prematureFoeBody != plugin.foeShip //
+                            && notePrematureKill(PREMATURE_FOE, 0L, plugin.foeShip, source, result, clampUpper)) {
+                        prematureFoeBody = plugin.foeShip;
+                    }
+                    if (acked) {
+                        replayClose(replay, result, window);
+                    }
+                } finally {
+                    if (acked) {
+                        plugin.hullLane.endWireAckedApply(window);
+                    }
                 }
-                // as-applied emit BEFORE restoreFx rewrites the record.
-                plugin.dmgWitness.rogTok = rogTok;
-                plugin.dmgWitness.emitApply(target == plugin.foeShip ? "foe" : "foe-stale", source, target, result, clampUpper,
-                        acked ? replay : null);
-                if (plugin.capFoeDamage && target == plugin.foeShip && result != null && prematureFoeBody != plugin.foeShip //
-                        && notePrematureKill(PREMATURE_FOE, 0L, plugin.foeShip, source, result, clampUpper)) {
-                    prematureFoeBody = plugin.foeShip;
-                }
-                if (acked) {
-                    replayClose(replay, result);
-                }
+                core.restoreFx(plugin.foeShip, target, result); // one-shot, no-ops unless THIS cap just clamped
             } finally {
-                if (acked) {
-                    plugin.hullLane.endWireAckedApply();
-                }
+                plugin.ownStream.hitBracket.capCloseFoe(target);
             }
-            core.restoreFx(plugin.foeShip, target, result); // one-shot, no-ops unless THIS cap just clamped
         }
 
         @Override
@@ -587,36 +597,55 @@ final class HullCapLane implements ReplicaOverflowGuard.Host {
             this.entity = entity;
         }
 
+        /** The whole report runs in one outer try: its finally hands the own-stream hit
+         *  bracket the close of a capped bracket open on this body, after everything this report books
+         *  ({@link OwnStreamHitBracket#capCloseRemote}; no bracket open = one field test there). */
         @Override
         public void reportDamageApplied(Object source, CombatEntityAPI target, ApplyDamageResultAPI result) {
-            String rogTok = overflow.settle(entity.ship, source, target, result); // D1: FIRST — before the replay window and the witness row
-            boolean acked = replayOpen(replay, target); // The window opens at the head
             try {
-                // raw-ledger record — as-applied, pre-restoreFx, identity-gated (the
-                // FoeDamageCap twin; clamp record consumed unconditionally so stale arms never mis-pair).
-                float clampUpper = core.consumeClampUpper();
-                if (entity.ledger != null && result != null && target == entity.ship) {
-                    entity.ledger.recordApplied(result.getDamageToHull(), clampUpper,
-                            plugin.hullSourceClass(source, target)); // dead body; kill-window + door det; + REPLICA (credit)
+                String rogTok = overflow.settle(entity.ship, source, target, result); // D1: FIRST — before the replay window and the witness row
+                long window = replayOpen(replay, target); // The window opens at the head
+                boolean acked = window != 0L;
+                try {
+                    // raw-ledger record — as-applied, pre-restoreFx, identity-gated (the
+                    // FoeDamageCap twin; clamp record consumed unconditionally so stale arms never mis-pair).
+                    float clampUpper = core.consumeClampUpper();
+                    if (entity.ledger != null && result != null && target == entity.ship) {
+                        // An INERT cap never books inside a window it did not
+                        // open: the kept old cap of a re-bound or band-dropped body (its row no longer the registry's)
+                        // would take the window's one ledger slot, so the owner's undo would reverse a dead row's
+                        // ledger and the live one would fold a false heal. The current cap (the registry still maps
+                        // its row; the same test the hit bracket closes by) and every report outside a window, or
+                        // inside this cap's own replay window, book exactly as before.
+                        if (!acked && plugin.hullLane.wireAckedOpen()
+                                && plugin.remoteEntities.get(entity.entityId) != entity) {
+                            plugin.hullLane.inertCapWindowSkips++;
+                        } else {
+                            entity.ledger.recordApplied(result.getDamageToHull(), clampUpper,
+                                    plugin.hullSourceClass(source, target)); // dead body; kill-window + door det; + REPLICA (credit)
+                        }
+                    }
+                    // as-applied emit BEFORE restoreFx rewrites the record.
+                    plugin.dmgWitness.rogTok = rogTok;
+                    plugin.dmgWitness.emitApply((target == entity.ship ? "remote:" : "remote-stale:") + entity.entityId,
+                            source, target, result, clampUpper, acked ? replay : null);
+                    if (entity.capActive && target == entity.ship && result != null //
+                            && entity.prematureKillBody != entity.ship
+                            && notePrematureKill(PREMATURE_REMOTE, entity.entityId, entity.ship, source, result, clampUpper)) {
+                        entity.prematureKillBody = entity.ship;
+                    }
+                    if (acked) {
+                        replayClose(replay, result, window);
+                    }
+                } finally {
+                    if (acked) {
+                        plugin.hullLane.endWireAckedApply(window);
+                    }
                 }
-                // as-applied emit BEFORE restoreFx rewrites the record.
-                plugin.dmgWitness.rogTok = rogTok;
-                plugin.dmgWitness.emitApply((target == entity.ship ? "remote:" : "remote-stale:") + entity.entityId,
-                        source, target, result, clampUpper, acked ? replay : null);
-                if (entity.capActive && target == entity.ship && result != null //
-                        && entity.prematureKillBody != entity.ship
-                        && notePrematureKill(PREMATURE_REMOTE, entity.entityId, entity.ship, source, result, clampUpper)) {
-                    entity.prematureKillBody = entity.ship;
-                }
-                if (acked) {
-                    replayClose(replay, result);
-                }
+                core.restoreFx(entity.ship, target, result); // one-shot, no-ops unless THIS cap just clamped
             } finally {
-                if (acked) {
-                    plugin.hullLane.endWireAckedApply();
-                }
+                plugin.ownStream.hitBracket.capCloseRemote(entity, target);
             }
-            core.restoreFx(entity.ship, target, result); // one-shot, no-ops unless THIS cap just clamped
         }
 
         @Override
@@ -637,5 +666,25 @@ final class HullCapLane implements ReplicaOverflowGuard.Host {
             replayArm(replay, entity.entityId, entity.ship, damage, param, point); // Key + PRE; the cap still runs
             return core.capIfLethal(entity.ship, damage, point, param);
         }
+    }
+
+    /**
+     * Whether {@code ship} already carries a {@link RemoteDamageCap} that holds this very
+     * row. WHY: no listener is ever removed from a body and a seat's row outlives its transfers, so a body its
+     * row comes BACK to (a dock-back, a re-mount) still carries that row's old cap. A second cap on the same
+     * row booked every local hit twice into one ledger, and under a capped hit bracket the first one closed
+     * the bracket ahead of the second one's booking. Caps of OTHER rows on the body are inert and do not
+     * count: a new row needs its own cap. Called at a bind, never per hit.
+     */
+    boolean hasRemoteCap(ShipAPI ship, RemoteEntity row) {
+        java.util.List<RemoteDamageCap> caps = ship.getListeners(RemoteDamageCap.class);
+        if (caps != null) {
+            for (RemoteDamageCap cap : caps) {
+                if (cap.entity == row) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 }

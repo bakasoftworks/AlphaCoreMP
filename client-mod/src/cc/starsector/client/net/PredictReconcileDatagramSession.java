@@ -4,6 +4,7 @@ import cc.starsector.client.FallbackAnnounce;
 import cc.starsector.client.InputEchoClock;
 import cc.starsector.client.TickRecordPort;
 import cc.starsector.client.voice.VoiceClient;
+import cc.starsector.server.runtime.AutofireFollowBlock;
 import cc.starsector.server.runtime.DatagramFrameCodec;
 import cc.starsector.server.runtime.DatagramReliability;
 import cc.starsector.server.runtime.Handshake13;
@@ -1930,6 +1931,69 @@ public final class PredictReconcileDatagramSession implements PredictSession {
                 || nowMillis - lastSendMillis >= OBSERVER_INTENT_PERIOD_MILLIS;
     }
 
+    /**
+     * The autofire-follow floor, 16 ms in {@link System#nanoTime} units: a block
+     * rides at most one send in any 16 ms (at most 62 a second). Not a knob (no rate knob unless measurement demands
+     * one).
+     */
+    static final long AUTOFIRE_FOLLOW_FLOOR_NANOS = 16_000_000L;
+    /** The autofire-follow hand-off ({@link #handOffAutofireFollow}): plain fields of the sendIntent caller's own
+     *  thread, like {@code upFrameIndex}. The next send consumes the fresh flag, so a send with no hand-off before it
+     *  carries no block. */
+    private int autofireFollowPublishes;
+    private AutofireFollowBlock autofireFollowOffered = AutofireFollowBlock.NONE;
+    private boolean autofireFollowFresh;
+    private final AutofireFollowAttach autofireFollowAttach = new AutofireFollowAttach();
+
+    @Override
+    public void handOffAutofireFollow(int publishes, AutofireFollowBlock block, boolean fresh) {
+        autofireFollowPublishes = publishes;
+        autofireFollowOffered = block;
+        autofireFollowFresh = fresh;
+    }
+
+    /**
+     * The autofire-follow attach law, a game-free seam ({@code sendIntent} is
+     * its one production caller): which frame a send encodes. A block rides only when ALL hold: the follow knob is on
+     * (read at the send); the send is fresh (a heartbeat re-send carries none); the offered block is present; the game
+     * thread published since the last block-bearing send (the count moved: a stalled or paused game thread stops
+     * refreshing the server's follow state, which then runs out on its own freshness stamp); and that send is at least
+     * {@link #AUTOFIRE_FOLLOW_FLOOR_NANOS} ago, or none was sent yet. Then the frame is {@code built} with the block,
+     * and the count + stamp move to this send before it goes out (the datagram core emits at once and never queues; a
+     * throwing send ends the writer, so nothing rolls back). Every other send gets {@code built} itself and moves
+     * nothing: a held-back block is not queued, the next send carries whatever is latest then. A boolean marks "none
+     * sent yet": every long is a legal nanoTime stamp. Cost: nothing allocated on a send that attaches nothing, one
+     * frame copy on a block-bearing one.
+     */
+    public static final class AutofireFollowAttach {
+        private boolean sentAny;
+        private int sentPublishes;
+        private long sentNanos;
+
+        /**
+         * @param built     the send's frame, never null (production: no block)
+         * @param knobOn    the follow knob at this send
+         * @param fresh     true = a fresh deposit; false = a heartbeat re-send
+         * @param publishes the game thread's publish count, any int (compared only by inequality: it wraps)
+         * @param offered   the latest published block; null or {@link AutofireFollowBlock#NONE} = none
+         * @param nowNanos  {@link System#nanoTime} at this send, any sign (only differences count)
+         * @return the frame to encode: {@code built} itself, or {@code built} with {@code offered} attached
+         */
+        public PilotIntentFrame frameToSend(PilotIntentFrame built, boolean knobOn, boolean fresh, int publishes,
+                AutofireFollowBlock offered, long nowNanos) {
+            if (!knobOn || !fresh || offered == null || !offered.present()) {
+                return built;
+            }
+            if (sentAny && (publishes == sentPublishes || nowNanos - sentNanos < AUTOFIRE_FOLLOW_FLOOR_NANOS)) {
+                return built;
+            }
+            sentAny = true;
+            sentPublishes = publishes;
+            sentNanos = nowNanos;
+            return built.withAutofireBlock(offered);
+        }
+    }
+
     /** Observer intents held back by the 2 Hz throttle since connect (0 for a pilot session). */
     public long observerIntentsThrottled() {
         return observerIntentsThrottled;
@@ -2001,6 +2065,12 @@ public final class PredictReconcileDatagramSession implements PredictSession {
                 // sentinels — no connect-time fallback exists for a tube pointer.
                 activeTubeOrdinal,
                 keyCodes, mouseButtons, controlKeys);
+        // The autofire-follow attach (AutofireFollowAttach); the fresh flag is
+        // this send's only, the hand-off before the next send re-arms it.
+        boolean afFresh = autofireFollowFresh;
+        autofireFollowFresh = false;
+        intent = autofireFollowAttach.frameToSend(intent, cc.starsector.client.ClientWireKnobs.autofireFollow(),
+                afFresh, autofireFollowPublishes, autofireFollowOffered, System.nanoTime());
         byte[] bytes = PilotIntentWireCodec.encodeFrame(intent);
         long upSeq = reliability.snapSend(bytes, nowMillis()); // UP = latest-wins SNAP; conflation is the contract
         lastUpSeq = upSeq;

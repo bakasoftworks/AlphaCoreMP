@@ -2,6 +2,19 @@
 
 What changed in each AlphaCoreMP release, newest first. The downloads ride each release on its GitHub release page.
 
+## 0.8.0 - 2026-12-12
+
+- Built for Starsector 0.98.5a-RC10: the kit and the server both need it, and no longer work with an RC8 game.
+- Hosts and players update together, after installing RC10: an older kit cannot join a 0.8.0 server, nor a 0.8.0 kit an older server. An older kit in an RC10 game asks for RC8 at Launch: get the new kit instead.
+- Carriers: as in RC10 itself, a carrier with elite Helmsmanship no longer gets the zero-flux speed boost while its fighters are set to engage, so it can be slower than on 0.7.8.
+- Teleport jumps (phase skimmer, the Hyperion's teleporter): your ship now lands where the server puts it. A phase skimmer flown in a played match at a 39 ms ping showed no pull-back; the landing can still end in a short snap, more so at a high ping.
+- Above 500 frames a second with vsync off, the game no longer runs up to 10 % fast or slow as the frame rate swings, which drew extra or missing shots on your screen. Menus, camera, sound and damage numbers still use the raw frame time.
+- A fast shot that reaches your screen late now starts ahead along its path (up to 0.2 s) instead of starting late from the gun. The stretch it skips is not checked for hits.
+- Hold fire now also stops your autofire guns on the server.
+- The server no longer lets a modified game fire charge-up weapons about twice as fast (measured on a Gauss Cannon), or start a hand-fired shot beyond a shield or hull. A shot that fails this check starts at the server's gun, not where your screen drew it, so its flight and hit can differ.
+- By default your autofire guns now fire when the server's shot arrives (not beams, missiles, burst, charge-up, EMP and some others); they can start about a ping late after a group switch or autofire toggle. Hosts: `/knob ownstream off` in the game's chat turns it off and tells everyone.
+- On RC10 the automated tests pass and scripted matches with the kit ran, own-stream included; nobody has played a match on RC10 yet. Jumps and own-stream were judged in played matches on RC8, the rest in scripted tests only.
+
 ## 0.7.8 - 2026-12-04
 
 - Fire bound to a key now fires on the server too (another mouse button should as well: untested). Only the first binding of "Fire selected weapon group" is sent: a single key or mouse button, not right Ctrl, Shift or Alt.

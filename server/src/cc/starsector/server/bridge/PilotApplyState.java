@@ -182,6 +182,12 @@ public final class PilotApplyState {
     long shieldHoldTicks; // pkg-private: EngineCombatBinding reads it (former nestmate) // ticks the bit-10 hold replay issued TOGGLE_SHIELD_OR_PHASE_CLOAK
     long cloakToggleTicks; // ticks the bit-11 mismatch-edge lane issued TOGGLE_SHIELD_OR_PHASE_CLOAK on a cloak hull
     long pullBackToggleTicks; // Ticks the bit-12 mismatch-edge lane issued PULL_BACK_FIGHTERS
+    /**
+     * The bit-21 hold-fire lane ({@code PilotCommandApplier.applyHoldFireBit}): the setter calls issued. The lane
+     * keeps NO last level here: the hull's own flag is its memory, read and compared.
+     *
+     */
+    long holdFireWrites;
     int ventsIssued; // bit-8 rising-edge VENT_FLUX presses (the meter's original meaning, now state-carried)
     // Autofire CLICK latch (law + evidence: applyAutofireMask's javadoc). The tick
     // the mask mirror last pressed TOGGLE_AUTOFIRE, and which group ordinals it pressed then — a
@@ -310,6 +316,25 @@ public final class PilotApplyState {
     private int headTenureWaitTicks;
     private int headTenureLockWaitTicks; // this tenure's fire-lock waits (⇒ timeout-locked, belt 2 skipped)
     private int headTenureAdoptFires;
+    /**
+     * The charge gate's meters and the demote purge's state. {@code declChargeWaitTicks}: ticks a
+     * ray head or volley mate held only because its mount's chargeup was not yet paid
+     * ({@link MountReadinessProbe#mountChargePaidNow}); {@code headTenureChargeWaitTicks}: the
+     * current head's share (expiry reason {@code timeout-charge}, never a belt-2 note);
+     * {@code chargeStarvedExpiries}: head timeouts whose tenure held at least one charge wait;
+     * {@code laneDemotedPurged}: queued declarations dropped at a demote. {@code serveIssuedDecls}
+     * marks, by identity, each pending declaration whose shot the server already issued (a
+     * named-mount force-fire or a group press): the demote purge keeps those, so they still leave
+     * by their discharge consume or the head timeout. A mark leaves with its declaration (every
+     * single FIFO removal runs {@link #forgetArrival}; the bulk clears clear the set whole).
+     *
+     */
+    private int declChargeWaitTicks;
+    private int headTenureChargeWaitTicks;
+    private int chargeStarvedExpiries;
+    private int laneDemotedPurged;
+    private final java.util.Set<cc.starsector.server.runtime.FireDischargeDeclaration> serveIssuedDecls =
+            java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
     // alternating-group held-dwell machine — vanilla's mid-hold tube
     // advance is PLAYER-SHIP-ONLY, so a server-driven hull's
     // held FIRE can never alternate; the erb dwell verb drives the
@@ -554,6 +579,7 @@ public final class PilotApplyState {
             declarationsExpired += stranded;
             pendingDeclarations.clear();
             declArrivalTickByDecl.clear(); // The stamp store follows the FIFO
+            serveIssuedDecls.clear();
             headServeSinceTick = -1L;
         }
         classResolverRebinds++;
@@ -591,6 +617,8 @@ public final class PilotApplyState {
      * class-S mount: guided missiles / free-fall bombs gain ~nothing from declared serve) and
      * belt 2 (backlog: {@link #CLASS_DEMOTE_EXPIRY_STREAK}). Demotes the mount AND its whole
      * group to class H for the session (group law: mixed groups ride held), LOUD one-shot log.
+     * Pending declarations on the mount or its group are purged once, at the demote
+     * ({@link #purgeDemotedDeclarations}).
      * Returns false when routing is off, the mount is unknown, or it already demoted.
      */
     public boolean demoteMountToHeld(int mountIndex, String reason) {
@@ -605,7 +633,49 @@ public final class PilotApplyState {
         System.out.println("pilot-fire-class demote mount=" + mountIndex
                 + " group=" + group + " reason=" + reason
                 + " (weapon reverts to the held lane for this session)");
+        purgeDemotedDeclarations(mountIndex, group);
         return true;
+    }
+
+    /**
+     * The demote purge. New declarations for a demoted mount or group are dropped at intake
+     * ({@code lane-class} / {@code lane-group}); this applies the same drop, once, to the ones
+     * already queued, since the adopt serve has no demote check of its own and a charge-held
+     * head would otherwise sit at the front until its timeout. Each dropped declaration is a
+     * reasoned expiry {@code lane-demoted}: counted expired and in {@link #laneDemotedPurged},
+     * handled exactly as every other expiry reason is (no new wire word), and never a belt-2
+     * note (the demote already happened). A declaration carrying the serve-issued mark is
+     * kept: its shot is already in the engine, so it leaves by its discharge consume, as
+     * before the purge existed; this covers the pose-owned demote, which runs after the step
+     * but before that step's consume.
+     * Runs only from {@link #demoteMountToHeld}, never per tick; a caller walking the FIFO
+     * defers its demotes past the walk ({@link #serveVolleyMates}).
+     *
+     */
+    private void purgeDemotedDeclarations(int mountIndex, int group) {
+        if (pendingDeclarations.isEmpty()) {
+            return;
+        }
+        cc.starsector.server.runtime.FireDischargeDeclaration oldHead = pendingDeclarations.peekFirst();
+        java.util.Iterator<cc.starsector.server.runtime.FireDischargeDeclaration> it = pendingDeclarations.iterator();
+        while (it.hasNext()) {
+            cc.starsector.server.runtime.FireDischargeDeclaration decl = it.next();
+            int mount = decl.mountIndex();
+            boolean onDemoted = mount == mountIndex
+                    || (group >= 0 && mount >= 0 && classResolver.groupForMount(mount) == group);
+            if (!onDemoted || serveIssuedDecls.contains(decl)) {
+                continue;
+            }
+            it.remove();
+            forgetArrival(decl);
+            declarationsExpired++;
+            laneDemotedPurged++;
+            logExpiry(decl, "lane-demoted", -1L);
+        }
+        if (pendingDeclarations.peekFirst() != oldHead) {
+            headServeSinceTick = -1L; // the next head starts a fresh timeout clock and tenure
+            resetHeadTenure();
+        }
     }
 
     /** Meter: declarations the class router dropped at intake — their weapon, or its GROUP
@@ -679,6 +749,7 @@ public final class PilotApplyState {
             declarationsExpired += stranded;
             pendingDeclarations.clear();
             declArrivalTickByDecl.clear(); // The stamp store follows the FIFO
+            serveIssuedDecls.clear();
             headServeSinceTick = -1L;
         }
         System.out.println("pilot-fire-class routing-revert reason=" + reason
@@ -969,6 +1040,7 @@ public final class PilotApplyState {
         int flushed = pendingDeclarations.size();
         pendingDeclarations.clear();
         declArrivalTickByDecl.clear(); // The stamp store follows the FIFO
+        serveIssuedDecls.clear();
         declarationsExpired += flushed;
         headServeSinceTick = -1L;
         clearContinuationCredits(); // The dead hull's bursts are over
@@ -1261,6 +1333,79 @@ public final class PilotApplyState {
     }
 
     /**
+     * Ticks a seat's LIVE autofire block stays alive from its stamp: alive at stamp + 9, expired (FREE) at
+     * stamp + 10. A kit at 15 frames a second sends a block about every 4 sim ticks, so one lost frame is
+     * ridden and a second loss hands the guns back to vanilla.
+     *
+     * <p>The LIVE block is the seat's latest per-gun autofire choice, read by the follow proxy around each of
+     * the hull's guns every sim tick. It lives in this state because the state is minted per ROUND per seat
+     * wire id and dies at the round wrap, so a block can never outlive its round.
+     *
+     */
+    public static final int AUTOFIRE_LIVE_TICKS = 10;
+    /** The LIVE block (never {@code NONE}); null = FREE: none moved yet, the mode went off, or a clear. */
+    private cc.starsector.server.runtime.AutofireFollowBlock autofireLiveBlock;
+    /** The sim tick {@link #autofireLiveBlock} was moved at. */
+    private long autofireLiveStampTick;
+    /** The last staged frame REFERENCE that passed both apply gates with the mode on; kept across an off apply. */
+    private cc.starsector.server.runtime.PilotIntentFrame autofireLastPassedFrame;
+
+    /**
+     * Move the applied frame's autofire block into LIVE; called once per applied seat per tick, right after the
+     * apply. {@code applied} = the apply accepted the frame (it got past the refield gate, which withholds a frame
+     * sampled off the seat's dead hull); this state's own {@code maskGateArmed}, read after the apply, = the
+     * mask-staleness gate held the frame (the pre-repoint variant's autofire trio). A frame either gate refused
+     * moves no block: its choices name guns the fresh hull may not have.
+     *
+     * <p>Mode off: LIVE drops and nothing else changes, so the live run and a re-sim of the same ticks agree; the
+     * reference marker is kept, so a replayed pre-off frame never re-arms LIVE when the mode returns on. Mode on
+     * and both gates passed: a NEW frame reference sets the marker and, when its block is present, replaces LIVE
+     * and stamps it {@code simTick} (a present block with zero rows replaces it too: every gun none). An absent
+     * block changes nothing (the stamp's expiry is the clock). Identity is by REFERENCE: the staged map re-applies
+     * a seat's last frame every tick until a new take replaces it, so a replay never re-stamps; the frame is a
+     * record, whose {@code equals} would match two equal takes and skip the second's stamp.
+     */
+    public void moveAutofireBlockOnApply(cc.starsector.server.runtime.PilotIntentFrame frame, long simTick,
+            boolean applied, boolean followOn) {
+        Objects.requireNonNull(frame, "frame");
+        if (!followOn) {
+            autofireLiveBlock = null;
+            return;
+        }
+        if (!applied || maskGateArmed || frame == autofireLastPassedFrame) {
+            return;
+        }
+        autofireLastPassedFrame = frame;
+        cc.starsector.server.runtime.AutofireFollowBlock block = frame.autofireBlock();
+        if (block.present()) {
+            autofireLiveBlock = block;
+            autofireLiveStampTick = simTick;
+        }
+    }
+
+    /**
+     * The LIVE block at {@code simTick}, or null = FREE (none moved, cleared, or stale): alive while
+     * {@code simTick - stamp} is {@code 0..}{@link #AUTOFIRE_LIVE_TICKS}{@code - 1}; a tick before the stamp reads
+     * null too. A pure read: it writes nothing.
+     */
+    public cc.starsector.server.runtime.AutofireFollowBlock autofireLiveBlockAt(long simTick) {
+        cc.starsector.server.runtime.AutofireFollowBlock block = autofireLiveBlock;
+        if (block == null) {
+            return null;
+        }
+        long age = simTick - autofireLiveStampTick;
+        return age >= 0L && age < AUTOFIRE_LIVE_TICKS ? block : null;
+    }
+
+    /**
+     * Drop the LIVE block: the seat lost its hull, vacated it, or a new session took its wire id. Each caller also
+     * drops the seat's staged frame, so nothing replays into LIVE afterwards; the reference marker stays.
+     */
+    public void clearAutofireLive() {
+        autofireLiveBlock = null;
+    }
+
+    /**
      * The seat's hull started an emergency dive (F4c rising edge of the
      * engine's own {@code PhaseAnchorScript.emergencyDive}): freeze the whole bit-9 lane
      * until hull loss. A committed dive is ENGINE-imposed retreat state — the script
@@ -1396,7 +1541,13 @@ public final class PilotApplyState {
             logExpiry(head, refinedTimeoutReason(), simTick - headServeSinceTick);
             // A head that waited out a fire lock
             // (timeout-locked) is NOT backlog evidence — the futile-head precedent below.
-            if (headTenureLockWaitTicks == 0) {
+            // Nor is one the charge gate held (the wait
+            // was the server's own chargeup pacing, so it must not demote the mount); it counts
+            // as charge-starved instead.
+            if (headTenureChargeWaitTicks > 0) {
+                chargeStarvedExpiries++;
+            }
+            if (headTenureLockWaitTicks == 0 && headTenureChargeWaitTicks == 0) {
                 noteClassExpiry(head.mountIndex()); // belt 2: unserved head = backlog evidence
             }
             head = pendingDeclarations.peekFirst();
@@ -1513,6 +1664,19 @@ public final class PilotApplyState {
         default boolean declaredRayInArc(int mountIndex, float muzzleX, float muzzleY, float bearingDeg) {
             return true;
         }
+
+        /**
+         * Whether the chargeup the force-fire would pre-pay at this mount is already covered by
+         * idle time the weapon's own firing machine spent. The adopt serve asks it after the
+         * fire-lock and resource waits; false = the head or volley mate WAITS this tick (never a
+         * reject; the head timeout bounds it as {@code timeout-charge}). Default true: fakes and
+         * other implementors keep today's behaviour, and a production probe that does not
+         * override it leaves the chargeup ungated.
+         *
+         */
+        default boolean mountChargePaidNow(int mountIndex) {
+            return true;
+        }
     }
 
     /**
@@ -1529,6 +1693,23 @@ public final class PilotApplyState {
     public interface MountFireDriver {
         String forceFireNamedMount(
                 long simTick, cc.starsector.server.runtime.FireDischargeDeclaration head);
+
+        /**
+         * The same serve, carrying the three values the
+         * adopted ray is posted with for the hop's track bound. The default drops them and calls
+         * the two-argument form, so a driver that posts no ray needs no change. Same return as
+         * the two-argument form.
+         *
+         * @param arrivalTick the serve tick the declaration arrived on (signed); negative = not known
+         * @param echoMaxTicks the seat's largest recent echo age in ticks, 0 or above
+         * @param oldestTick the oldest serve tick whose track row the declaration may be matched
+         *     against (signed); {@code Long.MIN_VALUE} = the age cap alone
+         */
+        default String forceFireNamedMount(long simTick,
+                cc.starsector.server.runtime.FireDischargeDeclaration head,
+                long arrivalTick, int echoMaxTicks, long oldestTick) {
+            return forceFireNamedMount(simTick, head);
+        }
     }
 
     private MountReadinessProbe readinessProbe; // null = always press (the ungated path / fake path)
@@ -1542,6 +1723,85 @@ public final class PilotApplyState {
     /** Install the adopt-serve driver (null = ray heads expire, never press). */
     public void mountFireDriver(MountFireDriver driver) {
         this.mountFireDriver = driver;
+    }
+
+    /**
+     * The seat's echo-age window, allocated once per apply
+     * state. Slot {@code tick & 31} holds the largest echo age sampled on one apply tick and
+     * {@link #intentEchoTick} names that tick; an age of 0 marks a slot never written (a held
+     * age is at least 1).
+     */
+    private static final int INTENT_ECHO_WINDOW_TICKS = 32;
+    private final long[] intentEchoTick = new long[INTENT_ECHO_WINDOW_TICKS];
+    private final int[] intentEchoAge = new int[INTENT_ECHO_WINDOW_TICKS];
+
+    /**
+     * Sample one APPLIED intent frame's echo age,
+     * {@code applyTick - frameSeq}: how many ticks behind the serve the seat's view was when it
+     * sent the frame ({@code frameSeq} echoes the newest snapshot tick the kit holds, so both
+     * are serve ticks). The echo is client input. One at or above its own apply tick is ignored
+     * (an honest echo trails the tick it is applied on), and an age is held at the hop track's
+     * age cap, so nothing a kit sends widens the track window past that cap: a stale echo widens
+     * it up to the cap and no further, a fresher one only narrows the kit's own window.
+     *
+     * @param applyTick the serve tick the frame is applied on (signed; the serve passes 0 or above)
+     * @param frameSeq the frame's echoed snapshot tick (signed client input, any int)
+     */
+    public void recordIntentEcho(long applyTick, int frameSeq) {
+        if (frameSeq >= applyTick) {
+            return;
+        }
+        long age = applyTick - frameSeq; // above 0 here; a wrapped difference reads as past the cap
+        int cap = cc.starsector.server.runtime.AdoptServeRegistry.hopTrackAgeCapTicks();
+        int held = (age < 0L || age > cap) ? cap : (int) age;
+        if (held <= 0) {
+            return; // a cap of 0 holds no age: the window then rests on the arrival jitter alone
+        }
+        int slot = (int) (applyTick & (INTENT_ECHO_WINDOW_TICKS - 1));
+        if (intentEchoAge[slot] == 0 || intentEchoTick[slot] != applyTick || held > intentEchoAge[slot]) {
+            intentEchoTick[slot] = applyTick;
+            intentEchoAge[slot] = held;
+        }
+    }
+
+    /**
+     * The seat's echo maximum, the largest held echo age
+     * over the {@code INTENT_ECHO_WINDOW_TICKS} apply ticks ending at {@code simTick} (signed),
+     * in ticks: 0 when no applied frame was sampled in that window, else 1 up to the age cap in
+     * force when the sample was taken. Allocates nothing.
+     */
+    public int intentEchoMaxTicks(long simTick) {
+        int max = 0;
+        for (int slot = 0; slot < INTENT_ECHO_WINDOW_TICKS; slot++) {
+            int age = intentEchoAge[slot];
+            long tick = intentEchoTick[slot];
+            long back = simTick - tick;
+            if (age > max && tick <= simTick && back >= 0L && back < INTENT_ECHO_WINDOW_TICKS) {
+                max = age;
+            }
+        }
+        return max;
+    }
+
+    /**
+     * force-fire {@code decl}'s named mount through the
+     * installed driver with the values its ray is posted with for the hop's track bound: the
+     * declaration's arrival tick (-1 = it was queued with none, read downstream as this tick),
+     * the seat's echo maximum, and the oldest serve tick the two leave honoured
+     * ({@link cc.starsector.server.runtime.ShotSweepLaw#oldestHonouredTick}). It reads the
+     * arrival stamp, so it runs while the declaration is still queued; the caller has checked
+     * the driver is installed.
+     */
+    private String forceFireWithTrack(long simTick,
+            cc.starsector.server.runtime.FireDischargeDeclaration decl) {
+        Long stamped = declArrivalTickByDecl.get(decl);
+        long arrivalTick = stamped == null ? -1L : stamped;
+        int echoMax = intentEchoMaxTicks(simTick);
+        long oldestTick = cc.starsector.server.runtime.ShotSweepLaw.oldestHonouredTick(
+                simTick, arrivalTick, echoMax,
+                cc.starsector.server.runtime.AdoptServeRegistry.hopTrackJitterTicks(),
+                cc.starsector.server.runtime.AdoptServeRegistry.hopTrackAgeCapTicks());
+        return mountFireDriver.forceFireNamedMount(simTick, decl, arrivalTick, echoMax, oldestTick);
     }
 
     /**
@@ -1579,7 +1839,9 @@ public final class PilotApplyState {
      * installed {@link FireLockProbe} reports the hull's fire lock, the head waits silently
      * ({@link #declLockWaitTicks}; expiry reason {@code timeout-locked}, outside
      * belt 2); a head whose mount is not RESOURCE-ready waits silently ({@link #declPressWaitTicks} — same
-     * meter as press waits, same ε-clock bound); a driver reject drops the head LOUD as
+     * meter as press waits, same ε-clock bound); then one whose chargeup is unpaid ({@link MountReadinessProbe#mountChargePaidNow}) waits
+     * silently too ({@link #declChargeWaitTicks}; expiry reason {@code timeout-charge}, outside
+     * belt 2); a driver reject drops the head LOUD as
      * expired with the driver's reason (counted per-reason for the round line, plus the
      * belt-2 class-expiry note — an unserved head is backlog evidence regardless of
      * why it could not serve); a driver null return = force-fire issued
@@ -1614,10 +1876,20 @@ public final class PilotApplyState {
             headTenureWaitTicks++;
             return null; // resources not ready (cooldown/flux/ammo) — retry next tick, ε-bounded
         }
-        String reject = mountFireDriver.forceFireNamedMount(simTick, head);
+        // The charge gate, after the lock and resource
+        // waits so its meter counts only ticks the chargeup alone held the shot. An unpaid
+        // chargeup WAITS, never a reject: the head timeout bounds it, outside belt 2.
+        if (readinessProbe != null && !readinessProbe.mountChargePaidNow(head.mountIndex())) {
+            declChargeWaitTicks++;
+            headTenureWaitTicks++;
+            headTenureChargeWaitTicks++;
+            return null;
+        }
+        String reject = forceFireWithTrack(simTick, head);
         if (reject == null) {
             declAdoptFireIssued++;
             headTenureAdoptFires++;
+            serveIssuedDecls.add(head); // its shot is issued: a demote purge keeps it for the consume
             lastAdoptRejectByMount.remove(head.mountIndex()); // Validation pass clears
             serveVolleyMates(simTick, head);
             return head;
@@ -1654,6 +1926,9 @@ public final class PilotApplyState {
      * per tick (a same-mount dup defers to its own head tenure; the driver's per-mount rate
      * law adjudicates it there). {@code clientTick} stays a GROUPING key only, never a serve
      * gate — a lone decl batches nothing and serves exactly as before.
+     * A mate whose chargeup is unpaid waits like a not-ready mate ({@link #declChargeWaitTicks}).
+     * A reject's belt notes run after the walk, in their original order with any later pass's
+     * memory clear, because a demote purges the FIFO and must not run under this iterator.
      */
     private void serveVolleyMates(long simTick,
             cc.starsector.server.runtime.FireDischargeDeclaration head) {
@@ -1663,6 +1938,10 @@ public final class PilotApplyState {
         java.util.HashSet<Integer> mountsFiredThisTick = new java.util.HashSet<>();
         mountsFiredThisTick.add(head.mountIndex());
         long waited = headServeSinceTick < 0L ? 0L : simTick - headServeSinceTick;
+        // The deferred belt notes; a null reason is a
+        // pass's memory clear, queued only once a reject is, to keep the original order.
+        java.util.ArrayList<Integer> deferredMounts = null;
+        java.util.ArrayList<String> deferredReasons = null;
         java.util.Iterator<cc.starsector.server.runtime.FireDischargeDeclaration> it =
                 pendingDeclarations.iterator();
         boolean atHead = true;
@@ -1681,12 +1960,22 @@ public final class PilotApplyState {
                 declPressWaitTicks++;
                 continue; // not ready — stays pending on the per-head law (serves at readiness)
             }
-            String reject = mountFireDriver.forceFireNamedMount(simTick, mate);
+            if (readinessProbe != null && !readinessProbe.mountChargePaidNow(mate.mountIndex())) {
+                declChargeWaitTicks++;
+                continue; // chargeup unpaid: stays pending, like a not-ready mate
+            }
+            String reject = forceFireWithTrack(simTick, mate);
             if (reject == null) {
                 declAdoptFireIssued++;
                 declAdoptBatchServed++;
                 mountsFiredThisTick.add(mate.mountIndex());
-                lastAdoptRejectByMount.remove(mate.mountIndex()); // Pass clears
+                serveIssuedDecls.add(mate); // its shot is issued: a demote purge keeps it for the consume
+                if (deferredMounts == null) {
+                    lastAdoptRejectByMount.remove(mate.mountIndex()); // a validation pass clears the memory
+                } else {
+                    deferredMounts.add(mate.mountIndex());
+                    deferredReasons.add(null);
+                }
                 continue;
             }
             it.remove();
@@ -1695,7 +1984,23 @@ public final class PilotApplyState {
             declAdoptRejects++;
             adoptRejectsByReason.merge(reject, 1, Integer::sum);
             logExpiry(mate, reject, waited);
-            noteAdoptReject(mate.mountIndex(), reject); // Fast belt
+            if (deferredMounts == null) {
+                deferredMounts = new java.util.ArrayList<>();
+                deferredReasons = new java.util.ArrayList<>();
+            }
+            deferredMounts.add(mate.mountIndex());
+            deferredReasons.add(reject);
+        }
+        if (deferredMounts == null) {
+            return;
+        }
+        for (int i = 0; i < deferredMounts.size(); i++) {
+            String reason = deferredReasons.get(i);
+            if (reason == null) {
+                lastAdoptRejectByMount.remove(deferredMounts.get(i)); // a validation pass clears the memory
+            } else {
+                noteAdoptReject(deferredMounts.get(i), reason); // the fast demote belt
+            }
         }
     }
 
@@ -1706,7 +2011,13 @@ public final class PilotApplyState {
 
     /** adopt-serve validation constant: max |declared muzzle − server mount| (world units). */
     public static final float ADOPT_MUZZLE_EPS = 300f;
-    /** adopt-serve validation constant: max off-arc degrees for the declared bearing. */
+    /**
+     * adopt-serve validation constant: max off-arc degrees for the declared bearing; the
+     * bound on the bearing's own size has its home in
+     * {@link cc.starsector.server.runtime.AdoptServeRegistry#DECLARED_BEARING_MAX_DEG}. The hop
+     * gate re-uses this tolerance from the engine's spawn point; being a compile-time constant
+     * it is inlined there, so a change here needs the probe-api unit rebuilt with it.
+     */
     public static final float ADOPT_ARC_TOL_DEG = 15f;
     /**
      * THE FIND fold: max |declared speed − server spec muzzle speed|
@@ -1926,6 +2237,7 @@ public final class PilotApplyState {
         }
         declPressesIssued++;
         headTenurePresses++;
+        serveIssuedDecls.add(head); // its press is issued: a demote purge keeps it for the consume
         return head;
     }
 
@@ -1946,6 +2258,33 @@ public final class PilotApplyState {
      */
     public int declLockWaitTicks() {
         return declLockWaitTicks;
+    }
+
+    /**
+     * Ticks a ray head or volley mate waited only on its unpaid chargeup
+     * ({@link MountReadinessProbe#mountChargePaidNow}); disjoint from {@link #declPressWaitTicks}
+     * and {@link #declLockWaitTicks} (the gate runs after both waits).
+     */
+    public int declChargeWaitTicks() {
+        return declChargeWaitTicks;
+    }
+
+    /**
+     * Head timeouts whose tenure held at least one charge-gate wait (reason
+     * {@code timeout-charge} unless the head pressed, force-fired or lock-waited); none feeds belt 2.
+     */
+    public int chargeStarvedExpiries() {
+        return chargeStarvedExpiries;
+    }
+
+    /** Queued declarations the demote purge dropped (reason {@code lane-demoted}); a subset of {@link #declarationsExpired}. */
+    public int laneDemotedPurged() {
+        return laneDemotedPurged;
+    }
+
+    /** Row seam: pending declarations carrying the serve-issued mark (always at most {@link #pendingDeclarationCount()}). */
+    public int serveIssuedMarkCount() {
+        return serveIssuedDecls.size();
     }
 
     /**
@@ -2032,10 +2371,12 @@ public final class PilotApplyState {
     /**
      * Drop {@code decl}'s arrival stamp — called at EVERY single FIFO removal (the
      * three clears clear the store whole). Returns its {@code applyTick}, or -1 when it carried none.
+     * The declaration's serve-issued mark leaves with it.
      *
      */
     private long forgetArrival(cc.starsector.server.runtime.FireDischargeDeclaration decl) {
         Long applyTick = declArrivalTickByDecl.remove(decl);
+        serveIssuedDecls.remove(decl);
         return applyTick == null ? -1L : applyTick;
     }
 
@@ -2232,6 +2573,8 @@ public final class PilotApplyState {
      * A tenure that lock-waited ≥ 1 tick (and never pressed / force-fired) reads
      * {@code timeout-locked}, outranking waitheld / idle — the head was refused by the hull's
      * own fire lock, not starved.
+     * A tenure the charge gate held at least one tick (and that never pressed or force-fired)
+     * reads {@code timeout-charge}, after the lock test.
      */
     private String refinedTimeoutReason() {
         if (headTenurePresses > 0 || headTenureAdoptFires > 0) {
@@ -2239,6 +2582,9 @@ public final class PilotApplyState {
         }
         if (headTenureLockWaitTicks > 0) {
             return "timeout-locked";
+        }
+        if (headTenureChargeWaitTicks > 0) {
+            return "timeout-charge";
         }
         return headTenureWaitTicks > 0 ? "timeout-waitheld" : "timeout-idle";
     }
@@ -2248,6 +2594,7 @@ public final class PilotApplyState {
         headTenureWaitTicks = 0;
         headTenureLockWaitTicks = 0;
         headTenureAdoptFires = 0;
+        headTenureChargeWaitTicks = 0;
     }
 
     /**
@@ -2287,6 +2634,11 @@ public final class PilotApplyState {
     /** Ticks the bit-12 lane issued PULL_BACK_FIGHTERS (a human Z press = one). */
     public long pullBackToggleTicks() {
         return pullBackToggleTicks;
+    }
+
+    /** Setter calls the bit-21 hold-fire lane issued (one per level change, plus one per hull tenure start). */
+    public long holdFireWrites() {
+        return holdFireWrites;
     }
 
     /** Meter: bit-8 rising-edge VENT_FLUX presses (the classic vents meter). */

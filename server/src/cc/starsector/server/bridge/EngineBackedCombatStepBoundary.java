@@ -80,12 +80,6 @@ public final class EngineBackedCombatStepBoundary implements CombatStepBoundary 
             liveStepStartNanos = advanceStartNanos;
         }
         long cpuStartNanos = threadCpuSupported ? threadCpu.getCurrentThreadCpuTime() : -1L;
-        // The engaged-carrier band pre-snap runs on the SAME list the
-        // engine is about to advance, AFTER staged pilot intents applied (PPICS step order) and
-        // BEFORE Ship.advance — the dt→0 limit of the vanilla band law (EngagedCarrierBandSnap).
-        if (engagedCarrierBandSnap) {
-            EngagedCarrierBandSnap.apply(binding.shipList(), effectiveStepAmount(fixedDt));
-        }
         // The engine's own per-frame animation-layer advance, where and with the dt the
         // windowed game makes it (before its engine advance, dt * timeMult). Inside
         // the adv_eng / adv_cpu bracket on purpose: it is engine frame work. OFF = one volatile read.
@@ -135,21 +129,6 @@ public final class EngineBackedCombatStepBoundary implements CombatStepBoundary 
         lastReinjectNanos = binding.drainReinjectTickNanos();
         lastEngineAdvanceCpuNanos = threadCpuSupported ? cpuEndNanos - cpuStartNanos : -1L;
         liveStepStartNanos = 0L; // Step over — the sampler sees "between steps"
-    }
-
-    // Product default ON. The ONLY off switch is the headless A/B/A probe
-    // (RealEngineZeroFluxBandProbeMain) — never a knob, never a lane posture.
-    private boolean engagedCarrierBandSnap = true;
-
-    /** Probe-only A/B lever for the pre-snap (product path is always ON). */
-    public EngineBackedCombatStepBoundary withEngagedCarrierBandSnap(boolean on) {
-        this.engagedCarrierBandSnap = on;
-        return this;
-    }
-
-    /** Pre-snaps applied since boot (the probe's witness that the snap, not luck, held the band). */
-    public static long engagedCarrierPreSnapCount() {
-        return EngagedCarrierBandSnap.preSnapCount();
     }
 
     // nanoTime at the start of the step IN PROGRESS, 0 between steps.

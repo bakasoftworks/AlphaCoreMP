@@ -756,4 +756,7 @@ final class PredictKnobConfig {
      *  every sibling knob — lazily it first threw inside the FSLC catch and then escaped the meter flush
      * as an in-game Fatal. {@code modeOf} is a call, so the read forces the law's clinit. */
     static final int FIGHTER_FLAMEOUT_CLASS_MODE = FighterFlameoutClassLaw.MODE;
+    /** A bad {@code cc.predict.fighterLiftoffClass} value, and its refused
+     *  {@code apply}, fail HERE at class load like the flameout knob above (the read forces the meter's clinit). */
+    static final int FIGHTER_LIFTOFF_CLASS_MODE = FighterLiftoffClassLaw.MODE;
 }

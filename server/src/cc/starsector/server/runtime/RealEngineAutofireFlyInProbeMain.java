@@ -51,10 +51,28 @@ import java.util.TreeSet;
  * rig, don't read the cycles); 1 = infrastructure failure.
  *
  *
+ *
  * <p><b>Edge-proof mode</b> ({@code --edge-proof 1}): skips the foe/kill cycles
  * entirely and instead proves the engine's rising-edge TOGGLE_AUTOFIRE law + the server mirror's
  * click fix against the real engine — see {@link #runEdgeProof}.
  *
+ *
+ * <p><b>Follow-proof mode</b> ({@code --follow-proof 1}, descriptor {@code gauntlet:2}: seat 1 = the Onslaught,
+ * seats 2 and 3 = two Mudskippers): skips the baseline and the cycles; after the setup's arm it runs the autofire
+ * follow proxy, its follow step and the vanilla autofire fence on the real engine as one smoke arm, every check read
+ * off engine state — see {@link AutofireFollowRealEngineProbe}. Exit 0 = AF_FOLLOW_PROVEN, 1 = AF_FOLLOW_FAILED,
+ * 3 = AF_FOLLOW_INCONCLUSIVE (the rig), 2 = a boundary.
+ * Its rig knobs (each a single-suspect control): {@code --follow-settle N} the settle frames before the row gun is
+ * picked, {@code --follow-immune 0|1} the foes' damage-taken stats, {@code --role-stamp 0|1} the serve JVM's role stamp
+ * (0 = the client mod's autofire pick stays live, so nothing vanilla is wrapped).
+ * The production seams, one knob each: {@code --follow-resolve probe|live} the follow's body resolver (live = the
+ * round's resolver over the binding, its registry seeded as the serve seeds it), {@code --follow-home probe|live} the
+ * install home (live = the round's home takes the hull and leaves it), {@code --follow-cost 0|1} timed engine-step
+ * windows and pure-read loops, printed as notes, never graded.
+ * The missile arm: {@code --follow-missiles 0|1} (needs {@code --follow-resolve live}: the probe-local resolve answers
+ * no missile) spawns a foe's missiles of {@code --missile-weapon <id>} (a vanilla missile weapon, default
+ * {@code hammer}) and aims the follow's rows at them; {@code --missile-spawn-frac F} places them (0 = the Onslaught's
+ * collision edge, 1 = the foes; default 0.5).
  */
 public final class RealEngineAutofireFlyInProbeMain {
 
@@ -70,7 +88,7 @@ public final class RealEngineAutofireFlyInProbeMain {
     }
 
     /** Reflective rig — every engine read the meter makes, resolved once. */
-    private static final class Rig {
+    static final class Rig {
         Object engine;
         Class<?> shipClass;
         Method repoGetList;
@@ -107,7 +125,7 @@ public final class RealEngineAutofireFlyInProbeMain {
         Method groupToggleOn;
         Method groupToggleOff;
         Method pluginGetTargetShip;
-        Method pluginShouldFire;
+        final AutofireFollowRealEngineProbe.StateRead afState = new AutofireFollowRealEngineProbe.StateRead();
         Method fogIsVisible;
         Method gridCheckIterator;
     }
@@ -117,7 +135,7 @@ public final class RealEngineAutofireFlyInProbeMain {
         int frames;
         int framesTgtFoe;
         int firstTgtFoeOffset = -1;
-        int framesShouldFire;
+        int framesFireState;
         int framesTargetable;
         int framesFogVisible;
         int framesFogNull;
@@ -135,7 +153,7 @@ public final class RealEngineAutofireFlyInProbeMain {
                     + " tgt_foe_frames=" + framesTgtFoe
                     + " first_tgt_foe_offset=" + firstTgtFoeOffset
                     + " max_tgt_foe=" + maxTgtFoe
-                    + " should_fire_frames=" + framesShouldFire
+                    + " fire_state_frames=" + framesFireState
                     + " targetable_frames=" + framesTargetable
                     + " fog_visible_frames=" + framesFogVisible
                     + " fog_null_frames=" + framesFogNull
@@ -149,6 +167,20 @@ public final class RealEngineAutofireFlyInProbeMain {
         }
     }
 
+    /**
+     * A {@code probe|live} knob's value: {@code live} = true, {@code probe} = false; anything else refuses the run, so a
+     * typo never flies the other arm.
+     */
+    private static boolean probeOrLive(String knob, String value) {
+        if ("live".equals(value)) {
+            return true;
+        }
+        if ("probe".equals(value)) {
+            return false;
+        }
+        throw new IllegalArgumentException(knob + " wants probe|live");
+    }
+
     public static void main(String[] args) throws Exception {
         int cycles = 6;
         int settleFrames = 600;    // post-re-mint measured window (burn ~240f + settle)
@@ -160,9 +192,29 @@ public final class RealEngineAutofireFlyInProbeMain {
         float fixedDt = SimTickRate.fixedDt();
         int sampleEvery = 60;
         boolean edgeProof = false;
+        boolean followProof = false;
+        int followSettle = 240;     // the follow family's settle before its row gun is picked
+        boolean followImmune = true; // the follow family's foes: armor damage-taken zero, hull a token above zero
+        boolean roleStamp = true;   // the serve JVM's role stamp (0 = the mod's client autofire pick stays live)
+        boolean followResolveLive = false; // the follow's body resolver: probe (seat-order lookup) or live
+        boolean followHomeLive = false;    // the follow's install home: probe (its own walks) or live (take/leave)
+        boolean followCost = false;        // the follow's cost windows + pure-read loops (notes only)
+        boolean followMissiles = false;    // the follow's missile arm (live resolve only)
+        String missileWeapon = "hammer";   // the vanilla missile weapon id the missile arm spawns
+        float missileSpawnFrac = 0.5f;     // where the missiles spawn: 0 = the Onslaught's collision edge, 1 = the foes
         for (int i = 0; i < args.length - 1; i++) {
             switch (args[i]) {
                 case "--edge-proof": edgeProof = Integer.parseInt(args[++i]) != 0; break;
+                case "--follow-proof": followProof = Integer.parseInt(args[++i]) != 0; break;
+                case "--follow-settle": followSettle = Integer.parseInt(args[++i]); break;
+                case "--follow-immune": followImmune = Integer.parseInt(args[++i]) != 0; break;
+                case "--role-stamp": roleStamp = Integer.parseInt(args[++i]) != 0; break;
+                case "--follow-resolve": followResolveLive = probeOrLive("--follow-resolve", args[++i]); break;
+                case "--follow-home": followHomeLive = probeOrLive("--follow-home", args[++i]); break;
+                case "--follow-cost": followCost = Integer.parseInt(args[++i]) != 0; break;
+                case "--follow-missiles": followMissiles = Integer.parseInt(args[++i]) != 0; break;
+                case "--missile-weapon": missileWeapon = args[++i]; break;
+                case "--missile-spawn-frac": missileSpawnFrac = Float.parseFloat(args[++i]); break;
                 case "--cycles": cycles = Integer.parseInt(args[++i]); break;
                 case "--settle-frames": settleFrames = Integer.parseInt(args[++i]); break;
                 case "--cooldown-frames": cooldownFrames = Integer.parseInt(args[++i]); break;
@@ -175,11 +227,35 @@ public final class RealEngineAutofireFlyInProbeMain {
                 default: break;
             }
         }
+        // The missile arm's knobs: the probe-local resolve answers no missile, and the weapon id is a bounded token
+        // (it rides the begin line).
+        if (followMissiles && !followResolveLive) {
+            throw new IllegalArgumentException("--follow-missiles 1 wants --follow-resolve live");
+        }
+        if (!missileWeapon.matches("[A-Za-z0-9_]{1,64}")) {
+            throw new IllegalArgumentException("--missile-weapon wants a weapon id [A-Za-z0-9_]{1,64}");
+        }
+        if (!(missileSpawnFrac > 0f && missileSpawnFrac < 1f)) {
+            throw new IllegalArgumentException("--missile-spawn-frac wants 0 < f < 1");
+        }
         System.out.println(P + "-begin cycles=" + cycles + " settle_frames=" + settleFrames
                 + " cooldown_frames=" + cooldownFrames + " tail_frames=" + tailFrames
                 + " kill_damage=" + killDamage + " standoff=" + standoff
-                + " fixed_dt=" + fixedDt + " edge_proof=" + edgeProof
+                + " fixed_dt=" + fixedDt + " edge_proof=" + edgeProof + " follow_proof=" + followProof
+                + " follow_settle=" + followSettle + " follow_immune=" + followImmune + " role_stamp=" + roleStamp
+                + " follow_resolve=" + (followResolveLive ? "live" : "probe")
+                + " follow_home=" + (followHomeLive ? "live" : "probe") + " follow_cost=" + (followCost ? 1 : 0)
+                + " follow_missiles=" + (followMissiles ? 1 : 0) + " missile_weapon=" + missileWeapon
+                + " missile_spawn_frac=" + missileSpawnFrac
                 + " descriptor=" + System.getProperty("cc.match.descriptor", "(unset)"));
+
+        // The serve JVM's own role stamp, set before the boot as the serve main
+        // sets it, so the mod's autofire pick stands down and every gun keeps vanilla's plugin, as on the authoritative
+        // server. Without it each slot held the mod's client wrapper: the follow install wrapped nothing and the
+        // default family's state read met a non-vanilla class. The --role-stamp 0 control leaves it unset.
+        if (roleStamp) {
+            System.setProperty("cc.jvm.role", "server");
+        }
 
         // ---- Gated zero-hull boot (the serveNPeer construct), descriptor-driven. ----
         EngineCombatBinding binding = RealEngineCombatBindingFactory.create(new TreeSet<Integer>());
@@ -188,7 +264,8 @@ public final class RealEngineAutofireFlyInProbeMain {
 
         Rig rig = resolveRig();
         long[] seatWireIds = RealEngineDemoRoster.descriptorSeatShipIds();
-        if (seatWireIds.length != 2) {
+        int seatsWanted = followProof ? 3 : 2; // the follow family's second foe = seat 3
+        if (seatWireIds.length != seatsWanted) {
             System.out.println(P + "-end verdict=FAILED reason=descriptor_seats_" + seatWireIds.length);
             System.exit(1);
             return;
@@ -263,6 +340,12 @@ public final class RealEngineAutofireFlyInProbeMain {
             System.out.println(P + "-end verdict=FAILED reason=no_autofire_groups_on_srv");
             System.exit(1);
             return;
+        }
+        if (followProof) {
+            AutofireFollowRealEngineProbe.run(rig, binding, step, srv, foe, fixedDt, tick, seatWireIds, foeAt,
+                    Math.max(1, followSettle), followImmune, followResolveLive, followHomeLive, followCost,
+                    followMissiles, missileWeapon, missileSpawnFrac);
+            return; // unreachable — the follow family exits
         }
 
         // ---- Baseline window (fly-in #1 in-range): MUST acquire, else the rig is wrong. ----
@@ -666,7 +749,7 @@ public final class RealEngineAutofireFlyInProbeMain {
      * group toggles; returns the count of autofiring groups after. Group/plugin handles resolve
      * lazily off the first instance seen.
      */
-    private static int ensureAutofire(Rig r, Object ship, boolean on) throws Exception {
+    static int ensureAutofire(Rig r, Object ship, boolean on) throws Exception {
         List<?> groups = (List<?>) r.shipGetWeaponGroupsCopy.invoke(ship);
         int autofiring = 0;
         for (Object g : groups) {
@@ -744,7 +827,7 @@ public final class RealEngineAutofireFlyInProbeMain {
             int plugins = 0;
             int tgtFoe = 0;
             int tgtAny = 0;
-            int shouldFire = 0;
+            int fireState = 0;
             int groupsAf = 0;
             for (Object g : (List<?>) r.shipGetWeaponGroupsCopy.invoke(srv)) {
                 if (!((Boolean) r.groupIsAutofiring.invoke(g))) {
@@ -757,7 +840,6 @@ public final class RealEngineAutofireFlyInProbeMain {
                     }
                     if (r.pluginGetTargetShip == null) {
                         r.pluginGetTargetShip = plugin.getClass().getMethod("getTargetShip");
-                        r.pluginShouldFire = plugin.getClass().getMethod("shouldFire");
                     }
                     plugins++;
                     Object tgt = r.pluginGetTargetShip.invoke(plugin);
@@ -767,8 +849,11 @@ public final class RealEngineAutofireFlyInProbeMain {
                             tgtFoe++;
                         }
                     }
-                    if ((Boolean) r.pluginShouldFire.invoke(plugin)) {
-                        shouldFire++;
+                    // The plugin's own FIRE state, read through the probe's
+                    // engine-name handles; the fire-decision call this replaces drew a random out of the engine's
+                    // turn (a phased target's test), shifting the engine's own draw sequence.
+                    if (r.afState.isFire(plugin)) {
+                        fireState++;
                     }
                 }
             }
@@ -785,7 +870,7 @@ public final class RealEngineAutofireFlyInProbeMain {
                 }
             }
             a.maxTgtFoe = Math.max(a.maxTgtFoe, tgtFoe);
-            if (shouldFire > 0) a.framesShouldFire++;
+            if (fireState > 0) a.framesFireState++;
             if (targetable) a.framesTargetable++;
             if (fogVisible) a.framesFogVisible++;
             if (fogNull) a.framesFogNull++;
@@ -807,7 +892,7 @@ public final class RealEngineAutofireFlyInProbeMain {
                         + " grid_at=" + gridAtFoe + " grid_src=" + gridFromSrv + "]"
                         + " af[groups=" + groupsAf + " plugins=" + plugins
                         + " tgt_foe=" + tgtFoe + " tgt_any=" + tgtAny
-                        + " should_fire=" + shouldFire + "]"
+                        + " fire_state=" + fireState + "]"
                         + " proj=" + proj);
             }
             prevAcquired = acquired;
@@ -879,7 +964,7 @@ public final class RealEngineAutofireFlyInProbeMain {
     }
 
     /** One product-lane fly-in + the drain step (zero-hull probe idiom; a throw = exit 2). */
-    private static Object flyIn(int seatId, EngineBackedCombatStepBoundary step, float fixedDt,
+    static Object flyIn(int seatId, EngineBackedCombatStepBoundary step, float fixedDt,
             long tick) {
         try {
             Object ship = RealEngineDemoRoster.midDeploySeat(seatId);
@@ -903,7 +988,7 @@ public final class RealEngineAutofireFlyInProbeMain {
         }
     }
 
-    private static Throwable unwrap(Throwable t) {
+    static Throwable unwrap(Throwable t) {
         Throwable cause = t;
         while (cause instanceof InvocationTargetException && cause.getCause() != null) {
             cause = cause.getCause();
@@ -915,7 +1000,7 @@ public final class RealEngineAutofireFlyInProbeMain {
         return new float[]{x.getFloat(v), y.getFloat(v)};
     }
 
-    private static String f1(float f) {
+    static String f1(float f) {
         return String.format(Locale.ROOT, "%.1f", f);
     }
 }

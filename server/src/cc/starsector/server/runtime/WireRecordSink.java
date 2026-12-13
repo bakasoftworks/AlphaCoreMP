@@ -840,7 +840,8 @@ public final class WireRecordSink implements AutoCloseable {
                     v.pwvwFrames++;
                     viewFrames++;
                 } else if (magic == PostureFrameCodec.BLOCK_MAGIC) {
-                    PostureFrameCodec.readBlock(in);
+                    // A recorded PSTB is the rest of its record: an older, narrower block reads at its own width.
+                    PostureFrameCodec.readBlockRecorded(in);
                     v.pstbFrames++;
                     pstbFrames++;
                 } else {

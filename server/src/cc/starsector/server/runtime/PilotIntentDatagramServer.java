@@ -710,6 +710,39 @@ public final class PilotIntentDatagramServer implements AutoCloseable {
          * exactly once so the caller re-stages pristine bits. A fresh deposit clears it
          * (the new frame replaces the staged one regardless). NOT copied on takeover. */
         private PilotIntentFrame pristineRestage;
+        /** The autofire follow slot. The latest PRESENT block a deposited
+         *  frame carried, copied out of its datagram with the head byte kept (so a present block with zero rows is
+         *  1 B long; length 0 = empty), plus that frame's {@code frameSeq} (-1 = none). Fixed at 181 B a session
+         *  whatever the inbound rate: written only by the door's deposit branch, after every refusal and the
+         *  ship-id pin (the codec already proved the width and the rows); a head of 0 never clears it; every take
+         *  empties it. The five {@code af_slot} counts only grow. NOT copied on takeover (the depositedIntent
+         *  precedent): a new session starts empty at zero. */
+        private final byte[] afSlot = new byte[AutofireFollowBlock.MAX_BLOCK_BYTES];
+        private int afSlotLength;
+        private int afSlotCarrierSeq = -1;
+        private long afSlotTaken;
+        private long afSlotSuperseded;
+        private long afSlotOffDrop;
+        private long afSlotDecodeErr;
+        private long afSlotCarrierOlder;
+
+        /** The autofire slot's held length: 0 = empty, else 1..181 (the head byte included). */
+        public int autofireSlotLength() {
+            synchronized (lock) {
+                return afSlotLength;
+            }
+        }
+
+        /** The five {@code af_slot} counts as the exact token text the {@code npeer-ctrl} row appends (that row
+         *  prints it only once a count is non-zero; this answers whatever the counts). */
+        public String autofireSlotCounts() {
+            synchronized (lock) {
+                return "af_slot_taken=" + afSlotTaken + " af_slot_superseded=" + afSlotSuperseded
+                        + " af_slot_off_drop=" + afSlotOffDrop + " af_slot_decode_err=" + afSlotDecodeErr
+                        + " af_slot_carrier_older=" + afSlotCarrierOlder;
+            }
+        }
+
         private final java.util.ArrayDeque<FireDischargeDeclaration> pendingDeclarations =
                 new java.util.ArrayDeque<FireDischargeDeclaration>();
         /** Pending AWSD NACK entityIds — coalescing by id (a dup NACK for
@@ -984,12 +1017,37 @@ public final class PilotIntentDatagramServer implements AutoCloseable {
                 int edgeOr = pendingEdgeHeldOr;
                 pendingEdgeHeldOr = 0;
                 takenFoldMask = 0;
+                // The autofire slot rides the frame it is taken with, attached
+                // BEFORE the edge-bit fold so a parked pristine frame keeps it. Knob OFF = every frame returned
+                // carries NONE (the slot and a restaged frame's block dropped, counted). Every path empties the slot.
+                boolean afFollow = WireKnobState.get(WireKnob.AUTOFIRE_FOLLOW) == 1;
+                int afLength = afSlotLength;
+                int afCarrierSeq = afSlotCarrierSeq;
+                afSlotLength = 0;
+                afSlotCarrierSeq = -1;
                 if (taken == null) {
                     PilotIntentFrame restage = pristineRestage;
                     pristineRestage = null;
+                    if (!afFollow && restage != null && restage.autofireBlock().present()) {
+                        afSlotOffDrop++;
+                        restage = restage.withAutofireBlock(AutofireFollowBlock.NONE);
+                    }
                     return restage;
                 }
                 pristineRestage = null;
+                if (afLength != 0 && !afFollow) {
+                    afSlotOffDrop++;
+                } else if (afLength != 0) {
+                    try {
+                        taken = taken.withAutofireBlock(AutofireFollowBlock.decode(afSlot, 0, afLength));
+                        afSlotTaken++;
+                        if (afCarrierSeq < taken.frameSeq()) {
+                            afSlotCarrierOlder++; // head 0 never clears: this block rode an earlier frame
+                        }
+                    } catch (IOException corruptSlot) {
+                        afSlotDecodeErr++; // counted, never thrown: the serve passes an IOException up
+                    }
+                }
                 int folded = edgeOr & ~taken.heldControls();
                 if (folded != 0) {
                     pristineRestage = taken;
@@ -3453,7 +3511,7 @@ public final class PilotIntentDatagramServer implements AutoCloseable {
      * The NEWER-kit rung, ahead of the stale ladder: a WELL-FORMED F1 at a version byte ABOVE the door's own (a kit
      * released after this server; the gate = {@link HandshakeBounceLadder#classifyNewerOrNull}, parsed outside the
      * lock) earns ONE readable {@code server_outdated} REJECT at THAT kit's byte, so its player reads "this server
-     * is older than this kit" instead of a connect timeout. The 13..21 rungs' posture exactly: pre-admission (only a
+     * is older than this kit" instead of a connect timeout. The 13..23 rungs' posture exactly: pre-admission (only a
      * version byte and a nonce leave the parse; nothing is compared or stored), no budget, cookie leg or ledger (the
      * reply is constant and never larger than the request), the print sampled like every REJECT, garbage silent.
      * An un-armed door answers too: the rung reads no door state. The print names the door's version from the
@@ -3512,6 +3570,12 @@ public final class PilotIntentDatagramServer implements AutoCloseable {
             // The version-21 tally (never v1's) — the v0.7.0 / v0.7.1 kits'
             // rung (their posture reader refuses wire knob 7); it exists while the door's own version is above 21.
             case 21 -> readerCounters.helloV21Bounced++;
+            // The version-22 tally (never v1's) — the v0.7.3 to v0.7.8 kits'
+            // rung (their PINT schema-7 frames meet a schema-8 door); it exists while the door's own version is above 22.
+            case 22 -> readerCounters.helloV22Bounced++;
+            // The version-23 tally (never v1's) — the hs-23 kits' rung (their
+            // posture and GPEE readers refuse the version-24 stream); it exists while the door's own version is above 23.
+            case 23 -> readerCounters.helloV23Bounced++;
             default -> readerCounters.helloV1Bounced++;
         }
     }
@@ -5501,6 +5565,19 @@ public final class PilotIntentDatagramServer implements AutoCloseable {
                 // survive to the take even when a later same-window frame overwrites it.
                 session.pendingEdgeHeldOr |= intent.heldControls() & EDGE_HELD_LATCH_MASK;
                 session.declarationsSinceLastIntent = 0;
+                // The autofire slot keeps the latest present block. The head
+                // byte sits 5 B before the shortest frame's end (itself + the CRC32); decodeDatagram above already
+                // proved the width that head names and every row, so this is a bounded copy, never a second parse.
+                // A head of 0 writes nothing (it never clears the slot); an overwrite of a full slot is counted.
+                if (payload[PilotIntentWireCodec.FRAME_BYTES - 5] != 0) {
+                    if (session.afSlotLength != 0) {
+                        session.afSlotSuperseded++;
+                    }
+                    int afLength = payload.length - (PilotIntentWireCodec.FRAME_BYTES - 1);
+                    System.arraycopy(payload, PilotIntentWireCodec.FRAME_BYTES - 5, session.afSlot, 0, afLength);
+                    session.afSlotLength = afLength;
+                    session.afSlotCarrierSeq = intent.frameSeq();
+                }
             }
             lock.notifyAll();
         }
@@ -5857,11 +5934,16 @@ public final class PilotIntentDatagramServer implements AutoCloseable {
     private void emitNpeerCtrlSessionLines(List<PeerSession> snapshot) {
         for (PeerSession session : snapshot) {
             int depth;
+            String afSlotTokens;
             synchronized (lock) {
                 if (!session.isLiveLocked()) {
                     continue;
                 }
                 depth = session.ctrlSpool.size();
+                // A session that never counted a block prints the row unchanged.
+                long afSlotAny = session.afSlotTaken | session.afSlotSuperseded | session.afSlotOffDrop
+                        | session.afSlotDecodeErr | session.afSlotCarrierOlder;
+                afSlotTokens = afSlotAny == 0L ? "" : " " + session.autofireSlotCounts();
             }
             DatagramReliability.Stats stats = session.stats();
             System.out.println("npeer-ctrl session=" + session.sessionId()
@@ -5870,7 +5952,8 @@ public final class PilotIntentDatagramServer implements AutoCloseable {
                     + " ctrl_window_refused=" + stats.ctrlWindowRefused()
                     // Per-seat bandwidth (appended fields only — grammar rule)
                     + " tx_bytes=" + session.bytesSent()
-                    + " rx_bytes=" + session.bytesReceived());
+                    + " rx_bytes=" + session.bytesReceived()
+                    + afSlotTokens);
         }
     }
 

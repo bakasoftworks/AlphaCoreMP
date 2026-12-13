@@ -64,12 +64,12 @@ public final class ClientPostureBlockReader {
     /** Fixed zero-padded UTF-8 tag buffer. Mirrors {@code PostureFrameCodec.TAG_BUFFER_BYTES}. */
     public static final int TAG_BUFFER_BYTES = 64;
     /** KNOB_SLOTS × (u8 id, u8 value). Mirrors {@code PostureFrameCodec.KNOB_BUFFER_BYTES}. */
-    public static final int KNOB_BUFFER_BYTES = WireKnob.KNOB_SLOTS * 2; // 16
+    public static final int KNOB_BUFFER_BYTES = WireKnob.KNOB_SLOTS * 2; // 18
     /** flags(1B) + knobCount(u16) + tagLen(1B) + tag buffer + knob buffer. Mirrors {@code BLOCK_PAYLOAD_BYTES}. */
     public static final int PAYLOAD_BYTES =
-            1 + Short.BYTES + 1 + TAG_BUFFER_BYTES + KNOB_BUFFER_BYTES; // 84
+            1 + Short.BYTES + 1 + TAG_BUFFER_BYTES + KNOB_BUFFER_BYTES; // 86
     /** Fixed frame width. Mirrors {@code PostureFrameCodec.BLOCK_FRAME_BYTES}. */
-    public static final int FRAME_BYTES = HEADER_BYTES + PAYLOAD_BYTES + Integer.BYTES; // 98
+    public static final int FRAME_BYTES = HEADER_BYTES + PAYLOAD_BYTES + Integer.BYTES; // 100
 
     private ClientPostureBlockReader() {
     }
@@ -78,7 +78,7 @@ public final class ClientPostureBlockReader {
      * Decode one posture block whose 4-byte {@link #MAGIC} has <em>already</em> been read and
      * validated by the caller — the {@link MultiplexedServerStreamReader} entry point. The CRC32
      * covers the frame INCLUDING the magic (the server codec checksums
-     * {@code [0, HEADER_BYTES + PAYLOAD_BYTES)} of the full frame — 94 at schema 2; the literal
+     * {@code [0, HEADER_BYTES + PAYLOAD_BYTES)} of the full frame — 96 at schema 2; the literal
      * 78 that stood here was schema 1), so this reconstructs the full frame buffer
      * before validating.
      */

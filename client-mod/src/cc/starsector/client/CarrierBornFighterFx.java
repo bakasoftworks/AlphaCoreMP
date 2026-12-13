@@ -523,7 +523,7 @@ public final class CarrierBornFighterFx {
             java.lang.invoke.MethodHandle ctor = null;
             Throwable failure = null;
             try {
-                Class<?> wingClass = Class.forName(EngineNames.cls("com.fs.starfarer.combat.ai.oO0O"));
+                Class<?> wingClass = Class.forName(EngineNames.cls("com.fs.starfarer.combat.ai.M"));
                 java.lang.invoke.MethodType sig = java.lang.invoke.MethodType.methodType(
                         void.class, FighterWingSpec.class, int.class, float.class);
                 ctor = java.lang.invoke.MethodHandles.lookup().findConstructor(wingClass, sig)

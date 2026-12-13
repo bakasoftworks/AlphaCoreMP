@@ -21,8 +21,9 @@ import java.io.InputStream;
  * events, keeping the two mirrors in sync.
  *
  * <p>Fail-closed: a wrong magic (when read standalone), an unexpected schema version,
- * an unknown kind/phase code, a kind↔phase payload contradiction, or a truncated frame
- * throws {@link IOException}; a clean end-of-stream at a frame boundary returns
+ * an unknown kind/phase code, a phase int with any set bit above the phase code other than the
+ * v18 AUTO bit, a kind↔phase payload contradiction (the v18 AUTO slot law included), or a
+ * truncated frame throws {@link IOException}; a clean end-of-stream at a frame boundary returns
  * {@code null} from {@link #readEvent(InputStream)}. The wire type code is tolerated
  * (the client carries no registry), mirroring {@link ClientDespawnEventReader}.
  */
@@ -33,7 +34,13 @@ public final class ClientGameplayEdgeEventReader {
 
     /**
      * Schema version this reader understands. Mirrors {@code GameplayEdgeEventCodec.SCHEMA_VERSION}
-     * (v17: kind {@code BLAST_HIT(11)} added, width UNCHANGED
+     * (v18: SEMANTIC widening only, width UNCHANGED 66 B — bit 8
+     * ({@link ClientGameplayEdgeEvent#PHASE_AUTO_BIT}) of the phase int marks a {@code WEAPON_DISCHARGE}
+     * the server fired under autofire (a stamped discharge's phase int = {@code 0x101}); the phase
+     * resolves from the low byte ({@link ClientGameplayEdgeEvent#PHASE_CODE_MASK}), any other set bit
+     * above it is refused, and AUTO off a discharge or beside a declared wait is refused by the event's
+     * construction law ({@link ClientGameplayEdgeEvent#auto()});
+     * v17: kind {@code BLAST_HIT(11)} added, width UNCHANGED
      * 66 B — one record per ship a bomb's blast damaged: bomb id on entityId, victim on targetWireId, the
      * packed type/shield/family code on the mount slot, centre x/y on the aim/bearing slots, amount / emp /
      * applied on the birthSpeed/muzzle slots;
@@ -77,7 +84,7 @@ public final class ClientGameplayEdgeEventReader {
      * "a v4 client never receives kind 6" holds by construction; only archived {@code .ccwr}
      * recordings need old-schema decode, and those are read server-side.
      */
-    public static final int SCHEMA_VERSION = 17; // 16 -> 17, the BLAST_HIT kind
+    public static final int SCHEMA_VERSION = 18; // 17 -> 18: the discharge AUTO phase bit
 
     /** magic(4) + typeCode(4) + schema(2) + simTick(8) + entityId(8) + kind(4) + phase(4) + mount(4) + aim(4) + bearing(4) + birthSpeed(4) + muzzleX(4) + muzzleY(4) + targetWireId(8). */
     public static final int FRAME_BYTES = 4 + 4 + 2 + 8 + 8 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 8;
@@ -127,18 +134,26 @@ public final class ClientGameplayEdgeEventReader {
         float muzzleX = Float.intBitsToFloat(WireBytes.readInt(in));
         float muzzleY = Float.intBitsToFloat(WireBytes.readInt(in));
         long targetWireId = WireBytes.readLong(in);
+        // The v18 phase int = the phase code (bits 0-7) | the AUTO flag
+        // (bit 8). Refuse FIRST any other set bit (the sign bit included), then resolve the phase from the
+        // masked code; the kind and wait halves of the AUTO law are the event's construction law below.
+        if ((phaseCode & ~(ClientGameplayEdgeEvent.PHASE_CODE_MASK | ClientGameplayEdgeEvent.PHASE_AUTO_BIT)) != 0) {
+            throw new IOException("gameplay edge event phase int carries an unknown high bit: 0x"
+                    + Integer.toHexString(phaseCode));
+        }
+        boolean auto = (phaseCode & ClientGameplayEdgeEvent.PHASE_AUTO_BIT) != 0;
         ClientGameplayEdgeEvent.Kind kind;
         ClientGameplayEdgeEvent.Phase phase;
         try {
             kind = ClientGameplayEdgeEvent.Kind.fromWireCode(kindCode);
-            phase = ClientGameplayEdgeEvent.Phase.fromWireCode(phaseCode);
+            phase = ClientGameplayEdgeEvent.Phase.fromWireCode(phaseCode & ClientGameplayEdgeEvent.PHASE_CODE_MASK);
         } catch (IllegalArgumentException badCode) {
             throw new IOException("gameplay edge event kind/phase code invalid: kind=" + kindCode
                     + " phase=" + phaseCode, badCode);
         }
         try {
             return new ClientGameplayEdgeEvent(simTick, entityId, kind, phase, mountIndex,
-                    aimFacingDeg, flightBearingDeg, birthSpeed, muzzleX, muzzleY, targetWireId);
+                    aimFacingDeg, flightBearingDeg, birthSpeed, muzzleX, muzzleY, targetWireId, auto);
         } catch (IllegalArgumentException badEvent) {
             throw new IOException("gameplay edge event fields invalid: " + badEvent.getMessage(), badEvent);
         }

@@ -27,7 +27,7 @@ import java.util.function.Consumer;
  * registered wire type code and schema version of
  * {@code server.gameplay_edge_event}, so the bytes are the registered message,
  * not an ad-hoc one. Read is fail-closed: a wrong magic, type code, schema
- * (v17 or legacy v16/v15/v14/v13/v12/v10/v9/v8/v7/v6/v5/v4/v3/v2/v1 only — v1 archives decode with
+ * (v18 or legacy v17/v16/v15/v14/v13/v12/v10/v9/v8/v7/v6/v5/v4/v3/v2/v1 only — v1 archives decode with
  * {@code flightBearingDeg=NaN}, pre-v6 archives with {@code birthSpeed=NaN}, pre-v8
  * archives with the {@code muzzleX,muzzleY} pair {@code NaN}, pre-v9 archives with
  * {@code targetWireId=TARGET_ABSENT}),
@@ -45,6 +45,9 @@ import java.util.function.Consumer;
  * frame ({@code DECLARED_WAIT_MIN_SCHEMA}; v15 legacy read accepted),
  * a {@code BLAST_HIT} kind in a pre-v17 frame ({@code BLAST_HIT_MIN_SCHEMA}; v16 legacy read accepted),
  *
+ * a {@code WEAPON_DISCHARGE} carrying AUTO (phase bit 8) in a pre-v18 frame ({@code DISCHARGE_AUTO_MIN_SCHEMA};
+ * v17 legacy read accepted), a set phase-int bit above 7 other than AUTO (the sign bit included), AUTO on
+ * any other kind or beside a declared wait
  * unknown kind/phase code, kind/phase payload contradiction, or short read
  * throws {@link IOException} and yields no event.
  *
@@ -82,6 +85,10 @@ public final class GameplayEdgeEventCodec {
      *  {@code BLAST_HIT} kind — READ-only tolerance, no {@code BLAST_HIT} in its taxonomy).
      * */
     public static final short SCHEMA_VERSION_V16 = (short) ServerGameplayEdgeEventMessage.SCHEMA_VERSION_V16;
+    /** v17 = the 66 B BLAST_HIT schema every pre-v18 archive carries (v18 = same width, the
+     *  {@code WEAPON_DISCHARGE} AUTO phase bit — READ-only tolerance: no AUTO bit in its taxonomy).
+     * */
+    public static final short SCHEMA_VERSION_V17 = (short) ServerGameplayEdgeEventMessage.SCHEMA_VERSION_V17;
     /** v13 = the 66 B ARC_HIT schema every pre-v14 archive carries (v14 = same width, the
      *  CRIT_MALFUNCTION kind — READ-only tolerance, no {@code CRIT_MALFUNCTION} in
      *  its taxonomy). */
@@ -160,7 +167,9 @@ public final class GameplayEdgeEventCodec {
         data.writeLong(event.simTick());
         data.writeLong(event.entityId());
         data.writeInt(event.kind().wireCode());
-        data.writeInt(event.phase().wireCode());
+        // v18: the phase int = the phase code, OR the AUTO bit on an AUTO discharge (else v17's bytes).
+        data.writeInt(event.auto() ? event.phase().wireCode() | GameplayEdgeEvent.PHASE_AUTO_BIT
+                : event.phase().wireCode());
         data.writeInt(event.mountIndex());
         data.writeFloat(event.aimFacingDeg());
         data.writeFloat(event.flightBearingDeg());
@@ -239,7 +248,7 @@ public final class GameplayEdgeEventCodec {
                     + MESSAGE_TYPE_CODE + ", got " + typeCode);
         }
         short schema = data.readShort();
-        if (schema != SCHEMA_VERSION && schema != SCHEMA_VERSION_V16
+        if (schema != SCHEMA_VERSION && schema != SCHEMA_VERSION_V17 && schema != SCHEMA_VERSION_V16
                 && schema != SCHEMA_VERSION_V15 && schema != SCHEMA_VERSION_V14
                 && schema != SCHEMA_VERSION_V13 && schema != SCHEMA_VERSION_V12
                 && schema != SCHEMA_VERSION_V10 && schema != SCHEMA_VERSION_V9
@@ -250,7 +259,7 @@ public final class GameplayEdgeEventCodec {
                 && schema != SCHEMA_VERSION_V4 && schema != SCHEMA_VERSION_V3
                 && schema != SCHEMA_VERSION_V2 && schema != SCHEMA_VERSION_V1) {
             throw new IOException("gameplay edge event schema version mismatch: expected "
-                    + SCHEMA_VERSION + " (or legacy " + SCHEMA_VERSION_V16 + "/"
+                    + SCHEMA_VERSION + " (or legacy " + SCHEMA_VERSION_V17 + "/" + SCHEMA_VERSION_V16 + "/"
                     + SCHEMA_VERSION_V15 + "/" + SCHEMA_VERSION_V14 + "/"
                     + SCHEMA_VERSION_V13 + "/" + SCHEMA_VERSION_V12 + "/"
                     + SCHEMA_VERSION_V10 + "/" + SCHEMA_VERSION_V9 + "/"
@@ -361,16 +370,30 @@ public final class GameplayEdgeEventCodec {
                     + " frame (a declared wait requires schema >= "
                     + ServerGameplayEdgeEventMessage.DECLARED_WAIT_MIN_SCHEMA + ")");
         }
+        // The v18 phase int = the phase code (bits 0-7) | the
+        // AUTO flag (bit 8). Mask FIRST: any other set bit above 7 (the sign bit included) is corruption,
+        // and an AUTO bit in a pre-v18 frame is refused (the semantic pin, the v16 idiom above). The kind
+        // and wait halves of the AUTO law are the record's slot law (the IllegalArgumentException wrap below).
+        if ((phaseCode & ~(GameplayEdgeEvent.PHASE_CODE_MASK | GameplayEdgeEvent.PHASE_AUTO_BIT)) != 0) {
+            throw new IOException("gameplay edge event phase int carries an unknown high bit: 0x"
+                    + Integer.toHexString(phaseCode));
+        }
+        boolean auto = (phaseCode & GameplayEdgeEvent.PHASE_AUTO_BIT) != 0;
+        if (auto && schema < ServerGameplayEdgeEventMessage.DISCHARGE_AUTO_MIN_SCHEMA) {
+            throw new IOException("gameplay edge event AUTO phase bit in a schema " + schema
+                    + " frame (AUTO requires schema >= "
+                    + ServerGameplayEdgeEventMessage.DISCHARGE_AUTO_MIN_SCHEMA + ")");
+        }
         GameplayEdgeEventPhase phase;
         try {
-            phase = GameplayEdgeEventPhase.fromWireCode(phaseCode);
+            phase = GameplayEdgeEventPhase.fromWireCode(phaseCode & GameplayEdgeEvent.PHASE_CODE_MASK);
         } catch (IllegalArgumentException badPhase) {
             throw new IOException("gameplay edge event phase code invalid: " + phaseCode, badPhase);
         }
         try {
             return new GameplayEdgeEvent(
                     simTick, entityId, kind, phase, mountIndex, aimFacingDeg, flightBearingDeg,
-                    birthSpeed, muzzleX, muzzleY, targetWireId);
+                    birthSpeed, muzzleX, muzzleY, targetWireId, auto);
         } catch (IllegalArgumentException badEvent) {
             throw new IOException("gameplay edge event fields invalid: " + badEvent.getMessage(), badEvent);
         }

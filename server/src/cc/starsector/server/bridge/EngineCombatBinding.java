@@ -41,6 +41,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
+import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -776,6 +777,11 @@ public final class EngineCombatBinding {
         rosterHullBaseline.clear();
         rosterArmorBaseline.clear();
         rosterReseedLogTick.clear();
+        rosterIdByBody.clear(); // the outgoing round's bodies: a next-round id re-use first-seeds, never closes
+        // The id-keyed body maps go with them (no despawn call closes an old body)
+        rosterBodyById.clear();
+        rosterGoneYoung.clear();
+        rosterGoneOld.clear();
         pilotCommands.clearFlyInWatch(); // the fly-in drive watch's bodies die with the round; its counters stay
     }
 
@@ -1502,6 +1508,36 @@ public final class EngineCombatBinding {
      *  from the seat wire ids above (under compaction a seat wire id and a repo ordinal can collide). */
     private final Map<Long, Float> rosterHullBaseline = new HashMap<>();
     private final Map<Long, Long> rosterReseedLogTick = new HashMap<>();
+    /** The wire entity id of every roster body seen ALIVE, identity-keyed, so the
+     *  first pass that reads the body dead names it with no id resolve ({@link #logRosterExit}), unless its
+     *  DESTROYED despawn closed it first ({@link #logRosterDespawnKill}). A closed body keeps
+     *  a null value (still present): each later pass reads it in one lookup and prints nothing. Swept with the sig
+     *  maps ({@link #sweepSigMaps}) and cleared with the roster baselines at the round wrap, so a body that left the
+     *  roster list is released within two sweep periods. */
+    private final SweptIdentityMap<Long> rosterIdByBody = new SweptIdentityMap<>();
+    /** The body each roster entity id names at the latest pass that read it ALIVE,
+     *  stamped with that pass, so the despawn call can name a body from the wire id alone
+     *  ({@link #logRosterDespawnKill}). After a full pass it holds exactly the bodies that pass read alive: a body a
+     *  dead pass closes leaves at its close, and one the pass no longer finds moves to {@link #rosterGoneYoung} in
+     *  that same pass ({@link #noteGoneRosterBodies}). Cleared at the round wrap. */
+    private final Map<Long, RosterBody> rosterBodyById = new HashMap<>();
+    /** Bodies a pass found missing while the pass before read them alive, each with the ledger's {@code src=} answer
+     *  read while that pass's window was still open (the window closes before the despawn call runs). Two
+     *  generations aged by {@link #sweepSigMaps} and cleared at the round wrap, so a body no DESTROYED despawn claims
+     *  (a retreat, a landed fighter) is released within two sweep periods. */
+    private Map<Long, RosterBody> rosterGoneYoung = new HashMap<>();
+    private Map<Long, RosterBody> rosterGoneOld = new HashMap<>();
+    /** Counts the passes that reached the roster walk; a {@link RosterBody#pass} equal to it = read alive by it. */
+    private long rosterPassNo;
+    private boolean rosterCloseFailLogged;
+
+    /** One roster body as the despawn call needs it: the engine object, the pass that last read it alive, and the
+     *  ledger answer kept when a pass found it gone ({@code null} = no report named it in that window). */
+    private static final class RosterBody {
+        Object body;
+        long pass;
+        String src;
+    }
     /** Per-INSTANCE last compact stat-sig (first sight / CHANGED prints the verbose line);
      *  identity-keyed so a respawn (new engine object) re-prints; cleared past 2048 (wave churn).
      *  SWEPT: a plain identity map held every removed body's Ship until that clear, which a
@@ -1622,6 +1658,8 @@ public final class EngineCombatBinding {
         } catch (RuntimeException e) {
             return; // fail-soft: the repository read itself failed this tick
         }
+        rosterPassNo++;
+        int seenAlive = 0;
         for (Object ship : roster) {
             if (ship == null || seatShips.contains(ship)) {
                 continue;
@@ -1629,7 +1667,18 @@ public final class EngineCombatBinding {
             try {
                 Object aliveValue = shipIsAlive.invoke(ship);
                 if (!(aliveValue instanceof Boolean) || !((Boolean) aliveValue)) {
-                    continue; // !alive ships are dropped from the AWSS too — keep keying identical
+                    // !alive ships are dropped from the AWSS too — keep keying identical.
+                    // a body seen alive gets its ONE closing row on the first dead pass (see
+                    // logRosterExit); every later pass costs this one lookup alone.
+                    if (Boolean.FALSE.equals(aliveValue)) {
+                        Long seenId = rosterIdByBody.get(ship);
+                        if (seenId != null) {
+                            rosterIdByBody.put(ship, null); // closed before the reads: a throw never re-fires it
+                            dropAliveRosterBody(seenId, ship);
+                            logRosterExit(ship, seenId, simTick, hullSources, stableIdRegistry, null);
+                        }
+                    }
+                    continue;
                 }
                 Object idValue = shipGetId.invoke(ship);
                 if (!(idValue instanceof String)) {
@@ -1643,6 +1692,8 @@ public final class EngineCombatBinding {
                 if (entityId == null) {
                     continue; // not yet interned by the published snapshot: skip rather than assign
                 }
+                rosterIdByBody.put(ship, entityId);
+                seenAlive += stampRosterBody(entityId, ship);
                 observeHull(ship, entityId, "dmg-taken", rosterHullBaseline, rosterArmorBaseline,
                         rosterReseedLogTick, simTick, hullSources, stableIdRegistry);
                 observeDealtSig(ship, entityId, "dmg-taken", simTick);
@@ -1650,14 +1701,182 @@ public final class EngineCombatBinding {
                 // fail-soft per ship
             }
         }
+        // A body the pass before read alive is missing from this one (a removal
+        // tick): keep its ledger answer now, while this pass's window is still open.
+        if (rosterBodyById.size() > seenAlive) {
+            noteGoneRosterBodies(simTick, hullSources, stableIdRegistry);
+        }
     }
 
     /**
-     * The sweep clock of {@link #lastSigByShip} / {@link #lastDsigByShip}. It runs at
+     * The ONE closing row of a roster body seen alive, on the first pass that
+     * reads it dead, or at its DESTROYED despawn when no pass read it dead first ({@link #logRosterDespawnKill}).
+     * The engine calls a ship alive only while its hull is above 0 and it is no hulk, so the pass
+     * that follows the killing blow already reads the body dead and the drop rows never saw that hp: without this
+     * row every kill's last blow was missing from the server's taken sum.
+     *
+     * <p>Hull at or below 0 = {@code type=kill}: the field names and order of a {@code type=hulldelta} row, dealt =
+     * the last alive baseline minus the hull read (the hp the final blows of the window removed), {@code src=} the
+     * ledger's answer exactly as the drop rows print it ({@code capturedSrc} when a pass kept that answer for a body
+     * it found gone, the window it was read in being closed by now), {@code src=-} when no ledger rides the pass.
+     * The stat sig is omitted (a dead body's sig is no victim state) and so is a flux field whose read throws
+     * (never faked).
+     * <p>Hull left (a retreat, a landed fighter, any removal that is no kill) or a failed hull read prints
+     * {@code dmg-delist tick= ship= lastHull= hull=} instead ({@code hull=?} on the failed read), so no taken total
+     * counts it. Either way the entity's baselines drop here: a later body under the same id first-seeds, and
+     * this body never prints again. Cost: once per body; no id resolve.
+     */
+    private void logRosterExit(Object ship, long id, long simTick, HullSourceLedger hullSources,
+            ShipNetworkIdRegistry stableIdRegistry, String capturedSrc) {
+        Float prev = rosterHullBaseline.remove(id);
+        Float prevArmor = rosterArmorBaseline.remove(id);
+        rosterReseedLogTick.remove(id);
+        if (prev == null) {
+            return; // never seeded (its first observation threw): no hp to name
+        }
+        float hull;
+        try {
+            hull = numberAsFloat(shipGetHitpoints.invoke(ship), "getHitpoints");
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            // the failure is logged once, as this body's closing row
+            System.out.println("dmg-delist tick=" + simTick + " ship=" + id + " lastHull=" + prev + " hull=?");
+            return;
+        }
+        if (hull > 0f) {
+            System.out.println("dmg-delist tick=" + simTick + " ship=" + id + " lastHull=" + prev
+                    + " hull=" + hull);
+            return;
+        }
+        String flux;
+        try {
+            flux = hullFluxFields(ship);
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            flux = ""; // the row prints without the flux fields: their absence is the record
+        }
+        String src = capturedSrc != null ? capturedSrc : srcFields(ship, hullSources, stableIdRegistry);
+        System.out.println("dmg-taken tick=" + simTick + " ship=" + id
+                + " type=kill dealt=" + (prev - hull) + " hull=" + hull
+                + flux
+                + (prevArmor != null ? " armorPre=" + Math.round(prevArmor) : "")
+                + armorPoolFields(ship)
+                + (src.isEmpty() ? " src=-" : src));
+    }
+
+    /**
+     * The despawn call of the roster kill row. The serve loop calls it once for each
+     * DESTROYED despawn it publishes, after that tick's hull pass. A body the engine drops from its list in the same
+     * advance that kills it never meets a pass that reads it dead, so without this call its {@link #logRosterExit}
+     * row never printed and the killing blow was missing from the server's taken record. The row printed here is
+     * that same row (dealt = the last alive baseline minus the hull read), its {@code src=} the ledger answer the
+     * pass kept when it found the body gone ({@link #noteGoneRosterBodies}).
+     * <p>Exactly one closing row a body, whichever call comes first: both close the same {@link #rosterIdByBody}
+     * entry before any read and drop the same baselines. Prints nothing for a body no pass found gone under this id
+     * (still read alive, already closed by a dead pass, a seat hull, never read alive) or one never seeded (no
+     * baseline). A body whose hull reads above 0 prints the {@code dmg-delist} row, never a kill.
+     * <p>Cost: map lookups, once a removal. Any throw is caught and logged once; it never reaches the serve loop.
+     *
+     * @param entityId the despawn's wire entity id, the registry id space the roster rows print ({@code > 0})
+     * @param simTick the serve tick the despawn is published on ({@code >= 0}), printed as the row's {@code tick=}
+     */
+    public void logRosterDespawnKill(long entityId, long simTick, HullSourceLedger hullSources,
+            ShipNetworkIdRegistry stableIdRegistry) {
+        try {
+            Long id = entityId;
+            RosterBody gone = rosterGoneYoung.remove(id);
+            if (gone == null) {
+                gone = rosterGoneOld.remove(id);
+            }
+            if (gone == null || shipGetHitpoints == null) {
+                return;
+            }
+            Long seenId = rosterIdByBody.get(gone.body);
+            if (seenId == null || seenId.longValue() != entityId) {
+                return; // a dead pass closed it first, or this body was never read alive under this id
+            }
+            rosterIdByBody.put(gone.body, null); // closed before the reads: a later dead pass prints nothing
+            logRosterExit(gone.body, entityId, simTick, hullSources, stableIdRegistry, gone.src);
+        } catch (RuntimeException e) {
+            logRosterCloseFailOnce(simTick, "despawn", e);
+        }
+    }
+
+    /**
+     * Moves every body the current pass did not read alive (the roster list lost it,
+     * or its reads failed) from {@link #rosterBodyById} to the young gone generation, with the ledger's answer for it
+     * read NOW: this pass's window is still open here and closes when the pass returns, before the serve loop's
+     * despawn call. Only a body some report named in this window costs a describe; for any other body the answer is
+     * the ledger's live or blind state alone, which the despawn call reads the same after the window closes.
+     * Runs only on a pass whose alive count fell short of the map (a removal tick): one walk of the bodies seen
+     * alive, no reflective read. A throw is caught and logged once.
+     */
+    private void noteGoneRosterBodies(long simTick, HullSourceLedger hullSources,
+            ShipNetworkIdRegistry stableIdRegistry) {
+        try {
+            for (Iterator<Map.Entry<Long, RosterBody>> it = rosterBodyById.entrySet().iterator(); it.hasNext();) {
+                Map.Entry<Long, RosterBody> entry = it.next();
+                RosterBody gone = entry.getValue();
+                if (gone.pass == rosterPassNo) {
+                    continue;
+                }
+                it.remove();
+                gone.src = hullSources != null && hullSources.reported(gone.body)
+                        ? srcFields(gone.body, hullSources, stableIdRegistry) : null;
+                rosterGoneOld.remove(entry.getKey());
+                rosterGoneYoung.put(entry.getKey(), gone);
+            }
+        } catch (RuntimeException e) {
+            logRosterCloseFailOnce(simTick, "gone", e);
+        }
+    }
+
+    /**
+     * Stamps {@code ship} as read alive under {@code id} by the current pass. One
+     * map lookup a body a pass; allocates on the id's first sight only, which also drops any gone entry the id still
+     * holds (a body read alive again is no longer gone, so a later despawn leaves it to its dead pass).
+     *
+     * @return 1 on this pass's first stamp of the id (the pass's alive count), 0 on a repeat
+     */
+    private int stampRosterBody(Long id, Object ship) {
+        RosterBody seen = rosterBodyById.get(id);
+        if (seen == null) {
+            seen = new RosterBody();
+            rosterBodyById.put(id, seen);
+            rosterGoneYoung.remove(id);
+            rosterGoneOld.remove(id);
+        }
+        seen.body = ship;
+        if (seen.pass == rosterPassNo) {
+            return 0;
+        }
+        seen.pass = rosterPassNo;
+        return 1;
+    }
+
+    /** A dead pass's close forgets the alive entry, if it still names this body. */
+    private void dropAliveRosterBody(long id, Object ship) {
+        RosterBody seen = rosterBodyById.get(id);
+        if (seen != null && seen.body == ship) {
+            rosterBodyById.remove(id);
+        }
+    }
+
+    /** The closing calls' one failure line: the first throw only, bounded tokens. */
+    private void logRosterCloseFailOnce(long simTick, String where, RuntimeException e) {
+        if (!rosterCloseFailLogged) {
+            rosterCloseFailLogged = true;
+            System.out.println("roster-close-fail tick=" + simTick + " at=" + where
+                    + " ex=" + e.getClass().getSimpleName());
+        }
+    }
+
+    /**
+     * The sweep clock of {@link #lastSigByShip} / {@link #lastDsigByShip} and of
+     * {@link #rosterIdByBody} (whose dead bodies are touched by their one lookup a pass), and the age clock of the
+     * gone-body generations ({@link #rosterGoneYoung}, {@link #rosterGoneOld}). It runs at
      * the HEAD of a hull-drop pass and that same pass then touches every body it observes, so an entry dies only
      * when two sweeps pass with its body unobserved in between — a body still in play is never dropped, whatever
      * gap the passes had. A tick that runs backwards (a round wrap restarts the count) sweeps too. Cost on the
-     * sim thread: one compare a pass, and two table swaps every {@link #SIG_SWEEP_TICKS}.
+     * sim thread: one compare a pass, and four table swaps every {@link #SIG_SWEEP_TICKS}.
      */
     private void sweepSigMaps(long simTick) {
         if (simTick >= sigSweptTick && simTick - sigSweptTick < SIG_SWEEP_TICKS) {
@@ -1666,6 +1885,11 @@ public final class EngineCombatBinding {
         sigSweptTick = simTick;
         lastSigByShip.sweep();
         lastDsigByShip.sweep();
+        rosterIdByBody.sweep();
+        Map<Long, RosterBody> droppedGone = rosterGoneOld;
+        rosterGoneOld = rosterGoneYoung;
+        droppedGone.clear();
+        rosterGoneYoung = droppedGone;
     }
 
     /** ONE ship's hull observation — the shared law behind both prefixes (see {@link #logHullDrops}).
@@ -4827,6 +5051,15 @@ public final class EngineCombatBinding {
         return pilotCommands.weaponGroupOrdinalForMount(shipId, mountIndex);
     }
 
+    /**
+     * The owning-group ordinal (-1 unresolvable) with bit 30 set when that group is autofiring now.
+     *
+     * @see PilotCommandApplier#weaponGroupOrdinalAndAutofireForMount
+     */
+    public int weaponGroupOrdinalAndAutofireForMount(long shipId, int mountIndex) {
+        return pilotCommands.weaponGroupOrdinalAndAutofireForMount(shipId, mountIndex);
+    }
+
     /** @see PilotCommandApplier#fireClassResolverForShip */
     public PilotApplyState.FireClassResolver fireClassResolverForShip(final long shipId,
             final double rateMax,
@@ -4842,6 +5075,20 @@ public final class EngineCombatBinding {
     /** @see PilotCommandApplier#mountFireDriverForShip */
     public PilotApplyState.MountFireDriver mountFireDriverForShip(final long shipId) {
         return pilotCommands.mountFireDriverForShip(shipId);
+    }
+
+    /**
+     * The charge-cadence ledger's once-a-step tick (the serve's step calls it before its apply loop;
+     * sim thread only).
+     * @see PilotCommandApplier#chargeLedgerTick
+     */
+    public void chargeLedgerTick(long simTick, float stepAmount) {
+        pilotCommands.chargeLedgerTick(simTick, stepAmount);
+    }
+
+    /** The charge-cadence ledger's cumulative round-line tokens (they start with a space): {@link PilotCommandApplier#chargeLedgerTokens}. */
+    public String chargeLedgerTokens() {
+        return pilotCommands.chargeLedgerTokens();
     }
 
     /** @see PilotCommandApplier#fireLockProbeForShip */
@@ -5492,14 +5739,97 @@ public final class EngineCombatBinding {
             shipSetShipAI.invoke(ship, new Object[] {null});
             Object captain = ship.getClass().getMethod("getCaptain").invoke(ship);
             setEffectivePersonality(ship, captain, restorePersonalityId);
-            int autofireOff = disarmBuildTimeAutofire(wireId);
-            boolean shim = installFastTimeReinjectShim(ship);
-            return new GraceDetachResult(autofireOff, shim);
+            HullTakeResult take = onSeatHullTaken(wireId, ship, false);
+            return new GraceDetachResult(take.autofireOff(), take.shimInstalled());
         } catch (EngineBindingException e) {
             throw e;
         } catch (ReflectiveOperationException | RuntimeException e) {
             throw new EngineBindingException(
                     "grace detach failed wire_id=" + wireId, e);
+        }
+    }
+
+    /**
+     * The ONE home for "a seat takes a hull". The mid-round
+     * fly-in, the round-open redeploy, a module mount, a command transfer onto a hull and a grace
+     * detach all call it, so whatever every take must put on the hull lives in one body instead of
+     * five call sites. It installs the fast-time reinject shim, then disarms the build-time autofire;
+     * the order is free, because the shim install only swaps the hull's AI slot (an engine field
+     * write that touches no weapon group) and the disarm only
+     * toggles weapon groups off. Each callee keeps its own failure posture: an unbound seam or an
+     * unresolved hull reads {@code shimInstalled=false} / {@code autofireOff=-1}. A take is rare, so
+     * nothing here rides the tick.
+     *
+     * <p>Last, the round's autofire follow home records the
+     * seat on the hull (and wraps its autofire plugins while the follow mode is ON). The grace
+     * detach is not a take for the follow: it only removes the wrappers from a hull no seat's record
+     * holds, never installs ({@link AutofireFollowInstall#onHullDetached}).
+     *
+     * @param wireId the seat's hull wire id (positive for a hull holder; an id no live hull answers is
+     *        the callees' no-op)
+     */
+    public HullTakeResult onSeatHullTaken(long wireId) {
+        return onSeatHullTaken(wireId, shipForWireIdOrNull(wireId), true);
+    }
+
+    /**
+     * The take's body on a hull already resolved from {@code wireId} (the grace detach holds one);
+     * {@code seatTakes} = a seat takes the hull (false = the grace detach: the follow only removes).
+     */
+    private HullTakeResult onSeatHullTaken(long wireId, Object ship, boolean seatTakes) {
+        boolean shimInstalled = installFastTimeReinjectShim(ship);
+        int autofireOff = disarmBuildTimeAutofire(wireId);
+        AutofireFollowInstall follow = autofireFollow;
+        if (follow != null && ship != null) {
+            if (seatTakes) {
+                follow.take(wireId, ship);
+            } else {
+                follow.onHullDetached(ship);
+            }
+        }
+        return new HullTakeResult(autofireOff, shimInstalled);
+    }
+
+    /**
+     * What {@link #onSeatHullTaken} did: weapon groups the disarm toggled off (0 = none were
+     * autofiring, -1 = seams unbound / hull unresolved) and whether the reinject shim is on the hull.
+     */
+    public record HullTakeResult(int autofireOff, boolean shimInstalled) {}
+
+    /**
+     * The round's autofire follow home (null = none minted: no
+     * install, no leave, no reconcile). Set once a round on the sim thread, before the round-open takes.
+     */
+    private AutofireFollowInstall autofireFollow;
+
+    /** The round's autofire follow home (one a round: the last round's hulls are dead, none is unwrapped). */
+    public void setAutofireFollowInstall(AutofireFollowInstall home) {
+        this.autofireFollow = home;
+    }
+
+    /**
+     * The ONE home for "a seat leaves its hull" (a despawn, a
+     * module dismount, a true vacate, a transfer's begin onto its pod). The follow uninstalls from the
+     * hull RECORDED at the seat's take: at most of those sites the seat's wire id no longer answers
+     * the hull it left. Sim thread; a no-op with no home or no recorded hull.
+     *
+     * @param seatWireId the seat's fixed wire id ({@code > 0} for a hull holder)
+     */
+    public void onSeatHullLeft(long seatWireId) {
+        AutofireFollowInstall follow = autofireFollow;
+        if (follow != null) {
+            follow.leave(seatWireId);
+        }
+    }
+
+    /**
+     * The once-a-tick follow mode reconcile (sim thread, pre-advance, live and re-sim): {@code followOn}
+     * = this tick's knob read. Allocation-free while every held hull already matches the mode.
+     */
+    public void reconcileAutofireFollow(boolean followOn) {
+        AutofireFollowInstall follow = autofireFollow;
+        if (follow != null) {
+            follow.reconcile(followOn);
         }
     }
 

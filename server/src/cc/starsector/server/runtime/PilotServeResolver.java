@@ -75,6 +75,7 @@ final class PilotServeResolver {
     boolean sampleBoost;
     boolean sampleSystem;
     FoeAutofireGateSampler afGateSampler;
+    SeatAutofireDecisionWitness afDecideWitness;
     String peerGrade;
     int parityWalkEvery;
     boolean overrunLog;
@@ -484,6 +485,13 @@ final class PilotServeResolver {
                 "cc.measure.afGateSample", "CC_MEASURE_AF_GATE_SAMPLE", "measure.afGateSample",
                 false);
         afGateSampler = sampleAfGate ? new FoeAutofireGateSampler() : null;
+        // The server's autofire DECISION witness (default OFF = a null field, one null test a
+        // tick): per seat-ship autofire mount, what the engine's plugin decided, on a change,
+        // plus a paired turret sample; read-only + fail-soft (class javadoc).
+        //
+        boolean afDecide = ServerConfig.resolveBoolean(
+                "cc.measure.afDecide", "CC_MEASURE_AF_DECIDE", "measure.afDecide", false);
+        afDecideWitness = afDecide ? new SeatAutofireDecisionWitness() : null;
         // population-intake stamp: DECLARED, never verified — a ghost and a
         // human seat are wire-identical by design (the merger-equivalence gate is that proof), so
         // "proven at N" runs must SAY what drove their seats. Vocabulary: ghost |

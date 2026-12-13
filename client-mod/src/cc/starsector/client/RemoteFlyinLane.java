@@ -267,7 +267,10 @@ final class RemoteFlyinLane {
             driveEdgeOffs++;
         }
         PilotWatchLog.info("predict replica drive edge: entity " + re.entityId + " the server's drive ended,"
-                + (localOn ? " local travel drive OFF" : " local travel drive already off") + " tick=" + simTick);
+                + (localOn ? " local travel drive OFF" : " local travel drive already off") + " tick=" + simTick
+                // The copy's own clock at the edge (engine seconds since this body deployed): beside the mint row
+                // it sizes how long the copy's drive ran against the server's.
+                + " ftd=" + re.ship.getFullTimeDeployed());
     }
 
     long driveEdgeOffs() {

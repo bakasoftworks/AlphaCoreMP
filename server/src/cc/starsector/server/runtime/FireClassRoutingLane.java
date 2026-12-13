@@ -318,4 +318,31 @@ public final class FireClassRoutingLane {
         return " decl_pad_armed=" + armed + " decl_pad_bridged=" + bridged
                 + " decl_pad_lapsed=" + lapsed + " decl_pad_refused_served=" + refusedServed;
     }
+
+    /**
+     * The charge gate's three round-line meters summed across the per-ship apply states, as one token
+     * run in the line's order: {@link PilotApplyState#declChargeWaitTicks} as {@code charge_wait_ticks},
+     * {@link PilotApplyState#chargeStarvedExpiries} as {@code charge_starved} and
+     * {@link PilotApplyState#laneDemotedPurged} as {@code demote_purged} (counts {@code >= 0}, summed
+     * as longs so many seats never wrap).
+     */
+    String chargeGateTokens() {
+        long waitTicks = 0L;
+        long starved = 0L;
+        long purged = 0L;
+        for (PilotApplyState state : applyStateByShipId.values()) {
+            waitTicks += state.declChargeWaitTicks();
+            starved += state.chargeStarvedExpiries();
+            purged += state.laneDemotedPurged();
+        }
+        return " charge_wait_ticks=" + waitTicks + " charge_starved=" + starved + " demote_purged=" + purged;
+    }
+
+    /**
+     * The binding's charge-cadence ledger run (it starts with a space; cumulative over the binding's life,
+     * one per server JVM, never per round): the round line's builder reaches the step's binding only here.
+     */
+    String chargeLedgerTokens() {
+        return binding.chargeLedgerTokens();
+    }
 }

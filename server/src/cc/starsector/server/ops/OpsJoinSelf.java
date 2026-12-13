@@ -453,7 +453,7 @@ final class OpsJoinSelf {
     static final String ROW_SHOWN_SECOND = "Second game folder";
     static final String ROW_SHOWN_PLAYER = "Player game folder";
     /** The largest launcher-check entry {@link Live#gameBuildOf} hashes; larger = unread. The pinned builds' entries
-     *  are 9289 bytes (Windows) and 10353 bytes (Linux), so the cap only bounds the read.
+     *  are 9310 bytes (Windows) and 9346 bytes (Linux), so the cap only bounds the read.
      * */
     static final int LAUNCHER_CHECK_ENTRY_MAX_BYTES = 64 * 1024;
     static final String SECOND_PREFIX = "Second game folder: ";

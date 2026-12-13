@@ -10,8 +10,7 @@ import com.fs.starfarer.campaign.fleet.FleetMember;
 import com.fs.starfarer.combat.CombatEngine;
 import com.fs.starfarer.combat.CombatFleetManager;
 import com.fs.starfarer.combat.CombatState;
-// RC8 name, 276 chars; = com.fs.starfarer.ui.d at RC7 (client-worklist.tsv)
-import com.fs.starfarer.ui.oO0oOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOO;
+import com.fs.starfarer.ui.d;
 import com.fs.starfarer.ui.interfacenew;
 
 import java.util.ArrayList;
@@ -122,6 +121,9 @@ final class FighterWingHudLane implements OwnCarrierDrones.Roster {
     private int registrations, reuses, wingsRegistered, enrolled, evicted, overrides, labelMisses, labelFinds;
     private int lastLoggedPct = Integer.MIN_VALUE;
 
+    /** The lift-off meter's stamp read at a bind: {held tick at arrival, first sight} (render thread). */
+    private final long[] liftoffStamp = new long[2];
+
     FighterWingHudLane(PredictReconcileCombatPlugin plugin) {
         this.plugin = plugin;
         this.fighterFx = new CarrierBornFighterFx(plugin);
@@ -147,15 +149,49 @@ final class FighterWingHudLane implements OwnCarrierDrones.Roster {
         }
     }
 
-    /** Bind-site relay (PRCP, right after {@code re.ship = ship}): a fighter replica whose RAPP row
+    /** Bind-site relay ({@link RemoteSpawnLane}, right after {@code re.ship = ship}): a fighter replica whose RAPP row
      *  names the PILOTED carrier+bay joins that bay's replica wing; any other carrier's fighter is
-     *  not ours (if we later pilot that carrier, {@link #registerCarrier}'s rescan enrols it). */
-    void onRemoteBound(PredictReconcileCombatPlugin.RemoteEntity re) {
+     *  not ours (if we later pilot that carrier, {@link #registerCarrier}'s rescan enrols it).
+     *  {@code bindTick} = the bind snapshot's sim tick, read by the lift-off meter ahead of every gate here. */
+    void onRemoteBound(PredictReconcileCombatPlugin.RemoteEntity re, long bindTick) {
+        meterLiftoff(re, bindTick);
         fighterFx.onRemoteBound(re); // carrier-sourced writers, ANY carrier, before our gates
         if (!APPLY || deadLatch || bayUnlocked || re.appendCarrierWireId == 0L || re.appendBayIndex == BAY_NONE) {
             return;
         }
         tryEnroll(re);
+    }
+
+    /**
+     * The lift-off meter's bind hook ({@link FighterLiftoffClassLaw}). A
+     * bay-born fighter COPY (an appended row naming a carrier and a bay, on a fighter hull, never a drone or
+     * pod replica) is counted once, at its mint, from its arrival stamp ({@link RosterAppendLane#liftoffStamps}),
+     * the catch-up predicate ({@link RosterAppendLane#liftoffCatchupBind}) and its pose wait
+     * ({@code awaitFrames}). No engine write. Fail-soft: a throw is counted, logged once, and the bind goes on.
+     */
+    private void meterLiftoff(PredictReconcileCombatPlugin.RemoteEntity re, long bindTick) {
+        if (FighterLiftoffClassLaw.MODE == FighterLiftoffClassLaw.MODE_OFF) {
+            return;
+        }
+        try {
+            ShipAPI ship = re.ship;
+            if (ship == null || !re.appended || re.appendCarrierWireId == 0L || re.appendBayIndex == BAY_NONE
+                    || !ship.isFighter() || DroneGateLane.isDroneReplica(ship)) {
+                return;
+            }
+            FighterLiftoffClassLaw law = FighterLiftoffClassLaw.live(plugin);
+            boolean stamped = plugin.rapp.liftoffStamps.take(re.entityId, liftoffStamp);
+            if (law.onBayBind(re.entityId, re.appendCarrierWireId, re.appendBayIndex, bindTick, stamped,
+                    stamped ? liftoffStamp[0] : FighterLiftoffClassLaw.NO_TICK,
+                    stamped ? liftoffStamp[1] : FighterLiftoffClassLaw.NO_TICK,
+                    re.awaitFrames, plugin.rapp.liftoffCatchupBind(re.entityId), ServerTickRate.ticksPerSecond())) {
+                PilotWatchLog.info(law.bindRow());
+            }
+        } catch (Throwable t) {
+            if (FighterLiftoffClassLaw.live(plugin).noteFailure()) {
+                PilotWatchLog.error("predict liftoff-meter: bind meter FAILED (counted, logged once; the bind goes on)", t);
+            }
+        }
     }
 
     /**
@@ -465,7 +501,7 @@ final class FighterWingHudLane implements OwnCarrierDrones.Roster {
          *  persists for the combat and only
          *  {@code setShip}s the wing panel on a pilot change ({@code E/new/return.java}). */
         static boolean attached(LabelAPI label) {
-            return label instanceof oO0oOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOO && ((oO0oOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOO) label).getParent() != null;
+            return label instanceof d && ((d) label).getParent() != null;
         }
 
         /** The wing panel's rate label: ship-info panel → its child panels → a {@code d} whose text
@@ -485,10 +521,10 @@ final class FighterWingHudLane implements OwnCarrierDrones.Roster {
                     continue;
                 }
                 for (var leaf : ((interfacenew) child).getChildrenCopy()) {
-                    if (leaf instanceof oO0oOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOO) {
-                        String text = ((oO0oOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOO) leaf).getText();
+                    if (leaf instanceof d) {
+                        String text = ((d) leaf).getText();
                         if (text != null && text.startsWith(RATE_PREFIX)) {
-                            return (oO0oOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOO) leaf;
+                            return (d) leaf;
                         }
                     }
                 }

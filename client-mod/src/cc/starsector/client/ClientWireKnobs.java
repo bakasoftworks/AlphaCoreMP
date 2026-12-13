@@ -194,6 +194,68 @@ public final class ClientWireKnobs {
         departedRelease = on;
     }
 
+    /** The autofire-follow switch ({@code false} = OFF, the default). Writers:
+     *  {@link #applyBlock} (knob 8, every PSTB), the admit reset {@link #resetDeliveredCadenceAtAdmit} (back OFF) and
+     *  the game-free setter. Absent = OFF: a server whose block carries no knob 8 gets the kit's designation bracket. */
+    private static volatile boolean autofireFollow;
+
+    /** The live autofire-follow switch: true = the kit records each own autofire gun's (target, fire) from the
+     *  autofire wrapper's own reads and publishes one block a capture pass, and the designation bracket stays off on
+     *  the seat's own ship; false = neither (the bracket runs, nothing is recorded). Read once a frame per wrapper
+     *  and once a capture pass by the publish. */
+    public static boolean autofireFollow() {
+        return autofireFollow;
+    }
+
+    /** {@link #applyBlock}'s knob-8 write and the selftests' game-free seam; {@link #resetDeliveredCadenceAtAdmit}
+     *  writes the field directly. */
+    static void setAutofireFollow(boolean on) {
+        autofireFollow = on;
+    }
+
+    // ---- the own-autofire stream switch --------------------------------
+
+    /** {@link WireKnob#OWN_AUTOFIRE_STREAM} value 0: {@code off}, the default — the kit keeps its own autofire. */
+    public static final int OWN_STREAM_OFF = 0;
+    /** {@link WireKnob#OWN_AUTOFIRE_STREAM} value 1: {@code on} — the server's stream, drawn natively. */
+    public static final int OWN_STREAM_ON = 1;
+    /** {@link WireKnob#OWN_AUTOFIRE_STREAM} value 2: {@code spawn} — the server's stream, never drawn natively. */
+    public static final int OWN_STREAM_SPAWN = 2;
+
+    /** The own-autofire stream switch, the choice index {@code 0..2} of
+     *  {@link WireKnob#OWN_AUTOFIRE_STREAM} ({@link #OWN_STREAM_OFF} the default). Writers: {@link #applyBlock}
+     *  (knob 9, every PSTB), the admit reset {@link #resetDeliveredCadenceAtAdmit} (back OFF) and the game-free
+     *  setter. Absent = OFF: a server whose block carries no knob 9 leaves the kit on its own autofire. The value
+     *  is bounded before it lands here: the reader refuses a value past the knob's choice table. Readers: the
+     *  combat plugin's per-frame gate ({@link #ownStreamOn()}) and the own-autofire stream's door, which latches
+     *  {@link #ownStreamValue()} once a frame at its peek ({@code OwnAutofireStreamLane}); the door acts on the
+     *  latched value, so a write lands at the next peek. */
+    private static volatile int ownStream = WireKnob.OWN_AUTOFIRE_STREAM.defaultChoice();
+
+    /** True when the server delivered {@code on} or {@code spawn}, whose wire contract makes a seat's own
+     *  autofire shots the server's stream instead of the kit's own guess. False = {@code off}. */
+    public static boolean ownStreamOn() {
+        return ownStream != OWN_STREAM_OFF;
+    }
+
+    /** True only for {@code on}, whose wire contract draws the server's stream through the kit's real gun when
+     *  it can fire it; {@code spawn} (the native shot shut, every round the server's copy) and {@code off} read
+     *  false. */
+    public static boolean ownStreamNative() {
+        return ownStream == OWN_STREAM_ON;
+    }
+
+    /** The live {@link WireKnob#OWN_AUTOFIRE_STREAM} choice index {@code 0..2} (log rows / the verifier). */
+    public static int ownStreamValue() {
+        return ownStream;
+    }
+
+    /** {@link #applyBlock}'s knob-9 write and the verifiers' game-free seam; {@link #resetDeliveredCadenceAtAdmit}
+     *  writes the field directly. */
+    static void setOwnStream(int value) {
+        ownStream = value;
+    }
+
     /**
      * BOTH delivered
      * cadences back to {@code 0} (unknown = raw) at every admission: the AIMP fan and the snapshot stride.
@@ -211,11 +273,23 @@ public final class ClientWireKnobs {
      * <p>The same call puts the departed-body release switch ({@link #departedBodyRelease}) back ON, its default:
      * an OFF the previous serve delivered must not govern a new serve before that serve's own first PSTB. A
      * match reset / round wrap / stale-feed resume keeps it too.
+     *
+     * <p>The same call puts the autofire-follow switch ({@link #autofireFollow()}) back OFF, its default: an ON the
+     * previous serve delivered must not govern a new serve before that serve's own first PSTB (a serve that sends no
+     * knob 8 would otherwise inherit the follow and lose the designation bracket). A match reset / round wrap /
+     * stale-feed resume keeps it too.
+     *
+     * <p>The same call puts the own-autofire stream switch ({@link #ownStreamValue()}) back OFF, its default: an
+     * {@code on} or {@code spawn} the previous serve delivered must not govern a new serve before that serve's own
+     * first PSTB (a serve that sends no knob 9 would otherwise inherit the stream and lose the kit's own autofire).
+     * A match reset / round wrap / stale-feed resume keeps it too.
      */
     public static void resetDeliveredCadenceAtAdmit() {
         aimFanTicks = 0;
         snapStrideTicks = 0;
         departedRelease = true;
+        autofireFollow = false;
+        ownStream = OWN_STREAM_OFF;
     }
 
     /**
@@ -263,6 +337,13 @@ public final class ClientWireKnobs {
                     break;
                 case DEPARTED_BODY_RELEASE: // off | on, the in-round release's switch
                     setDepartedBodyRelease(value != 0);
+                    break;
+                case AUTOFIRE_FOLLOW: // off | on, the kit's autofire-follow switch
+                    setAutofireFollow(value != 0);
+                    break;
+                // Off | on | spawn, the own-autofire stream switch (0..2)
+                case OWN_AUTOFIRE_STREAM:
+                    setOwnStream(value);
                     break;
                 default:
                     break;

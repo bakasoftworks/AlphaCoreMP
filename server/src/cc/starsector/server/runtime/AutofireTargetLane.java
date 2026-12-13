@@ -25,8 +25,13 @@ import java.util.Map;
  * designation lane. Client apply is leg 2; at v9 the client decodes + counts only.
  *
  * <p>Poll seam: NO engine push seam exists — the pick is a private field
- * on the engine's autofire plugin, repaced by {@code AutofireManagerV2}'s
- * {@code IntervalTracker(0.4,0.7)} with no callback — so this lane polls the PUBLIC API
+ * on the engine's autofire plugin, re-picked on the plugin's OWN private countdown, re-armed
+ * from {@code Math.random()} each time it elapses (0.5–1.0 s times a mount-size factor of
+ * 0.25 / 0.5 / 1 while the plugin sits in its aiming state, 0.05–0.10 s in any other state),
+ * with no callback; {@code AutofireManagerV2}
+ * only toggles a whole group's autofire on flux and never re-picks
+ *
+ * — so this lane polls the PUBLIC API
  * ({@code ShipAPI.getWeaponGroupsCopy()} / {@code WeaponGroupAPI.getAIPlugins()}
  * index-parallel with {@code getWeaponsCopy()} — the {@code FoeAutofireGateSampler}
  * idiom — then {@code AutofireAIPlugin.getTargetShip()}), all runtime reflection off
@@ -44,6 +49,15 @@ import java.util.Map;
  * bytes only on change. All reads fail-soft: a throw never reaches the serve loop, and
  * {@link #FAIL_DISARM_AT} consecutive-failure polls disarm the lane for the round
  * (the {@code FoeAutofireGateSampler} law).
+ *
+ * <p>Follow mode ({@code WireKnob.AUTOFIRE_FOLLOW} on, match-wide): {@link #observe} emits no row
+ * for any seat, before any poll, reflection arm or state touch. With the mode on, a seat's own
+ * server guns follow the rows its kit sends; a kit only counts OTHER seats' rows of this lane, and
+ * the one consumer of a seat's own rows, its designation bracket, is turned off by the kit while the
+ * mode is on, so nothing would read them. The per-mount diff state is kept: the first tick after
+ * the mode turns off diffs against the picks last sent, which are what the kit holds, and
+ * {@link #resetShip} keeps working while the mode is on. Off = unchanged.
+ *
  */
 final class AutofireTargetLane {
 
@@ -76,7 +90,8 @@ final class AutofireTargetLane {
 
     /**
      * Per-tick poll+diff; never throws. Returns this tick's {@code AUTOFIRE_TARGET}
-     * events (empty when no pick changed and no keepalive is due). Ships enumerate from
+     * events (empty when no pick changed and no keepalive is due, and always empty while the
+     * follow mode is on: see the class note). Ships enumerate from
      * {@code positionShipIdByEngineShip} filtered to {@code seatIdByWireId} keys; both
      * maps come from the serve loop's existing per-tick reads.
      */
@@ -85,6 +100,10 @@ final class AutofireTargetLane {
             Map<Long, Integer> seatIdByWireId,
             Map<Object, Long> positionShipIdByEngineShip,
             Map<Long, Long> entityIdByPositionShipId) {
+        // The follow mode is one knob read a tick, the FIRST test.
+        if (WireKnobState.get(WireKnob.AUTOFIRE_FOLLOW) == 1) {
+            return List.of();
+        }
         if (dead || seatIdByWireId.isEmpty() || positionShipIdByEngineShip == null
                 || positionShipIdByEngineShip.isEmpty() || entityIdByPositionShipId == null) {
             return List.of();

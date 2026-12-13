@@ -18,7 +18,7 @@ import org.json.JSONObject;
 
 import com.fs.starfarer.api.Global;
 import com.fs.starfarer.api.combat.ShipVariantAPI;
-import com.fs.starfarer.loading.OoOO;
+import com.fs.starfarer.loading.B;
 import com.fs.starfarer.loading.specs.HullVariantSpec;
 
 import cc.starsector.client.net.ClientVariantDefinition;
@@ -126,13 +126,13 @@ public final class BootVariantRegistry {
      * start on a non-null {@link #FAILURE}, so past application load those arms see runtime faults only.
      */
     static final class Registry {
-        private static final String OWNER = "com.fs.starfarer.loading.OoOO";
+        private static final String OWNER = "com.fs.starfarer.loading.B";
         private static Throwable firstFailure;
-        static final MethodHandle KEYSET = find("super", "()Ljava/util/List;",
+        static final MethodHandle KEYSET = find("o00000", "()Ljava/util/List;",
                 MethodType.methodType(List.class));
-        static final MethodHandle BY_ID = find("super", "(Ljava/lang/String;)Lcom/fs/starfarer/loading/specs/HullVariantSpec;",
+        static final MethodHandle BY_ID = find("o00000", "(Ljava/lang/String;)Lcom/fs/starfarer/loading/specs/HullVariantSpec;",
                 MethodType.methodType(HullVariantSpec.class, String.class));
-        static final MethodHandle PUT = find("super", "(Lcom/fs/starfarer/loading/specs/HullVariantSpec;Z)V",
+        static final MethodHandle PUT = find("o00000", "(Lcom/fs/starfarer/loading/specs/HullVariantSpec;Z)V",
                 MethodType.methodType(void.class, HullVariantSpec.class, boolean.class));
         static final MethodHandle REMOVE = find(((char) 0xD2) + "00000", "(Ljava/lang/String;)V",
                 MethodType.methodType(void.class, String.class));
@@ -144,7 +144,7 @@ public final class BootVariantRegistry {
 
         private static MethodHandle find(String name, String desc, MethodType type) {
             try {
-                return MethodHandles.lookup().findStatic(OoOO.class, EngineNames.member(OWNER, name, desc), type);
+                return MethodHandles.lookup().findStatic(B.class, EngineNames.member(OWNER, name, desc), type);
             } catch (Throwable t) {
                 if (firstFailure == null) {
                     firstFailure = t;
@@ -414,7 +414,7 @@ public final class BootVariantRegistry {
      *  definition on the render thread. */
     public static boolean isRegistered(String variantId) {
         try {
-            return OoOO.String(variantId);
+            return B.Ô00000(variantId);
         } catch (RuntimeException fault) {
             return false;
         }

@@ -83,6 +83,12 @@ package cc.starsector.server.runtime;
  * — which self-heals the whole divergence class (missed edges, one-side refusals,
  * ammo-skip forks) at the next quiescent tick. No knob: unconditional faithful carriage; legacy
  * producers ride the {@code -1} sentinel (the {@code autofireGroupsMask} ABSENT precedent).
+ *
+ * <p><b>{@code autofireBlock}.</b> The seat's autofire rows for this frame (one row a targeted
+ * autofire gun: mount, kind, fire bit, target id), {@link AutofireFollowBlock#NONE} when the frame carries none; never
+ * {@code null}. It is a COMPONENT so that every copy of a frame ({@link #withHeldControls}, a re-encode from the frame)
+ * keeps it: a block held beside the frame would be lost on the live path and absent from the record. A producer that
+ * builds no block constructs through the 16-argument shape and rides {@code NONE}.
  */
 public record PilotIntentFrame(
         long shipId,
@@ -100,13 +106,15 @@ public record PilotIntentFrame(
         int activeTubeOrdinal,
         long keyCodes,
         int mouseButtons,
-        int controlKeys) {
+        int controlKeys,
+        AutofireFollowBlock autofireBlock) {
 
     /**
-     * Widest valid {@link #heldControls} bit range (bits 0..20: the 7 movement bits 0..6 + the {@link #USE_SHIP_SYSTEM}
+     * Widest valid {@link #heldControls} bit range (bits 0..21: the 7 movement bits 0..6 + the {@link #USE_SHIP_SYSTEM}
      * bit 7 + the {@link #VENT_FLUX} bit 8 + the {@link #RETREATING} bit 9 + the {@link #SHIELD_ON} bit 10 + the
      * {@link #PHASE_CLOAK} bit 11 + the {@link #PULL_BACK_FIGHTERS} bit 12 + the eight mod-ability slots
-     * {@link #ABILITY_SLOTS_MASK} bits 13..20). Bit 21 and above are refused by the record constructor, so a decode
+     * {@link #ABILITY_SLOTS_MASK} bits 13..20 + the {@link #HOLD_FIRE} bit 21). Bit 22 and above are refused by the
+     * record constructor, so a decode
      * of a frame carrying one fails (the serve drops that session as corrupt, never a crash). The low
      * 7 bits carry one of two
      * lane-specific MOVEMENT meanings, BOTH of which fit in bits 0..6:
@@ -124,7 +132,7 @@ public record PilotIntentFrame(
      * Both lanes share this wire shape byte-for-byte; only the consuming code differs, so every off-engine
      * byte-identity proof still holds. The two never mix at runtime (different mission/gate/plugin).
      */
-    public static final int HELD_CONTROLS_MASK = 0x1FFFFF; // bits 0..20 (7 movement ordinals + ship-system + vent-flux + retreating + shield + phase-cloak + pull-back-fighters + 8 ability slots)
+    public static final int HELD_CONTROLS_MASK = 0x3FFFFF; // bits 0..21 (7 movement ordinals + ship-system + vent-flux + retreating + shield + phase-cloak + pull-back-fighters + 8 ability slots + hold fire)
 
     /**
      * The ship-system ACTIVATION bit (bit 7), carried on {@code heldControls} ABOVE the
@@ -303,6 +311,30 @@ public record PilotIntentFrame(
     public static final int ABILITY_SLOTS_MASK = 0xFF << ABILITY_SLOT_SHIFT; // 0x1FE000
 
     /**
+     * The HOLD-FIRE level bit (bit 21): set while the pilot's own ship holds its autofire (the client's hold-fire
+     * state, a LEVEL, never a keypress pulse). Carried on {@code heldControls} above {@link #ABILITY_SLOTS_MASK} by
+     * the bit-10/11/12 precedent: a new SET of valid {@code heldControls} values, not a new field - zero wire bytes,
+     * no PINT version bump.
+     *
+     * <p><b>Apply</b>: the serve writes it to the sender's OWN hull through the engine's own
+     * {@code ShipAPI.setHoldFire(boolean)} on a level CHANGE only (and once at the start of each hull tenure),
+     * withheld while the refield gate or the mask-staleness gate holds. The engine reads the flag only to gate the
+     * AUTOFIRE trigger, after the weapon AI's own {@code shouldFire()}, so
+     * hand fire is untouched.
+     *
+     * <p><b>Latch</b>: a LEVEL, outside the ingest edge OR-latch ({@code PilotIntentDatagramServer.EDGE_HELD_LATCH_MASK}
+     * names the bits it stretches; bit 21 is not one), so the latest frame wins, like bits 9..12.
+     *
+     * <p><b>Not the autofire mask field</b>: bit 31 there reads as a mask below -1, which the constructor refuses
+     * (the same session drop), and any bit up to 30 there lands as a mask change that releases the mask-staleness gate.
+     *
+     * <p><b>Handshake gate</b>: a serve whose {@link #HELD_CONTROLS_MASK} stops at bit 20 refuses this bit at decode
+     * and drops the session as corrupt ({@code pint_corrupt}), so the bit rides handshake version 24.
+     *
+     */
+    public static final int HOLD_FIRE = 1 << 21; // 0x200000
+
+    /**
      * The send-side fold of a mod's {@code customData["cc_client.abilityLocal"]} value into the
      * {@link #ABILITY_SLOTS_MASK} bits: an {@code Integer} contributes its low eight bits shifted to bit 13
      * (anything above bit 7 of the mod's mask is dropped, never smeared into bit 21 and up), and every other value
@@ -464,7 +496,7 @@ public record PilotIntentFrame(
         }
         if ((heldControls & ~HELD_CONTROLS_MASK) != 0) {
             throw new IllegalArgumentException(
-                    "heldControls has bits outside the valid range (0..20): " + heldControls);
+                    "heldControls has bits outside the valid range (0..21): " + heldControls);
         }
         if (selectedWeaponGroup < 0 && selectedWeaponGroup != SELECTED_GROUP_DESELECTED) {
             throw new IllegalArgumentException(
@@ -500,6 +532,35 @@ public record PilotIntentFrame(
         if (controlKeys < 0 || controlKeys > CONTROL_KEYS_MASK) {
             throw new IllegalArgumentException("controlKeys must be in 0..65535 (u16); got " + controlKeys);
         }
+        if (autofireBlock == null) {
+            throw new IllegalArgumentException("autofireBlock must not be null (AutofireFollowBlock.NONE = absent)");
+        }
+    }
+
+    /**
+     * The v7 16-component shape: every producer that builds no autofire block constructs here and
+     * rides {@link AutofireFollowBlock#NONE}, field-identical to the frame it built before the block existed.
+     */
+    public PilotIntentFrame(
+            long shipId,
+            int frameSeq,
+            float cursorFacingDeg,
+            int heldControls,
+            boolean fireHeld,
+            int selectedWeaponGroup,
+            float ownShipFacingDeg,
+            float aimWorldX,
+            float aimWorldY,
+            int autofireGroupsMask,
+            long targetWireId,
+            int fireEdgeSeq,
+            int activeTubeOrdinal,
+            long keyCodes,
+            int mouseButtons,
+            int controlKeys) {
+        this(shipId, frameSeq, cursorFacingDeg, heldControls, fireHeld, selectedWeaponGroup, ownShipFacingDeg,
+                aimWorldX, aimWorldY, autofireGroupsMask, targetWireId, fireEdgeSeq, activeTubeOrdinal,
+                keyCodes, mouseButtons, controlKeys, AutofireFollowBlock.NONE);
     }
 
     /**
@@ -594,7 +655,18 @@ public record PilotIntentFrame(
     public PilotIntentFrame withHeldControls(int newHeldControls) {
         return new PilotIntentFrame(shipId, frameSeq, cursorFacingDeg, newHeldControls, fireHeld,
                 selectedWeaponGroup, ownShipFacingDeg, aimWorldX, aimWorldY, autofireGroupsMask,
-                targetWireId, fireEdgeSeq, activeTubeOrdinal, keyCodes, mouseButtons, controlKeys);
+                targetWireId, fireEdgeSeq, activeTubeOrdinal, keyCodes, mouseButtons, controlKeys, autofireBlock);
+    }
+
+    /**
+     * This frame with {@code autofireBlock} replaced, every other component verbatim: a holder
+     * of a frame attaches or clears a block without restating the other sixteen components. {@code null} is refused
+     * by the canonical constructor ({@link AutofireFollowBlock#NONE} = absent).
+     */
+    public PilotIntentFrame withAutofireBlock(AutofireFollowBlock newAutofireBlock) {
+        return new PilotIntentFrame(shipId, frameSeq, cursorFacingDeg, heldControls, fireHeld,
+                selectedWeaponGroup, ownShipFacingDeg, aimWorldX, aimWorldY, autofireGroupsMask,
+                targetWireId, fireEdgeSeq, activeTubeOrdinal, keyCodes, mouseButtons, controlKeys, newAutofireBlock);
     }
 
     /** The faithful movement intent this frame carries (keys + aim) for the BasicEngineAI lane. */

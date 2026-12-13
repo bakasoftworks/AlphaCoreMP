@@ -41,8 +41,7 @@ final class TransferManagerAdapter {
     }
 
     /** The {@link MatchOverLane#ensureDestroyedRoster} cast chain — API engine -> API getFleetManager(int) -> engine downcast -> the transfer manager. */
-    // RC8 name, 280 chars; = com.fs.starfarer.combat.B at RC7 (client-worklist.tsv)
-    private com.fs.starfarer.combat.OoOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOO manager(int ownSide) {
+    private com.fs.starfarer.combat.B manager(int ownSide) {
         CombatEngineAPI engine = Global.getCombatEngine();
         if (engine == null) {
             return null;
@@ -57,19 +56,18 @@ final class TransferManagerAdapter {
             return STATE_UNKNOWN;
         }
         try {
-            com.fs.starfarer.combat.OoOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOO tm = manager(ownSide);
+            com.fs.starfarer.combat.B tm = manager(ownSide);
             if (tm == null) {
                 return STATE_UNKNOWN;
             }
-            // RC8 name, 282 chars; = com.fs.starfarer.combat.B.o at RC7 (client-worklist.tsv)
-            com.fs.starfarer.combat.OoOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOO.o s = tm.ÓÔO000(); // state get
-            if (s == com.fs.starfarer.combat.OoOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOO.o.Ó00000) {   // IDLE
+            com.fs.starfarer.combat.B.o s = tm.ÓÔO000(); // state get
+            if (s == com.fs.starfarer.combat.B.o.Ó00000) {   // IDLE
                 return STATE_IDLE;
             }
-            if (s == com.fs.starfarer.combat.OoOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOO.o.Ô00000) {        // IN_FLIGHT
+            if (s == com.fs.starfarer.combat.B.o.String) {        // IN_FLIGHT
                 return STATE_IN_FLIGHT;
             }
-            if (s == com.fs.starfarer.combat.OoOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOO.o.new_) {   // LANDING
+            if (s == com.fs.starfarer.combat.B.o.Ò00000) {   // LANDING
                 return STATE_LANDING;
             }
             return STATE_UNKNOWN;
@@ -85,8 +83,8 @@ final class TransferManagerAdapter {
             return null;
         }
         try {
-            com.fs.starfarer.combat.OoOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOO tm = manager(ownSide);
-            return tm != null ? (ShipAPI) tm.String_for() : null;
+            com.fs.starfarer.combat.B tm = manager(ownSide);
+            return tm != null ? (ShipAPI) tm.ÔÔO000() : null;
         } catch (Throwable t) {
             die("transferTarget", t);
             return null;
@@ -99,7 +97,7 @@ final class TransferManagerAdapter {
             return;
         }
         try {
-            com.fs.starfarer.combat.OoOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOO tm = manager(ownSide);
+            com.fs.starfarer.combat.B tm = manager(ownSide);
             if (tm != null) {
                 tm.OO0000(enabled);
             }
@@ -114,9 +112,9 @@ final class TransferManagerAdapter {
             return;
         }
         try {
-            com.fs.starfarer.combat.OoOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOO tm = manager(ownSide);
+            com.fs.starfarer.combat.B tm = manager(ownSide);
             if (tm != null) {
-                tm.super_(ship);
+                tm.o00000(ship);
             }
         } catch (Throwable t) {
             die("setLastShip", t);
@@ -139,15 +137,15 @@ final class TransferManagerAdapter {
             return false;
         }
         try {
-            com.fs.starfarer.combat.OoOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOO tm = manager(ownSide);
-            if (tm == null || tm.ÓÔO000() != com.fs.starfarer.combat.OoOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOO.o.Ô00000) { // IN_FLIGHT only
+            com.fs.starfarer.combat.B tm = manager(ownSide);
+            if (tm == null || tm.ÓÔO000() != com.fs.starfarer.combat.B.o.String) { // IN_FLIGHT only
                 return false;
             }
-            com.fs.starfarer.combat.entities.Ship from = tm.void_for(); // FROM get
+            com.fs.starfarer.combat.entities.Ship from = tm.ØÔO000(); // FROM get
             if (from == null) {
                 return false;
             }
-            tm.super_(from, from, null);
+            tm.o00000(from, from, null);
             return true;
         } catch (Throwable t) {
             die("retargetToSource", t);
@@ -170,15 +168,15 @@ final class TransferManagerAdapter {
             return false;
         }
         try {
-            com.fs.starfarer.combat.OoOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOO tm = manager(ownSide);
-            if (tm == null || tm.ÓÔO000() != com.fs.starfarer.combat.OoOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOO.o.Ô00000) { // IN_FLIGHT only
+            com.fs.starfarer.combat.B tm = manager(ownSide);
+            if (tm == null || tm.ÓÔO000() != com.fs.starfarer.combat.B.o.String) { // IN_FLIGHT only
                 return false;
             }
-            com.fs.starfarer.combat.entities.Ship from = tm.void_for(); // FROM get
+            com.fs.starfarer.combat.entities.Ship from = tm.ØÔO000(); // FROM get
             if (from == null) {
                 return false;
             }
-            tm.super_(from, (com.fs.starfarer.combat.entities.Ship) target, null);
+            tm.o00000(from, (com.fs.starfarer.combat.entities.Ship) target, null);
             return true;
         } catch (Throwable t) {
             die("retargetTo", t);
@@ -203,8 +201,8 @@ final class TransferManagerAdapter {
             return false;
         }
         try {
-            com.fs.starfarer.combat.OoOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOO tm = manager(ownSide);
-            if (tm == null || tm.ÓÔO000() != com.fs.starfarer.combat.OoOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOO.o.Ó00000) { // IDLE only
+            com.fs.starfarer.combat.B tm = manager(ownSide);
+            if (tm == null || tm.ÓÔO000() != com.fs.starfarer.combat.B.o.Ó00000) { // IDLE only
                 return false;
             }
             // The trigger's FIRST gate is
@@ -216,8 +214,8 @@ final class TransferManagerAdapter {
             // last-landed module, not the wreck). Clear it through the public last-ship setter
             // (the one-ship overload); its only other seams are the landing write
             // that re-arms it every flight, the getter, the gate + override.
-            tm.super_((ShipAPI) null);
-            tm.super_((com.fs.starfarer.combat.entities.Ship) from,
+            tm.o00000((ShipAPI) null);
+            tm.o00000((com.fs.starfarer.combat.entities.Ship) from,
                     (com.fs.starfarer.combat.entities.Ship) to, null);
             return true;
         } catch (Throwable t) {

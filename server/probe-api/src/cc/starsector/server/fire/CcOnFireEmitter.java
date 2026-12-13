@@ -87,6 +87,21 @@ public final class CcOnFireEmitter implements OnFireEffectPlugin {
      *  birth facing further off the mount ray is a degenerate segment read, not a draw. */
     private static final float FACING_SANITY_BAND_DEG = 60f;
 
+    /**
+     * How close the facing read back after an adopt write must sit to the declared bearing to
+     * count as that written bearing.
+     * WHY: the sanity band above guards a facing nobody wrote (a zero-length segment reads 0
+     * degrees). Where the adopt write ran, the newborn's facing IS the declared bearing the
+     * engine then flies: bounded, and arc-tested by the fence from the declared muzzle and, when
+     * the move was withheld, by the hop gate from the engine's spawn point. A ray gets no
+     * velocity write, so without the bypass a declared bearing more than 60 degrees off the live
+     * mount angle would put the MOUNT ray on the birth record. Where the gate let nothing be
+     * written there is no written bearing, and the band judges the birth as an organic one.
+     * The read-back match (not a bare "we wrote it" flag) keeps the band in force if the engine
+     * did not take the write.
+     */
+    private static final float ADOPT_FACING_MATCH_DEG = 0.5f;
+
     /** Signed smallest angular difference a−b in degrees, in [-180, 180). */
     private static float angDiffDeg(float a, float b) {
         float d = (a - b) % 360f;
@@ -132,37 +147,28 @@ public final class CcOnFireEmitter implements OnFireEffectPlugin {
             }
             // adopt-serve re-pose: if the serve loop force-fired this mount to
             // serve a client-declared ray (AdoptServeRegistry posted same-tick, ship IDENTITY +
-            // mount key), pose the newborn onto EXACTLY that ray BEFORE every capture below —
+            // mount key), pose the newborn onto that ray BEFORE every capture below —
             // typed in-place sets (the client idiom), so the birth record and GPEE
-            // muzzle-truth carry the ADOPTED ray to victims for free. No entry = organic birth,
-            // untouched.
+            // muzzle-truth are captured from the pose as written here, for free. No entry =
+            // organic birth, untouched.
             float[] adoptedRay = cc.starsector.server.runtime.AdoptServeRegistry.consume(
                     ship, mountIndex);
+            float adoptWrittenDeg = Float.NaN; // the bearing adoptPose wrote; NaN = no adopt write
             if (adoptedRay != null && projectile != null) {
-                Vector2f adoptLoc = projectile.getLocation();
-                if (adoptLoc != null) {
-                    adoptLoc.set(adoptedRay[0], adoptedRay[1]);
-                }
-                // PDCL v5: the adopted ray is the
-                // SHIP-frame launch ray — facing = the fired ray (vanilla: facing never inherits
-                // ship velocity), velocity = the engine's own birth composition serverShipVel(now)
-                // + launchSpeed·û(ray) (the ship velocity is the reconciled own-vel). The
-                // v4 shape set both from the client's travel-frame vector, so a served Salamander
-                // was born FACING the ship's travel direction.
-                projectile.setFacing(adoptedRay[2]);
-                Vector2f adoptVel = projectile.getVelocity();
-                if (adoptVel != null && Float.isFinite(adoptedRay[3])) {
-                    double adoptRad = Math.toRadians(adoptedRay[2]);
-                    float shipVx = 0f;
-                    float shipVy = 0f;
-                    Vector2f adoptShipVel = weapon.getShip() == null ? null : weapon.getShip().getVelocity();
-                    if (adoptShipVel != null && Float.isFinite(adoptShipVel.x)
-                            && Float.isFinite(adoptShipVel.y)) {
-                        shipVx = adoptShipVel.x;
-                        shipVy = adoptShipVel.y;
-                    }
-                    adoptVel.set(shipVx + (float) (adoptedRay[3] * Math.cos(adoptRad)),
-                            shipVy + (float) (adoptedRay[3] * Math.sin(adoptRad)));
+                // The hop from the engine's spawn point to the
+                // declared muzzle is swept BEFORE any write. A clear hop writes everything. A crossing
+                // withholds the location write only (the bearing, a ray's tail and the speed are still
+                // written), and only when the bearing also holds from the spawn point. The gate's two
+                // other answers write NOTHING, so the newborn stays the engine's own birth: a
+                // declaration that is not finite or whose bearing is out of bound, and a withheld hop
+                // whose bearing fails from the spawn point. adoptWrittenDeg then stays NaN and the
+                // sanity band below judges the birth record as for an organic birth. The sweep catches
+                // its own throws, so it never reaches the outer catch below, which would also drop the
+                // birth record.
+                int hop = AdoptHopSweep.sweep(projectile, weapon, engine, adoptedRay);
+                if (hop == AdoptHopSweep.REPOSE || hop == AdoptHopSweep.WITHHOLD) {
+                    adoptPose(projectile, weapon, adoptedRay, hop == AdoptHopSweep.REPOSE);
+                    adoptWrittenDeg = adoptedRay[2];
                 }
             }
             // A MISSILE's aimFacingDeg = its birth facing
@@ -209,8 +215,11 @@ public final class CcOnFireEmitter implements OnFireEffectPlugin {
                 // more than FACING_SANITY_BAND_DEG off the mount ray is a degenerate read (a
                 // zero-length segment reads 0°), never a spread draw — fall back, never fake.
                 float facingDeg = projFacing;
+                boolean adoptedFacing = Float.isFinite(adoptWrittenDeg) && Float.isFinite(facingDeg)
+                        && Math.abs(angDiffDeg(facingDeg, adoptWrittenDeg)) <= ADOPT_FACING_MATCH_DEG;
                 boolean facingUsable = Float.isFinite(facingDeg) && Float.isFinite(mountDeg)
-                        && Math.abs(angDiffDeg(facingDeg, mountDeg)) <= FACING_SANITY_BAND_DEG;
+                        && (adoptedFacing
+                        || Math.abs(angDiffDeg(facingDeg, mountDeg)) <= FACING_SANITY_BAND_DEG);
                 float rayDeg = facingUsable ? facingDeg : mountDeg;
                 if (shipVel != null && Float.isFinite(shipVel.x) && Float.isFinite(shipVel.y)
                         && Float.isFinite(rayDeg) && Float.isFinite(speed) && speed > 0f) {
@@ -271,6 +280,82 @@ public final class CcOnFireEmitter implements OnFireEffectPlugin {
             }
         } catch (Throwable t) {
             FireBirthSink.cbError();
+        }
+    }
+
+    /**
+     * The adopted newborn's writes, every read ahead of every
+     * write: the location (only when the hop swept clear), the facing, a ray's tail, the speed.
+     * Called only for a hop the gate answered clear, or withheld with the bearing holding from the
+     * engine's spawn point; on the gate's two other answers none of this runs and the newborn
+     * stays the engine's own birth.
+     *
+     * <p>The adopted ray is the SHIP-frame launch ray: facing = the fired bearing (vanilla: facing
+     * never inherits ship velocity), velocity = the server ship's velocity now + a launch speed
+     * along that bearing.
+     *
+     * <p>WHY the tail: a ray's body is the segment from its tail to its location, so moving the
+     * location alone would stretch that body across the whole hop, and turning the facing alone
+     * would leave the body on the old line. The tail is re-laid at the length the engine spawned
+     * it with, straight behind the head along the declared bearing, on both paths (the head is
+     * the declared muzzle when re-posed, the engine's spawn point when withheld).
+     *
+     * <p>WHY the speed rule: the declared speed is client input and a bolt's reach scales with its
+     * speed (its life is a time), so the declared speed is never written. A bolt flies the speed
+     * the engine spawned it with in the firing ship's frame, or the gun's own projectile speed
+     * when that read is zero or not finite; a missile keeps its own launch speed and is left as
+     * the engine set it when that reads zero or not finite; a ray gets no velocity write at all.
+     * A written speed more than 1 su/s off the declared one is counted
+     * ({@code adopt_speed_clamped}).
+     *
+     * @param ray {@code {muzzleX, muzzleY, bearingDeg, speed}}: the hop gate already tested the
+     *     muzzle and the speed finite and the bearing inside the registry's bound
+     * @param repose true = the hop swept clear and the location is written; false = withheld,
+     *     the bearing re-tested by the gate from the engine's spawn point
+     */
+    private static void adoptPose(DamagingProjectileAPI projectile, WeaponAPI weapon, float[] ray,
+            boolean repose) {
+        boolean isRay = AdoptHopSweep.isRay(projectile);
+        Vector2f head = projectile.getLocation();
+        Vector2f tail = isRay ? projectile.getTailEnd() : null;
+        float tailLength = head == null || tail == null ? Float.NaN
+                : (float) Math.hypot(tail.x - head.x, tail.y - head.y);
+        float shipVx = 0f;
+        float shipVy = 0f;
+        Vector2f shipVel = weapon == null || weapon.getShip() == null ? null : weapon.getShip().getVelocity();
+        if (shipVel != null && Float.isFinite(shipVel.x) && Float.isFinite(shipVel.y)) {
+            shipVx = shipVel.x;
+            shipVy = shipVel.y;
+        }
+        Vector2f velocity = projectile.getVelocity();
+        float spawnSpeed = velocity == null ? Float.NaN
+                : (float) Math.hypot(velocity.x - shipVx, velocity.y - shipVy);
+        if (repose && head != null) {
+            head.set(ray[0], ray[1]);
+        }
+        projectile.setFacing(ray[2]);
+        double bearingRad = Math.toRadians(ray[2]);
+        if (Float.isFinite(tailLength) && Float.isFinite(head.x) && Float.isFinite(head.y)) {
+            tail.set(head.x - (float) (tailLength * Math.cos(bearingRad)),
+                    head.y - (float) (tailLength * Math.sin(bearingRad)));
+        }
+        if (isRay || velocity == null) {
+            return;
+        }
+        float speed = spawnSpeed;
+        if (!Float.isFinite(spawnSpeed) || spawnSpeed == 0f) {
+            if (projectile instanceof MissileAPI || weapon == null) {
+                return;
+            }
+            speed = weapon.getProjectileSpeed();
+            if (!Float.isFinite(speed)) {
+                return;
+            }
+        }
+        velocity.set(shipVx + (float) (speed * Math.cos(bearingRad)),
+                shipVy + (float) (speed * Math.sin(bearingRad)));
+        if (Math.abs(ray[3] - speed) > 1f) {
+            cc.starsector.server.runtime.AdoptServeRegistry.recordSpeedClamped();
         }
     }
 }

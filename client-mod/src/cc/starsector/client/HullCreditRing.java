@@ -89,6 +89,14 @@ final class HullCreditRing {
      *  (taken out of a drop), unmatched (a flat / short snapshot inside the window), expired, or
      *  cleared (RESUME) — or is still live in {@link #stashHp}. */
     float nettedHp, unmatchedHp, prepaidExpiredHp, clearedStashHp;
+    /** The STREAM stash: the same one amount + hit tick, for an own-stream hit the kit applied
+     *  on its own guess, where the plain stash holds a hit the server itself confirmed. {@link #netPrepaid} nets it
+     *  AFTER the plain stash, against the drop that one left, so every doubt lands on the guess. The hp identity above
+     *  holds per stash: the five below are this stash's twins, its live hp = {@link #streamStashHp()}. */
+    private float streamStashHp;
+    private long streamStashTick;
+    int prepaidExpiredStream;
+    float nettedHpStream, unmatchedHpStream, prepaidExpiredHpStream, clearedStashHpStream;
 
     /** One snapshot's leftover drop, stamped with that snapshot's label. */
     void mint(float amount, long label) {
@@ -205,11 +213,30 @@ final class HullCreditRing {
         stashHp += amount;
     }
 
-    /** At a fresh snapshot {@code label} at or after the stash tick: nets the stash out of
+    /** {@link #prepay} into the STREAM stash, by the same sum / later-tick law. */
+    void prepayStream(float amount, long hitTick) {
+        if (!(amount > 0f)) {
+            return;
+        }
+        if (!(streamStashHp > 0f) || hitTick > streamStashTick) {
+            streamStashTick = hitTick;
+        }
+        streamStashHp += amount;
+    }
+
+    /** At a fresh snapshot {@code label}: nets each due prepaid stash out of {@code drop} and returns the drop left to
+     *  mint. The PLAIN stash first ({@link #netPlain}, the whole law before a second stash existed), then the STREAM
+     *  stash by the same law against the drop the plain one left ({@link #netStream}): a drop too small for both
+     *  leaves the guess unmatched, never the confirmed hit. */
+    float netPrepaid(float drop, long label) {
+        return netStream(netPlain(drop, label), label);
+    }
+
+    /** The plain stash, at a fresh snapshot {@code label} at or after the stash tick: nets the stash out of
      *  {@code drop} (the leftover the FIFO retire left; never below 0) and clears it — or, when the
      *  label is more than {@link #CREDIT_TICKS} past the tick, drops it counted {@link #prepaidExpired}.
-     *  Returns the drop left to mint. */
-    float netPrepaid(float drop, long label) {
+     *  Returns the drop left. */
+    private float netPlain(float drop, long label) {
         if (!(stashHp > 0f) || label < stashTick) {
             return drop;
         }
@@ -232,10 +259,36 @@ final class HullCreditRing {
         return stashHp;
     }
 
+    /** {@link #netPlain}'s law on the STREAM stash and its twins, against the drop the plain stash left.
+     * */
+    private float netStream(float drop, long label) {
+        if (!(streamStashHp > 0f) || label < streamStashTick) {
+            return drop;
+        }
+        float left = drop;
+        if (label - streamStashTick > CREDIT_TICKS) {
+            prepaidExpiredStream++;
+            prepaidExpiredHpStream += streamStashHp;
+        } else {
+            float take = drop > 0f ? Math.min(drop, streamStashHp) : 0f;
+            nettedHpStream += take;
+            unmatchedHpStream += streamStashHp - take;
+            left = drop - take;
+        }
+        streamStashHp = 0f;
+        return left;
+    }
+
+    /** The live STREAM stash hp (rows + diagnostics). */
+    float streamStashHp() {
+        return streamStashHp;
+    }
+
     /** Stale-feed resume / replay clear: every credit gone (the entries twin); the hp is counted
      *  {@link #clearedHp}, the slot count is not. The expired-credit memory
      *  goes too (a resume reconciles from wire; nothing pre-stall counts late),
-     *  and the prepaid stash (a pre-stall hit never nets a post-resume drop). */
+     *  and the prepaid stash (a pre-stall hit never nets a post-resume drop);
+     *  the stream stash goes the same way, counted {@link #clearedStashHpStream}. */
     void clear() {
         for (int i = 0; i < size; i++) {
             clearedHp += hp[(head + i) % SLOTS];
@@ -246,6 +299,8 @@ final class HullCreditRing {
         expSize = 0;
         clearedStashHp += stashHp;
         stashHp = 0f;
+        clearedStashHpStream += streamStashHp;
+        streamStashHp = 0f;
     }
 
     /** Appends one expired credit to the memory, dropping its oldest when full (uncounted: the memory

@@ -9,7 +9,8 @@ import java.util.concurrent.atomic.AtomicIntegerArray;
  * (registered in {@link PostureRegistry} so the census dump + the strict-config law cover it —
  * for {@link WireKnob#FOE_CLOAK_LEAD}: sysprop {@code cc.predict.foeCloakLead}, env
  * {@code CC_PREDICT_FOE_CLOAK_LEAD}, file {@code predict.foeCloakLead}; absent = choice 0, an
- * unknown word is a boot-time refuse, never a silent default). Live writes come from the
+ * unknown word is a boot-time refuse, never a silent default; the ONE row whose absent boot is not the wire
+ * table's default = knob 9, {@link #serveBootChoice}). Live writes come from the
  * {@code /knob} admin verb ({@link AdminKnobVerb}), which then re-spools the {@code PSTB} block
  * to every live session. A DERIVED row ({@link WireKnob#isDerived()}: {@link
  * WireKnob#AIM_FAN_TICKS}, {@link WireKnob#SNAP_STRIDE_TICKS}) has no config row: it boots at its {@code defaultChoice()}, only the
@@ -44,13 +45,30 @@ public final class WireKnobState {
             return knob.defaultChoice();
         }
         String word = ServerConfig.resolve(knob.key(), envFor(knob), fileKeyFor(knob),
-                knob.choiceName(knob.defaultChoice()));
+                knob.choiceName(serveBootChoice(knob)));
         int value = knob.choiceIndex(word);
         if (value < 0) {
             throw new IllegalArgumentException(knob.key() + " must be one of "
                     + String.join("|", knob.choices()) + "; got '" + word + "'");
         }
         return value;
+    }
+
+    /**
+     * The serve's boot choice for a row no sysprop / env / file word names: the wire
+     * table's {@code defaultChoice()} for every row but {@link WireKnob#OWN_AUTOFIRE_STREAM}, which a serve boots
+     * {@code on} since 0.8.0. WHY the serve holds this and the enum row
+     * stays at {@code off}: the row's {@code defaultChoice()} is also the ABSENT value, what a block that carries
+     * no row 9 means (the kit's holder before its first PSTB and at every admit; the two recorded-block lifts,
+     * {@code PostureFrameCodec.decodeBlockRecorded} and the kit's {@code CcwrDownFeed.liftLegacyPostureFrame}: a
+     * recording from before knob 9 existed never had the stream), and {@code WireKnob.class} ships inside the kit
+     * jar, so a serve-only fact has no place in it (a match behaviour is the server's to set, never
+     * baked into the kit). Only the resolve FALLBACK moves: sysprop &gt; env &gt; file still win, so the file row
+     * {@code match.ownAutofireStream=off} boots a serve off and {@code /knob ownstream off} switches a live one.
+     * Pinned by {@code PostureWireContractRows} OS3 (the bare boot) beside OS1 (the table's default stays 0).
+     */
+    static int serveBootChoice(WireKnob knob) {
+        return knob == WireKnob.OWN_AUTOFIRE_STREAM ? knob.choiceIndex("on") : knob.defaultChoice();
     }
 
     /** The registered env twin of a knob's sysprop key ({@link PostureRegistry} row parity). */
@@ -66,6 +84,10 @@ public final class WireKnobState {
                 return "CC_MATCH_ASTEROIDS";
             case DEPARTED_BODY_RELEASE: //
                 return "CC_PREDICT_DEPARTED_BODY_RELEASE";
+            case AUTOFIRE_FOLLOW: //
+                return "CC_MATCH_AUTOFIRE_FOLLOW";
+            case OWN_AUTOFIRE_STREAM:
+                return "CC_MATCH_OWN_AUTOFIRE_STREAM";
             default:
                 throw new IllegalStateException("unregistered wire knob " + knob);
         }
@@ -84,6 +106,10 @@ public final class WireKnobState {
                 return "match.asteroids";
             case DEPARTED_BODY_RELEASE: //
                 return "predict.departedBodyRelease";
+            case AUTOFIRE_FOLLOW: //
+                return "match.autofireFollow";
+            case OWN_AUTOFIRE_STREAM:
+                return "match.ownAutofireStream";
             default:
                 throw new IllegalStateException("unregistered wire knob " + knob);
         }

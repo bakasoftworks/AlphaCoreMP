@@ -83,11 +83,22 @@ public final class Handshake13 {
      * unknown knob id (its net loop ends), so a version-21 kit never opens at this door: its F1 meets the
      * {@code HandshakeBounceLadder} v21 rung and reads {@code kit_outdated} at HELLO whether or not the door
      * fingerprint is armed.
+     * 23 = the version-22 bytes unchanged (no new F1 bit; {@link #FLAGS_DEFINED} stays {@code 0x3F}); the bump gates
+     * PINT schema 8, the autofire-follow block: the schema-8 input door refuses a version-22 kit's schema-7 frames,
+     * which would end its session after admission, so a version-22 kit never opens at this door: its F1 meets the
+     * {@code HandshakeBounceLadder} v22 rung and reads {@code kit_outdated} at HELLO whether or not the door
+     * fingerprint is armed.
+     * 24 = the version-23 bytes unchanged (no new F1 bit; {@link #FLAGS_DEFINED} stays {@code 0x3F}); the bump gates
+     * PSTB 100 B (wire knob 9) and GPEE schema 18, which a version-23 kit's exact posture and GPEE readers refuse
+     * (its session would die after admission), and PINT bit 21 (the hold-fire level), which a version-23 kit never
+     * writes, so a version-23 kit never opens at this door: its F1 meets the {@code HandshakeBounceLadder} v23 rung
+     * and reads {@code kit_outdated} at HELLO whether or not the door fingerprint is armed.
+     *
      * A bump re-mints the {@code Handshake13KatRows} K0..K7 goldens in the SAME commit (two temporary hex-print
      * passes, never committed): the byte heads every frozen message, so the 15 and 16 bumps both went red on it.
      *
      */
-    public static final int VERSION = 22;
+    public static final int VERSION = 24;
     /** The highest lawful {@code team} byte; a sealed 3..255 opens as {@code bodyOk == false}. */
     public static final int TEAM_MAX = 2;
     /** The sealed F2 body's trailing pilot keymap: one byte per {@link PilotIntentFrame#CONTROL_KEY_NAMES} entry. */

@@ -44,6 +44,7 @@ import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Set;
+import java.util.function.Consumer;
 /**
  * The OWN-FIRE-LOCK + DISCHARGE-RECONCILE lane COORDINATOR: the
  * in-plugin orchestration/state residue of the fire lanes, extracted VERBATIM from
@@ -94,6 +95,8 @@ final class FireLaneCoordinator {
     }
     /** Cap for the per-miss discharge tick-pin lines (misses observed rare: 1 of 18 discharges in one measured run). */
     static final int DISCHARGE_MISS_LOG_MAX = 40;
+    /** The per-pair row cap ({@link #logDischargePair}); the debug watch lifts it. */
+    static final int DISCHARGE_PAIR_LOG_MAX = 40;
 
     /**
      * The OWN-ship FIRE-PHASE LOCK lane, knob {@code cc.predict.ownFireLock}
@@ -348,6 +351,7 @@ final class FireLaneCoordinator {
     int dischargeServerOnly;  // predict_event_rebase_own_discharge_server_only (the miss class a player sees)
     int dischargeClientOnly;  // predict_event_rebase_own_discharge_client_only
     int dischargeMissLines;   // tick-pin lines emitted (capped at DISCHARGE_MISS_LOG_MAX)
+    int dischargePairLines;   // per-pair rows emitted (capped: logDischargePair)
     // verdict-at-coverage+grace: the ADJUDICATION deadline the ADOPT (auth-side)
     // expiry loop uses, refreshed once per new snapshot tick from the live RTT (netPingMillis →
     // DischargeReconcileLaw.adjudicationGraceTicks; NaN/unmeasurable falls back to the full legacy
@@ -378,6 +382,8 @@ final class FireLaneCoordinator {
     // TOTAL formed pairs — the pair-any RATE denominator, so a grader reads
     // pair_any_fallback/pairs_formed off one totals line instead of an uncontextualized count.
     int dischargePairsFormed;        // ..._aim_rebase_pairs_formed
+    /** Pairs formed by ORDER ({@link #pollOldestHand}); a subset of {@link #dischargePairsFormed}. */
+    int dischargeOrderPairs;         // ..._aim_rebase_order_pairs
     /** suspect-gate floor: below ~8 ticks the min-gap estimate is linked-barrel/burst noise. */
     static final long CROSSSHOT_PERIOD_FLOOR_TICKS = 8;
     /** Per-mount cadence observation (render thread, like the pending deques): last LOCAL
@@ -533,6 +539,11 @@ final class FireLaneCoordinator {
          *  record, {@link FireLaneCoordinator#markUnwiredPending}); only such an entry, leaving the queue with
          *  no server twin (a client-only expiry or an ammo early retire), feeds the player notice. */
         boolean unwired;
+        /** HAND-FIRED: the kit declared this round as its own input (it went through
+         *  {@code EdgeEventLane.declareFireDischarge} past the autofire-non-selected return), set just after record by
+         *  {@link FireLaneCoordinator#markHandFiredPending}. NOT {@link #afAtFire}: a SELECTED autofire group's round
+         *  is hand-fired yet reads autofire there. Read only by {@link FireLaneCoordinator#pollOldestHand}. */
+        boolean handFired;
         /** A same-(mount, tick) sibling of this entry paired with the
          *  server's one discharge event (the server sends one event per mount and tick, while a linked launcher
          *  records N local entries), so the server fired this discharge and the notice never counts it
@@ -1039,16 +1050,35 @@ final class FireLaneCoordinator {
         // At sighting live == birth — this ONE read is both the tie-break
         // query and the entry's recorded birth heading.
         float sightingHeadingDeg = liveAimDeg(proj);
-        PendingAuthDischarge auth = pollBest(pendingAuthDischarges, snapTick, mount,
-                sightingHeadingDeg); // the tie-break query = this bolt's live heading
+        // The own-autofire stream's IDENTITY birth: a round the kit's own gun fired on a
+        // server cue this frame IS that server discharge, so it takes the cue as its pair right here and never
+        // searches the pending ledger (a search could hand it a neighbour's event, and the cue's event is never in
+        // that ledger). The stream tags the round and keeps it for the one age write at the drain. No cue (every
+        // round with the switch off, every hand shot, a second round on one answer) = the search, unchanged.
+        OwnAutofireStreamLane stream = plugin.ownStream;
+        ClientGameplayEdgeEvent cue = stream == null ? null : stream.takeNativeRound(proj, anchorX, anchorY);
+        PendingAuthDischarge auth;
+        if (cue != null) {
+            if (mount >= 0 && mount < MOUNT_INDEX_MAX) {
+                dischargeAuthConfirmedMounts.set(mount); // the server confirmed this mount: the cue is its event
+            }
+            auth = new PendingAuthDischarge(cue.simTick(), aimRebase.rebaseAimDeg(cue), mount, cue,
+                    ageClock.getAsLong());
+        } else {
+            auth = pollBest(pendingAuthDischarges, snapTick, mount,
+                    sightingHeadingDeg, Long.MAX_VALUE); // the tie-break query = this bolt's live heading
+        }
         if (auth != null) {
             dischargeAgree++;
             // auth-first ordering — the event beat the sighting, so rebase right here at
             // spawn (the projectile has barely flown; the rotation about the anchor is ~pure heading).
             aimRebase.rebaseOwnProjectile(proj, anchorX, anchorY, auth.rebaseAimDeg, sightingHeadingDeg,
                     auth.event.birthSpeed(), snapTick,
-                    Math.abs(snapTick - auth.tick), mount, snapTick,
-                    aimRebase.isAutofireGroupDischarge(proj)); // auth-first: fire time IS now
+                    // an identity pair is never a crossshot suspect: 0 keeps the whole rebase (its age rides
+                    // the stream's round row instead)
+                    cue != null ? 0L : Math.abs(snapTick - auth.tick), mount, snapTick,
+                    aimRebase.isAutofireGroupDischarge(proj), // auth-first: fire time IS now
+                    AimRebaseLane.wireMuzzleXOrNaN(auth.event), AimRebaseLane.wireMuzzleYOrNaN(auth.event));
             noteLocalPaired(snapTick, mount); // Departed twin still flags a late sibling
             armRearmLatch(mount, snapTick, auth.tick); // Hold until a frame PAST the fire
         } else if (pendingLocalDischarges.size() >= RosterAppendLane.MAX_ROUND_ENTITIES) {
@@ -1086,6 +1116,25 @@ final class FireLaneCoordinator {
             }
         }
         return false;
+    }
+
+    /**
+     * Flag the pending entry of {@code proj} HAND-FIRED ({@link
+     * PendingLocalDischarge#handFired}): the declare runs right after {@link #recordLocalDischarge} for the same
+     * projectile at both scan sites, so an entry that did not pair at record is the ledger's NEWEST. One look, no
+     * scan (this runs once a hand round on the render thread): a round that paired at record has no
+     * entry, and a caller that ever stops following the record leaves the flag unset, which is the aim search
+     * as before, never a wrong pair.
+     *
+     * @return true iff the newest entry holds {@code proj} and was flagged
+     */
+    boolean markHandFiredPending(DamagingProjectileAPI proj) {
+        PendingLocalDischarge newest = proj == null ? null : pendingLocalDischarges.peekLast();
+        if (newest == null || newest.proj != proj) {
+            return false;
+        }
+        newest.handFired = true;
+        return true;
     }
 
     /**
@@ -1227,6 +1276,102 @@ final class FireLaneCoordinator {
     /** The authoritative side of {@link #recordLocalDischarge} (same B2(b)
      *  mount-true match; an event can outrun the applied snapshot, so |Δtick| tolerates both signs). */
     void matchAuthDischarge(ClientGameplayEdgeEvent event) {
+        matchAuth(event, false, Long.MAX_VALUE);
+    }
+
+    /**
+     * {@link #matchAuthDischarge} for an event the own-autofire stream TOOK (it draws that
+     * server round itself, once): the same mount confirm, the same local-first pair body and the same latch stamp
+     * on no pair, with two differences. The pair search sees only a pending local recorded BELOW
+     * {@code localTickBelow}. And the event is NEVER enqueued as a pending server discharge, so it can never expire
+     * into an adopted second round: one round per server discharge.
+     *
+     * <p>THE FLIP WINDOW: the stream passes the label of its last flip to on PLUS ONE, so a
+     * pending local recorded AT or below that label is this event's twin (a round the kit fired on its own before
+     * the switch came on). WHY at, not only below: the two sides read different clocks. The flip's label is the
+     * PUBLISHED snapshot's at the stream's peek; a local's is the APPLIED snapshot's at its record. Applied never
+     * leads published, so every round fired before the flip reads at or below the flip's label, and EQUAL to it
+     * whenever no snapshot was published between its record and the flip, at any frame rate: a strict bound loses
+     * those rounds and their events would be drawn a second time. What the inclusive bound adds is a local recorded
+     * after the flip while the applied label has not passed the flip's: on a held mount that is a round no cue
+     * fired, and pairing it still leaves one round per server discharge.
+     *
+     * @param localTickBelow a signed snapshot label; {@code Long.MIN_VALUE} = no pending local qualifies,
+     *                       {@code Long.MAX_VALUE} = any pending local of the mount
+     * @return true = paired with a pending local (the caller draws nothing)
+     */
+    boolean matchAuthDischargeTaken(ClientGameplayEdgeEvent event, long localTickBelow) {
+        return matchAuth(event, true, localTickBelow);
+    }
+
+    /**
+     * Whether {@link #matchAuthDischargeTaken} would pair an event of this
+     * tick and mount with a pending local under the same bound, asked WITHOUT taking anything: nothing is removed,
+     * no counter moves and the wire aim is not resolved (that resolve counts). True iff at least one pending local
+     * passes {@link #pairDtick}, the one test {@link #pollBest} keeps its candidates by, and the pair search returns
+     * a local iff one candidate passes it: the question and the search cannot disagree on the same ledger.
+     *
+     * <p>WHO ASKS: the own-autofire stream's arm walk, before it arms a cue. A round the kit fired on its own
+     * before the switch came on IS that event's round; arming the cue as well would fire the real gun a second time
+     * for one server discharge. REACH: every flip of the switch from off to on, and every re-admit (an admit writes
+     * the switch back to off until that admission's first settings block lands, so each one ends in such a flip).
+     *
+     * <p>No claim is counted. Two queued events of one mount that see ONE pending local both read true and are
+     * both left un-armed; the drain pairs the first and draws the second as the server's copy: one round each,
+     * never two. A true answer is as of the ask: the local may expire or be paired before the event drains, and
+     * the event is then drawn as the server's copy.
+     *
+     * <p>COST: no pending local, or a bound that admits none, is one test; else one pass over the pending locals
+     * through a reused visitor (no allocation).
+     *
+     * @param evTick         the event's tick, a signed snapshot label
+     * @param mount          the event's mount index; negative = any mount, as the pair search reads it
+     * @param localTickBelow the bound {@link #matchAuthDischargeTaken} is given; {@code Long.MIN_VALUE} = no
+     *                       pending local qualifies (false)
+     */
+    boolean hasPairableLocal(long evTick, int mount, long localTickBelow) {
+        if (!takenSeesLocals(localTickBelow) || pendingLocalDischarges.isEmpty()) {
+            return false;
+        }
+        PairProbe p = pairProbe;
+        p.tick = evTick;
+        p.mount = mount;
+        p.maxPairTick = takenMaxPairTick(localTickBelow);
+        p.hit = false;
+        pendingLocalDischarges.forEach(p);
+        return p.hit;
+    }
+
+    /** Whether a taken event's pair search looks at the pending locals at all: every bound but the "none" one. */
+    private static boolean takenSeesLocals(long localTickBelow) {
+        return localTickBelow != Long.MIN_VALUE;
+    }
+
+    /** A taken event's exclusive bound as the inclusive one {@link #pollBest} takes. */
+    private static long takenMaxPairTick(long localTickBelow) {
+        return localTickBelow - 1L;
+    }
+
+    /** The reused visitor of {@link #hasPairableLocal}: one instance, so a question allocates nothing. */
+    private static final class PairProbe implements Consumer<PendingDischargeKey> {
+        long tick;
+        int mount;
+        long maxPairTick;
+        boolean hit;
+
+        @Override
+        public void accept(PendingDischargeKey c) {
+            if (!hit && pairDtick(c, tick, mount, maxPairTick) >= 0L) {
+                hit = true;
+            }
+        }
+    }
+
+    private final PairProbe pairProbe = new PairProbe();
+
+    /** The one body of {@link #matchAuthDischarge} and {@link #matchAuthDischargeTaken}; true = paired. An event that
+     *  is neither taken nor AUTO (a hand round) pairs by ORDER first ({@link #pollOldestHand}). */
+    private boolean matchAuth(ClientGameplayEdgeEvent event, boolean taken, long localTickBelow) {
         if (event.mountIndex() >= MOUNT_INDEX_MAX) {
             dischargeMountIndexOob++; //
         } else if (event.mountIndex() >= 0) {
@@ -1235,8 +1380,24 @@ final class FireLaneCoordinator {
             dischargeAuthConfirmedMounts.set(event.mountIndex());
         }
         float authAim = aimRebase.rebaseAimDeg(event); // resolve ONCE (the unbound counter must not double-count)
-        PendingLocalDischarge local = pollBest(pendingLocalDischarges, event.simTick(),
-                event.mountIndex(), authAim); // the tie-break query = the wire flight bearing
+        PendingLocalDischarge local = null;
+        boolean byOrder = false;
+        if (!taken) {
+            // A HAND round pairs by ORDER first ({@link #pollOldestHand}). Hand = no AUTO bit:
+            // every reachable server (hs 24, GPEE v18) stamps AUTO on an autofire round of a seat hull, both serve
+            // arms, no knob. An AUTO round, and a hand round with no order candidate, keep the aim search.
+            if (!event.auto()) {
+                local = pollOldestHand(event.simTick(), event.mountIndex());
+                byOrder = local != null;
+            }
+            if (local == null) {
+                local = pollBest(pendingLocalDischarges, event.simTick(), event.mountIndex(), authAim,
+                        Long.MAX_VALUE); // the tie-break query = the wire flight bearing
+            }
+        } else if (takenSeesLocals(localTickBelow)) {
+            local = pollBest(pendingLocalDischarges, event.simTick(), event.mountIndex(), authAim,
+                    takenMaxPairTick(localTickBelow)); // a taken event: the aim search under its bound, unchanged
+        }
         if (local != null) {
             dischargeAgree++;
             // local-first ordering (the common predicted case) — the projectile has flown a
@@ -1244,16 +1405,18 @@ final class FireLaneCoordinator {
             aimRebase.rebaseOwnProjectile(local.proj, local.anchorX, local.anchorY, authAim,
                     local.birthHeadingDeg, event.birthSpeed(), event.simTick(),
                     Math.abs(event.simTick() - local.tick), local.mount, local.tick,
-                    local.afAtFire);
+                    local.afAtFire, AimRebaseLane.wireMuzzleXOrNaN(event), AimRebaseLane.wireMuzzleYOrNaN(event));
             noteLocalPaired(local.tick, local.mount); // Departed twin still flags a late sibling
             armRearmLatch(local.mount, event.simTick(), event.simTick()); // Hold until a frame PAST the fire
             drainOwnLead(local, event);
+            logDischargePair(byOrder, taken, local, event);
+            return true;
         } else {
             // The occupancy cap -- at the bound the NEWEST is refused and
             // counted (never stored, nothing older evicted); the latch stamp below still reads the event.
-            if (pendingAuthDischarges.size() >= RosterAppendLane.MAX_ROUND_ENTITIES) {
+            if (!taken && pendingAuthDischarges.size() >= RosterAppendLane.MAX_ROUND_ENTITIES) {
                 refusePendingAuthAtCap(event);
-            } else {
+            } else if (!taken) { // a taken event is the stream's to draw: never a pending server discharge
                 pendingAuthDischarges.addLast(new PendingAuthDischarge(event.simTick(), authAim,
                         event.mountIndex(), event, ageClock.getAsLong()));
             }
@@ -1264,6 +1427,7 @@ final class FireLaneCoordinator {
                 latch[1] = event.simTick();
             }
         }
+        return false;
     }
 
     /**
@@ -1410,6 +1574,117 @@ final class FireLaneCoordinator {
         return -1;
     }
 
+    /** {@link #pairDtick}: not this query's candidate (recorded past the caller's bound, or outside the tolerance). */
+    private static final long PAIR_OUT = -1L;
+    /** {@link #pairDtick}: inside the bound and the tolerance but on another mount; {@link #pollBest} counts it. */
+    private static final long PAIR_OTHER_MOUNT = -2L;
+
+    /**
+     * The ONE candidate test of the pair search, shared by
+     * {@link #pollBest} (which takes the best passer) and {@link #hasPairableLocal} (which only asks whether one
+     * exists), so the question and the search agree by construction. In order: the caller's bound (a candidate
+     * recorded past {@code maxPairTick} is not this query's to see; {@code Long.MAX_VALUE} = no bound), the tick
+     * tolerance (both signs), the mount gate (either side negative = pair-any). Pure: it counts nothing.
+     *
+     * @return the candidate's tick distance {@code >= 0} when it passes all three, else {@link #PAIR_OUT} or
+     *         {@link #PAIR_OTHER_MOUNT}
+     */
+    private static long pairDtick(PendingDischargeKey c, long tick, int mount, long maxPairTick) {
+        if (c.pairTick() > maxPairTick) {
+            return PAIR_OUT;
+        }
+        long dTick = Math.abs(AutopilotFireServeLaw.saturatingDelta(tick, c.pairTick())); // never negative
+        if (dTick > dischargeMatchTolTicks()) {
+            return PAIR_OUT;
+        }
+        if (mount >= 0 && c.pairMount() >= 0 && mount != c.pairMount()) {
+            return PAIR_OTHER_MOUNT;
+        }
+        return dTick;
+    }
+
+    /**
+     * THE
+     * HAND ROUND'S PAIR IS BY ORDER: the oldest pending hand-fired local of the event's mount, inside the same tick
+     * tolerance the aim search keeps its candidates by ({@link #pairDtick}; no number of its own).
+     *
+     * <p>WHY: aim is no identity for a hand round. A held trigger fires the kit's local i and the server's round i in
+     * the same order on one mount, but the two turrets do not point alike: in a slew the server's runs ahead of the
+     * kit's, and at rest each side draws its own spread. Measured at a 100 ms link (leg I {@code 20261210-010547},
+     * 272 pairs): the aim search handed every round the NEWEST pending local (lead 2-3 ticks against a true 8-10), so
+     * a run's first locals expired client-only and its last rounds found no local and were ADOPTED 16 ticks late as
+     * stray bullets (5 adopts; the replay of those rows under this rule reads none).
+     *
+     *
+     * <p>WHO IS A CANDIDATE (all four, else the aim search decides as before): (1) {@link
+     * PendingLocalDischarge#handFired}; (2) on the event's own resolved mount (order is per mount; a pair-any
+     * sentinel on either side has no order); (3) of the one-shot shape ({@link PendingLocalDischarge#shapeOk}: no
+     * beam, no burst), the class where one local is one server event. A burst or beam mount the poll detector
+     * serves sends fewer events than the kit draws bodies ({@code retire_skip_class}), and order over a ledger that
+     * keeps gaining surplus locals would pair every round with an ever staler one; (4) not {@link
+     * PendingLocalDischarge#siblingPaired}: the server sends one event a mount and tick, so a linked barrel's second
+     * body is no later round's twin.
+     *
+     * <p>ORDER = the ledger's own (record order: {@code addLast} at record), not the tick label, so a label that
+     * repeats or steps back cannot reorder two rounds. KNOWN LIMIT (reasoned, not measured): a local the server
+     * never fired, or a round the kit never drew, at the HEAD of a held run shifts that run's pairs by one shot
+     * until the mount's ledger empties. The count stays exact (one pair a round, the surplus expires client-only);
+     * the aim search was off by two to three shots on every pair there.
+     *
+     * <p>The rebase reads the pair's true tick distance, as before: at a link whose lead passes the mount's shot
+     * period floor the crossshot gate still skips the geometric move ({@code AimRebaseLane.rebaseOwnProjectile}).
+     * Whether an order pair is an identity pair for that gate is NOT ruled here.
+     *
+     * <p>The walk is the aim search's own (one pass of the expiry-bounded ledger, the same once-per-entry
+     * mount-mismatch count), so that meter reads as before and a hand pair costs what an aim pair did.
+     *
+     * @return the pair, already removed from the ledger and counted ({@link #dischargePairsFormed}, {@link
+     *         #dischargeOrderPairs}); null = no candidate (the caller runs {@link #pollBest})
+     */
+    private PendingLocalDischarge pollOldestHand(long tick, int mount) {
+        if (mount < 0) {
+            return null;
+        }
+        PendingLocalDischarge oldest = null;
+        for (PendingLocalDischarge c : pendingLocalDischarges) {
+            long dTick = pairDtick(c, tick, mount, Long.MAX_VALUE);
+            if (dTick < 0L) {
+                if (dTick == PAIR_OTHER_MOUNT && !c.mismatchCounted()) {
+                    c.countMismatch();
+                    dischargeMountMismatch++;
+                }
+                continue;
+            }
+            if (oldest == null && c.handFired && c.mount == mount && c.shapeOk && !c.siblingPaired) {
+                oldest = c;
+            }
+        }
+        if (oldest != null) {
+            pendingLocalDischarges.remove(oldest);
+            dischargePairsFormed++;
+            dischargeOrderPairs++;
+        }
+        return oldest;
+    }
+
+    /**
+     * One capped row a kit-first pair of {@link #matchAuth}: the rule that formed it and both
+     * ticks, so a grader reads a hand run's pairs and their lead instead of inferring them from the misses. The cap
+     * is its own ({@link #DISCHARGE_PAIR_LOG_MAX}, or the debug watch's shot-log lift when larger), never the
+     * reconcile lane's: those 60 lines are the ADOPT / RETIRE rows a grade counts. No concat past the cap.
+     */
+    private void logDischargePair(boolean byOrder, boolean taken, PendingLocalDischarge local,
+            ClientGameplayEdgeEvent event) {
+        if (dischargePairLines >= Math.max(DISCHARGE_PAIR_LOG_MAX, PilotWatchLog.debugWatchShotLogLift())) {
+            return;
+        }
+        dischargePairLines++;
+        PilotWatchLog.info("predict pairing pair #" + dischargePairLines + ": rule=" + (byOrder ? "order" : "aim")
+                + " local=" + local.tick + " server=" + event.simTick() + " mount=" + local.mount
+                + " evMount=" + event.mountIndex() + " hand=" + (local.handFired ? 1 : 0)
+                + " auto=" + (event.auto() ? 1 : 0) + " taken=" + (taken ? 1 : 0));
+    }
+
     /**
      * Best pending match, ONE generic body for both sides (the
      * deferred-refactors discharge-pairing-twin fold): scan the whole (expiry-bounded) deque, keep
@@ -1424,18 +1699,15 @@ final class FireLaneCoordinator {
      * (the earlier tick-only behavior). Unpaired entries still expire into the honest *_only meters.
      */
     private <T extends PendingDischargeKey> T pollBest(ArrayDeque<T> deque, long tick, int mount,
-            float queryAimDeg) {
+            float queryAimDeg, long maxPairTick) {
         T best = null;
         long bestDtick = Long.MAX_VALUE;
         float bestDaim = Float.NaN;
         boolean bestByAim = false;
         for (T c : deque) {
-            long dTick = Math.abs(AutopilotFireServeLaw.saturatingDelta(tick, c.pairTick())); // never negative
-            if (dTick > dischargeMatchTolTicks()) {
-                continue;
-            }
-            if (mount >= 0 && c.pairMount() >= 0 && mount != c.pairMount()) {
-                if (!c.mismatchCounted()) {
+            long dTick = pairDtick(c, tick, mount, maxPairTick);
+            if (dTick < 0L) {
+                if (dTick == PAIR_OTHER_MOUNT && !c.mismatchCounted()) {
                     c.countMismatch();
                     dischargeMountMismatch++;
                 }
@@ -1582,7 +1854,7 @@ final class FireLaneCoordinator {
             } else {
                 dischargeAdjudicatedCoverage++;
             }
-            logDischargeMiss("server-only", a.tick, snapshotTick, dischargeGraceTicks);
+            logDischargeMiss("server-only", a.tick, snapshotTick, dischargeGraceTicks, a.mount);
             // Never act inline (this also runs MID-SCAN from recordLocalDischarge) —
             // queue the treatment; processDischargeTreatments drains at the drain site, same frame.
             if (DISCHARGE_RECONCILE_METER) {
@@ -1600,7 +1872,7 @@ final class FireLaneCoordinator {
             dischargeClientOnly++;
             dischargeRetireAtTol++;
             armRearmLatch(l.mount, snapshotTick, Long.MIN_VALUE); // Unconfirmed — hold past pending-clear
-            logDischargeMiss("client-only", l.tick, snapshotTick, dischargeMatchTolTicks());
+            logDischargeMiss("client-only", l.tick, snapshotTick, dischargeMatchTolTicks(), l.mount);
             // An UNWIRED discharge the server fired no twin for, one of
             // the two counts the player notice reads (once per mount and tick, AutopilotFireLane.noteNoTwin).
             if (AutopilotFireServeLaw.noTwinProven(l.unwired, l.siblingPaired,
@@ -1629,14 +1901,15 @@ final class FireLaneCoordinator {
      * The capped discharge-miss tick-pin line (the counters keep counting past the cap).
      * {@code boundTicks} = the bound THIS side expired on — grace G for server-only, the full pairing
      * tolerance for client-only (a flight printed 60 on server-only rows that expired at G = 9).
+     * {@code mount} rides LAST, after every token an older grader's pattern reads; -1 = unresolved.
      */
-    void logDischargeMiss(String side, long tick, long snapshotTick, long boundTicks) {
+    void logDischargeMiss(String side, long tick, long snapshotTick, long boundTicks, int mount) {
         if (dischargeMissLines >= DISCHARGE_MISS_LOG_MAX) {
             return;
         }
         dischargeMissLines++;
         PilotWatchLog.info("predict pairing discharge-miss #" + dischargeMissLines + " (" + side + "): tick=" + tick
-                + " unmatched after " + boundTicks + " ticks (snapTick=" + snapshotTick + ")"
+                + " unmatched after " + boundTicks + " ticks (snapTick=" + snapshotTick + ") mount=" + mount
                 + (dischargeMissLines == DISCHARGE_MISS_LOG_MAX ? " [pin cap reached; counters continue]" : ""));
     }
 

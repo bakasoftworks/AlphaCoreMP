@@ -152,6 +152,9 @@ final class DownLaneSeams {
                 // The split-child subset of fire_class_drops, appended
                 // AFTER the pad run — a contract matches fire_class_group_drops and decl_pad_armed as adjacent.
                 + " fire_class_mirv_child_drops=" + pilotStep.fireClassLane().mirvChildDrops()
+                // The charge gate's run, then the ledger's (cumulative over the
+                // binding's life), AFTER the split-child token, so the pad run and the adjacency above stay byte-intact.
+                + pilotStep.fireClassLane().chargeGateTokens() + pilotStep.fireClassLane().chargeLedgerTokens()
                 + " gpee_down=" + gpeeDownEvents
                 + " edsp_down=" + edspDownEvents
                 + " seat_frames=" + seatDownFrames
@@ -492,6 +495,11 @@ final class DownLaneSeams {
                 // stranger's log without JFR. Reader = the flight brief's rounds line.
                 + " sleep_late_frames=" + summary.sleepLateFrames()
                 + " sleep_late_max_ms="
-                + String.format(java.util.Locale.ROOT, "%.2f", summary.sleepLateMaxMillis());
+                + String.format(java.util.Locale.ROOT, "%.2f", summary.sleepLateMaxMillis())
+                // Appended fields only, the adopt re-pose's hop
+                // meters (swept / blocked by kind / unswept, the sweep's cost, the clamped speeds, the
+                // hop histogram and the reach shadow), read straight from their static meter. A pure
+                // read like the rest of this tail: the serve resets them after each line it prints.
+                + AdoptServeRegistry.hopRoundTokens();
     }
 }

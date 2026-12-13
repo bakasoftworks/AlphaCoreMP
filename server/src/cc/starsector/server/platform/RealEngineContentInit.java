@@ -73,7 +73,7 @@ import java.util.Map;
  */
 public final class RealEngineContentInit {
 
-    // ---- PINNED 0.98.5a-RC8: the engine class and member names are rows of the engine-name table
+    // ---- PINNED 0.98.5a-RC10: the engine class and member names are rows of the engine-name table
     // (EngineSymContentInit, EngineSym); the two values below are not names. Option R: boundary clean. ----
 
     /**

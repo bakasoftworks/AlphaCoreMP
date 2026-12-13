@@ -24,30 +24,36 @@ public final class EngineSym {
     }
 
     /** The game build every row below is keyed for; the resolve leg refuses a build at any other version. */
-    public static final String PIN = "0.98.5a-RC8";
+    public static final String PIN = "0.98.5a-RC10";
 
     // Flare engine glow: the glow object is the RETURN type of the engine controller's getEngineGlow().
-    public static final EngineRow GLOW_FLAG_NAME = EngineRow.method("GLOW_FLAG_NAME", "com/fs/starfarer/combat/entities/void", "oO0000", "()Z"); //
-    public static final EngineRow GLOW_SLOT_STATE_NAME = EngineRow.method("GLOW_SLOT_STATE_NAME", "com/fs/starfarer/combat/entities/void", "o00000", "(Lcom/fs/starfarer/loading/specs/EngineSlot;)Lcom/fs/starfarer/combat/entities/void$Oo;"); //
-    public static final EngineRow GLOW_SLOT_LEVEL_FIELD = EngineRow.field("GLOW_SLOT_LEVEL_FIELD", "com/fs/starfarer/combat/entities/void$Oo", "\u00D500000", "F"); //
+    public static final EngineRow GLOW_FLAG_NAME = EngineRow.method("GLOW_FLAG_NAME", "com/fs/starfarer/combat/entities/G", "oO0000", "()Z"); //
+    public static final EngineRow GLOW_SLOT_STATE_NAME = EngineRow.method("GLOW_SLOT_STATE_NAME", "com/fs/starfarer/combat/entities/G", "o00000", "(Lcom/fs/starfarer/loading/specs/EngineSlot;)Lcom/fs/starfarer/combat/entities/G$Oo;"); //
+    public static final EngineRow GLOW_SLOT_LEVEL_FIELD = EngineRow.field("GLOW_SLOT_LEVEL_FIELD", "com/fs/starfarer/combat/entities/G$Oo", "\u00D500000", "F"); //
 
     // Autofire plugin (the default AutofireAIPlugin) and its two autofire-manager implementations.
     public static final EngineRow AF_PLUGIN_CLASS = EngineRow.cls("AF_PLUGIN_CLASS", "com/fs/starfarer/combat/ai/O00O"); //
-    public static final EngineRow AF_STATE_FIELD = EngineRow.field("AF_STATE_FIELD", "com/fs/starfarer/combat/ai/O00O", "\u00D500000", "Lcom/fs/starfarer/combat/ai/O00O$o;"); //
-    public static final EngineRow AF_TARGET_FIELD = EngineRow.field("AF_TARGET_FIELD", "com/fs/starfarer/combat/ai/O00O", "\u00D8O0000", "Lcom/fs/starfarer/combat/o0OO/new;"); //
-    public static final EngineRow AF_FF_LINE_FIELD = EngineRow.field("AF_FF_LINE_FIELD", "com/fs/starfarer/combat/ai/O00O", "return", "Z"); //
-    public static final EngineRow AF_FF_PATH_FIELD = EngineRow.field("AF_FF_PATH_FIELD", "com/fs/starfarer/combat/ai/O00O", "\u00D5O0000", "Z"); //
-    public static final EngineRow AF_CONSERVE_FIELD = EngineRow.field("AF_CONSERVE_FIELD", "com/fs/starfarer/combat/ai/O00O", "for", "Z"); //
-    public static final EngineRow AF_SLEW_METHOD = EngineRow.method("AF_SLEW_METHOD", "com/fs/starfarer/combat/ai/O00O", "super", "(F)Z"); //
+    public static final EngineRow AF_STATE_FIELD = EngineRow.field("AF_STATE_FIELD", "com/fs/starfarer/combat/ai/O00O", "class", "Lcom/fs/starfarer/combat/ai/O00O$o;"); //
+    public static final EngineRow AF_TARGET_FIELD = EngineRow.field("AF_TARGET_FIELD", "com/fs/starfarer/combat/ai/O00O", "\u00D8O0000", "Lcom/fs/starfarer/combat/E/OoOO;"); //
+    public static final EngineRow AF_FF_LINE_FIELD = EngineRow.field("AF_FF_LINE_FIELD", "com/fs/starfarer/combat/ai/O00O", "\u00D600000", "Z"); //
+    public static final EngineRow AF_FF_PATH_FIELD = EngineRow.field("AF_FF_PATH_FIELD", "com/fs/starfarer/combat/ai/O00O", "interface", "Z"); //
+    public static final EngineRow AF_CONSERVE_FIELD = EngineRow.field("AF_CONSERVE_FIELD", "com/fs/starfarer/combat/ai/O00O", "OO0000", "Z"); //
+    public static final EngineRow AF_FIRING_TIME_FIELD = EngineRow.field("AF_FIRING_TIME_FIELD", "com/fs/starfarer/combat/ai/O00O", "\u00D800000", "F"); //
+    public static final EngineRow AF_SLEW_METHOD = EngineRow.method("AF_SLEW_METHOD", "com/fs/starfarer/combat/ai/O00O", "o00000", "(F)Z"); //
+    public static final EngineRow AF_SET_TARGET_METHOD = EngineRow.method("AF_SET_TARGET_METHOD", "com/fs/starfarer/combat/ai/O00O", "o00000", "(Lcom/fs/starfarer/combat/E/OoOO;)V"); //
+    public static final EngineRow AF_VALID_METHOD = EngineRow.method("AF_VALID_METHOD", "com/fs/starfarer/combat/ai/O00O", "Object", "()Z"); //
+    public static final EngineRow AF_CONSERVE_UPDATE_METHOD = EngineRow.method("AF_CONSERVE_UPDATE_METHOD", "com/fs/starfarer/combat/ai/O00O", "\u00F400000", "()V"); //
+    public static final EngineRow AF_STATE_HAS_TARGET = EngineRow.staticField("AF_STATE_HAS_TARGET", "com/fs/starfarer/combat/ai/O00O$o", "\u00D300000", "Lcom/fs/starfarer/combat/ai/O00O$o;"); //
+    public static final EngineRow AF_STATE_FIRE = EngineRow.staticField("AF_STATE_FIRE", "com/fs/starfarer/combat/ai/O00O$o", "new", "Lcom/fs/starfarer/combat/ai/O00O$o;"); //
     public static final EngineRow MGR_V2_CLASS = EngineRow.cls("MGR_V2_CLASS", "com/fs/starfarer/combat/ai/attack/AutofireManagerV2"); //
     public static final EngineRow MGR_V2_TRACKER_FIELD = EngineRow.field("MGR_V2_TRACKER_FIELD", "com/fs/starfarer/combat/ai/attack/AutofireManagerV2", "\u00D300000", "Lcom/fs/starfarer/util/IntervalTracker;"); //
-    public static final EngineRow MGR_V1_CLASS = EngineRow.cls("MGR_V1_CLASS", "com/fs/starfarer/combat/ai/attack/C"); //
-    public static final EngineRow MGR_V1_TRACKER_FIELD = EngineRow.field("MGR_V1_TRACKER_FIELD", "com/fs/starfarer/combat/ai/attack/C", "\u00F500000", "Lcom/fs/starfarer/util/IntervalTracker;"); //
+    public static final EngineRow MGR_V1_CLASS = EngineRow.cls("MGR_V1_CLASS", "com/fs/starfarer/combat/ai/attack/Object"); //
+    public static final EngineRow MGR_V1_TRACKER_FIELD = EngineRow.field("MGR_V1_TRACKER_FIELD", "com/fs/starfarer/combat/ai/attack/Object", "\u00F500000", "Lcom/fs/starfarer/util/IntervalTracker;"); //
 
     // Variant registry: one engine-internal name, two static overloads (no-arg = the id list, String = the lookup).
-    public static final EngineRow VARIANT_REGISTRY_CLASS = EngineRow.cls("VARIANT_REGISTRY_CLASS", "com/fs/starfarer/loading/OoOO"); //
-    public static final EngineRow VARIANT_REGISTRY_IDS_METHOD = EngineRow.staticMethod("VARIANT_REGISTRY_IDS_METHOD", "com/fs/starfarer/loading/OoOO", "super", "()Ljava/util/List;"); //
-    public static final EngineRow VARIANT_REGISTRY_LOOKUP_METHOD = EngineRow.staticMethod("VARIANT_REGISTRY_LOOKUP_METHOD", "com/fs/starfarer/loading/OoOO", "super", "(Ljava/lang/String;)Lcom/fs/starfarer/loading/specs/HullVariantSpec;"); //
+    public static final EngineRow VARIANT_REGISTRY_CLASS = EngineRow.cls("VARIANT_REGISTRY_CLASS", "com/fs/starfarer/loading/B"); //
+    public static final EngineRow VARIANT_REGISTRY_IDS_METHOD = EngineRow.staticMethod("VARIANT_REGISTRY_IDS_METHOD", "com/fs/starfarer/loading/B", "o00000", "()Ljava/util/List;"); //
+    public static final EngineRow VARIANT_REGISTRY_LOOKUP_METHOD = EngineRow.staticMethod("VARIANT_REGISTRY_LOOKUP_METHOD", "com/fs/starfarer/loading/B", "o00000", "(Ljava/lang/String;)Lcom/fs/starfarer/loading/specs/HullVariantSpec;"); //
 
     // Combat entity classes the binding pre-warms (each was a package prefix + simple name).
     public static final EngineRow BALLISTIC_PROJECTILE_CLASS = EngineRow.cls("BALLISTIC_PROJECTILE_CLASS", "com/fs/starfarer/combat/entities/BallisticProjectile"); //

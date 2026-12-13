@@ -498,6 +498,8 @@ public final class RealEngineHeldBitProbeMain {
         long simTick = c.tick;
         long toggles0 = a.state.cloakToggleTicks();
         c.binding.beginReinjectTick();
+        // the serve's pre-apply order: the reinject clear, then the charge ledger's tick
+        c.binding.chargeLedgerTick(simTick, c.step.effectiveStepAmount(c.fixedDt));
         EngineCombatBinding.PilotApplyResult res = c.binding.applyPilotIntent(
                 RealEngineFlyInVentProbeMain.frame(c, (int) simTick, held, fire), simTick, c.state);
         t.sysPress = res.systemActivated();
@@ -1850,6 +1852,8 @@ public final class RealEngineHeldBitProbeMain {
         float foeY = r.originY + (float) (Math.sin(rad) * r.range);
         long simTick = c.tick;
         c.binding.beginReinjectTick();
+        // the serve's pre-apply order: the reinject clear, then the charge ledger's tick
+        c.binding.chargeLedgerTick(simTick, c.step.effectiveStepAmount(c.fixedDt));
         EngineCombatBinding.PilotApplyResult res = c.binding.applyPilotIntent(new PilotIntentFrame(
                 RealEngineFlyInVentProbeMain.SEAT_WIRE_ID, (int) Math.min(Integer.MAX_VALUE, simTick), r.facing, 0,
                 false, Math.max(0, r.group), r.facing, foeX, foeY, 0, PilotIntentFrame.TARGET_ABSENT, 0,
@@ -1870,6 +1874,7 @@ public final class RealEngineHeldBitProbeMain {
         c.rig.vecX.setFloat(foeVel, 0f);
         c.rig.vecY.setFloat(foeVel, 0f);
         r.shipSetHitpoints.invoke(r.foe, r.shipMaxHitpoints.invoke(r.foe));
+        AdoptServeRegistry.stampServeTick(simTick); // the serve stamp, before the advance
         c.step.step(c.fixedDt, c.tick++);
         Set<Object> now = Collections.newSetFromMap(new IdentityHashMap<Object, Boolean>());
         List<Object> born = new ArrayList<Object>();

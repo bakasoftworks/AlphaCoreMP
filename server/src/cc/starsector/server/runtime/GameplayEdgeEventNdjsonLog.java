@@ -28,9 +28,17 @@ import java.util.List;
  * v2 appended {@code flightBearingDeg};
  * legacy lines missing any tail field(s) still {@link #parseLine parse}, the absent
  * field(s) {@code NaN}/{@code TARGET_ABSENT}):
+ *
+ * <p>v18: an AUTO {@code WEAPON_DISCHARGE} ({@link GameplayEdgeEvent#auto()})
+ * appends {@code ,"auto":true} after {@code targetWireId}. WHY: no server log showed the AUTO bit, so a
+ * rig leg could not count the AUTO stamps. The token is printed ONLY when set, so every other line stays
+ * byte-identical to v9 and a pre-v18 log parses unchanged; on a line of any other kind it is refused.
  * <pre>{"simTick":12,"entityId":3,"kind":"VENT_WINDOW","phase":"START","mountIndex":-1,"aimFacingDeg":null,"flightBearingDeg":null,"birthSpeed":null,"muzzleX":null,"muzzleY":null,"targetWireId":null}</pre>
  */
 public final class GameplayEdgeEventNdjsonLog implements AutoCloseable {
+
+    /** v18: the tail token of an AUTO discharge line, printed only when {@link GameplayEdgeEvent#auto()} is set. */
+    private static final String AUTO_TOKEN = ",\"auto\":true";
 
     private final BufferedWriter writer;
 
@@ -52,6 +60,9 @@ public final class GameplayEdgeEventNdjsonLog implements AutoCloseable {
             line.append("null");
         } else {
             line.append(event.targetWireId());
+        }
+        if (event.auto()) {
+            line.append(AUTO_TOKEN);
         }
         return line.append('}').toString();
     }
@@ -163,6 +174,7 @@ public final class GameplayEdgeEventNdjsonLog implements AutoCloseable {
             boolean noSpeed = !line.contains("\"birthSpeed\":");
             boolean noMuzzle = !line.contains("\"muzzleX\":");
             boolean noTarget = !line.contains("\"targetWireId\":");
+            boolean autoSet = line.endsWith(AUTO_TOKEN + "}");
             String aimText = fieldText(line, "\"aimFacingDeg\":", legacyV1 ? '}' : ',');
             float aimFacingDeg = aimText.equals("null") ? Float.NaN : Float.parseFloat(aimText);
             float flightBearingDeg = Float.NaN;
@@ -185,13 +197,16 @@ public final class GameplayEdgeEventNdjsonLog implements AutoCloseable {
             }
             long targetWireId = GameplayEdgeEvent.TARGET_ABSENT;
             if (!noTarget) {
-                String targetText = fieldText(line, "\"targetWireId\":", '}');
+                String targetText = fieldText(line, "\"targetWireId\":", autoSet ? ',' : '}');
                 targetWireId = targetText.equals("null")
                         ? GameplayEdgeEvent.TARGET_ABSENT : Long.parseLong(targetText);
             }
             GameplayEdgeEvent event = new GameplayEdgeEvent(
                     simTick, entityId, kind, phase, mountIndex, aimFacingDeg, flightBearingDeg,
                     birthSpeed, muzzleX, muzzleY, targetWireId);
+            if (autoSet) {
+                event = event.withAuto(); // any other kind, or beside a wait, throws: refused below
+            }
             String canonical = legacyV1 ? formatLegacy(event)
                     : noSpeed ? formatLegacyNoSpeed(event)
                     : noMuzzle ? formatLegacyNoMuzzle(event)

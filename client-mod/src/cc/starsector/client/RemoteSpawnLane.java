@@ -305,7 +305,7 @@ final class RemoteSpawnLane {
                 // Probe row 0 BEFORE the first-sight snap below — its drift = the
                 // engine's ten vanilla-AI pre-advances at deploy.
                 plugin.swarmCloudProbe.onMinted(ship, re.entityId, pose.locX(), pose.locY());
-                plugin.fighterHud.onRemoteBound(re); // A bay-born fighter joins the piloted carrier's replica wing
+                plugin.fighterHud.onRemoteBound(re, snapshot.simTick()); // A bay-born fighter joins the piloted carrier's replica wing
                 plugin.remoteUnbound--;
                 // Recut: EVERY seat hull on EVERY window shows the short list — the ASK-3
                 // display twin runs at the replica lanes too (the codex targets the RETICLE
@@ -633,7 +633,11 @@ final class RemoteSpawnLane {
             plugin.foeShip.setCollisionClass(CollisionClass.SHIP);
             plugin.foeShip.setShipAI(new SubstepHoldAI(plugin, plugin.foeShip, plugin.engine)); // per-sub-step hold seam
             plugin.replicaBody.registerReplayDriven(plugin.foeShip); // Source fix: hold local autofire from the bind frame on
-            plugin.foeShip.addListener(plugin.hullCap.new FoeDamageCap()); // axis A+B: local hits drop the bar but can't kill
+            // A re-bind of the SAME body (a rebuild that threw before it removed the old foe)
+            // must not add a second cap: any FoeDamageCap serves the current foe, two book every hit twice
+            if (!plugin.foeShip.hasListenerOfClass(HullCapLane.FoeDamageCap.class)) {
+                plugin.foeShip.addListener(plugin.hullCap.new FoeDamageCap()); // axis A+B: local hits drop the bar but can't kill
+            }
             plugin.fractures.suppressLocalBreakProb(plugin.foeShip); // The at-death fracture roll is server-owned
             plugin.spawnModGate.suppress(plugin.foeShip); // The legacy 1v1 foe took its treatments inline, pre-gate -- a minefield/shard foe here would mint locally exactly like the replicas
             HullCapBound.offerReplicaFallback(plugin.foeShip); // the inline-treated 1v1 foe joins the cap's replica class slot too

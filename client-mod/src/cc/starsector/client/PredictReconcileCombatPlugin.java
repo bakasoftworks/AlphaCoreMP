@@ -9,6 +9,7 @@ import cc.starsector.client.net.ServerEntityPose;
 import cc.starsector.client.net.ServerSnapshotFrame;
 import cc.starsector.client.replica.ReplicaPilotWindow;
 import cc.starsector.client.voice.VoiceClientSettings;
+import cc.starsector.server.runtime.AutofireFollowBlock;
 import cc.starsector.server.runtime.ClientPostureRegistry;
 import cc.starsector.server.runtime.PilotControlNames;
 import cc.starsector.server.runtime.PilotIntentFrame;
@@ -785,6 +786,17 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
      * read runs later in the frame (after the mod's library advanced).
      */
     volatile int abilityLocalBits;
+    /**
+     * The own ship's engine hold-fire LEVEL as intent bit 21 ({@code PilotIntentFrame.HOLD_FIRE}, else 0), read each
+     * render frame in {@code captureOwnCommands} from the hull's own {@code isHoldFire()} and ORed into the held word
+     * at the three send-word sites beside {@link #abilityLocalBits}. A LEVEL, sent on every intent, never latched as
+     * an edge. Kept OUT of {@link #heldControls}: the velocity glide gate reads that field and closes on any bit
+     * outside its neutral mask, so the bit inside the mirror would freeze the own-ship glide while hold fire is on.
+     * The kit never writes the engine flag, so the level is what the local engine accepted (the hold-fire key's
+     * toggle, an autopilot AI's own un-hold). 0 on transit and own-killed frames, the frames the mirror goes
+     * neutral. Written on the render thread only.
+     */
+    volatile int ownHoldFireBit;
     volatile boolean fireHeld; // package: this frame's DERIVED held-fire level (the fire binding's level post-swallow OR the AI selected-group fold), sampled in processInputPreCoreControls; AutopilotFireLane.heldRecency re-reads it as one input to its LIVE level re-derivation at a discharge instant (not a raw read of the sample)
     /**
      * PINT v3: the aim WORLD POINT this frame — the own ship's live {@code getMouseTarget()}
@@ -831,6 +843,17 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
      * reverse map, a frozen design choice).
      */
     private volatile long liveTargetWireId = cc.starsector.server.runtime.PilotIntentFrame.TARGET_ABSENT;
+    /**
+     * The own ship's autofire-follow block, the one immutable reference the
+     * game thread writes once a {@link #captureOwnCommands} pass or a paused frame ({@link #publishAutofireFollow}) for
+     * the intent writer thread to read; {@link AutofireFollowBlock#NONE} = no block (the follow knob is off, the pass
+     * had no flown own body, or the frame is paused). The writer loop hands it to the session before each send.
+     */
+    private volatile AutofireFollowBlock liveAutofireFollow = AutofireFollowBlock.NONE;
+    /** One more per {@link #publishAutofireFollow}, the writer's send-once count
+     *  (a publish rides at most one send); read BEFORE the block, so the block read is at least the counted publish.
+     *  Any int, compared only by inequality (it wraps). */
+    private volatile int autofireFollowPublishes;
     /**
      * PINT v5: 0..255 wrapping rising-edge counter of the sampled fire level (the fire binding's) —
      * cumulative input STATE, so the latest-wins UP lane cannot conflate away a tap the way a
@@ -886,8 +909,6 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
 
     /** The human's own ship (the flagship) — flown by the engine's native player control, reconciled to truth. */
     ShipAPI ownShip;
-    /** The own carrier's zero-flux band lift (one per window; its count rides the own-flux meter row). */
-    private final OwnCarrierBandLift ownCarrierBandLift = new OwnCarrierBandLift();
     /** The foe — dead-reckoned + reconciled, server owns its damage/death. */
     ShipAPI foeShip;
     /**
@@ -2569,6 +2590,52 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
         return p == null ? null : p.afTargets;
     }
 
+    /** The own autofire decision witness's reads of the ACTIVE plugin
+     *  (game thread; -1 / the no-snapshot value when no combat plugin is active). The wire id of a picked
+     *  ship body, fighters included ({@link #wireIdForLocalShip}): the id, or -1 when unmapped. */
+    static long activeShipWireId(ShipAPI target) {
+        PredictReconcileCombatPlugin p = active;
+        long wire = p == null || target == null ? -1L : p.wireIdForLocalShip(target);
+        return wire == cc.starsector.server.runtime.PilotIntentFrame.TARGET_NONE ? -1L : wire;
+    }
+
+    /** The wire id puppeting a picked missile body ({@link MissilePoseLane#wireIdFor}), -1 unlinked / no plugin. */
+    static long activeMissileWireId(MissileAPI missile) {
+        PredictReconcileCombatPlugin p = active;
+        return p == null || missile == null ? -1L : p.missileLane.wireIdFor(missile);
+    }
+
+    /** The snapshot label tick of the clock pair {@link DamageWitness#tick} takes ({@code Long.MIN_VALUE}
+     *  before the round's first snapshot, or no plugin). */
+    static long activeSnapshotTick() {
+        PredictReconcileCombatPlugin p = active;
+        return p == null ? Long.MIN_VALUE : p.lastSnapshotSimTick;
+    }
+
+    /** The frame ordinal of that pair (the plugin's advance count, &gt;= 0; -1 no plugin). */
+    static long activeFrameOrdinal() {
+        PredictReconcileCombatPlugin p = active;
+        return p == null ? -1L : p.advFrames;
+    }
+
+    /** The own-autofire stream's door: the mount table, the pre-core peek that arms the
+     *  server's cues, the answer the autofire wrappers return, and the round tag map. Inert while the
+     *  server-delivered switch ({@link ClientWireKnobs#ownStreamOn()}) is off. Render thread. */
+    final OwnAutofireStreamLane ownStream = new OwnAutofireStreamLane(this);
+
+    /** The ACTIVE plugin's own-autofire stream door, or {@code null} (no active combat plugin). The autofire
+     *  wrappers read it per advance, never captured at mint ({@link #activeAutofireTargets}'s rule). */
+    static OwnAutofireStreamLane activeOwnStream() {
+        PredictReconcileCombatPlugin p = active;
+        return p == null ? null : p.ownStream;
+    }
+
+    /** The own-flux pin's write count so far ({@code >= 0}, cumulative across rounds): the stream door samples it
+     *  to learn that a pin landed since its last look. */
+    long ownFluxPinFrames() {
+        return ownFluxPinFrames;
+    }
+
     /** Set on init's connect-fail hold-open path (which returns before registryShape is ever
      *  computed) so the StartBannerGuard refresh covers the held-open serverless shell too. */
     private boolean connectFailHoldOpen;
@@ -2863,6 +2930,16 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
             PilotWatchLog.error("predict init: missile killer feed registration FAILED"
                     + " (dmg-shot-out killer= reads none this combat)", t);
         }
+        // The own-stream hit bracket: ONE engine-level DamageTakenModifier + DamageListener
+        // owned by the stream's lane, beside the two feeds (same once-per-combat-init, served-window-only site;
+        // the manager dies with this engine). Engine-level so its modify runs before a body's own listeners and
+        // its report before theirs. Own try so a sibling failure cannot skip it; logs once.
+        try {
+            engine.getListenerManager().addListener(ownStream.hitBracket);
+        } catch (Throwable t) {
+            PilotWatchLog.error("predict init: own-stream hit bracket registration FAILED"
+                    + " (a tagged round's hit on a cap-less body is not put back this combat)", t);
+        }
         this.session = s;
         rapp.seedFromSession(s); // The lane's retired epoch = the session's (it outlives a mission)
         tickSampler.bind(); // the tick recorder: on or off for this admit, from the sink's live read
@@ -3000,7 +3077,7 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
     private void pinServedStatics() {
         moteReplica.tick();
         if (OWN_BAY_MINT_SUPPRESS) {
-            com.fs.starfarer.combat.entities.ship.A.B.REFIT_MODE_ADVANCE = true;
+            com.fs.starfarer.combat.entities.ship.oOOO.C.REFIT_MODE_ADVANCE = true;
             bayKillSwitchLatched = true; // the live mirror the own-carrier lock skip reads
             PilotWatchLog.info("predict own-bay-mint: REFIT_MODE_ADVANCE latched TRUE for this window"
                     + " (every local launch-bay advance OFF -> no local wing mint/replacement on any hull;"
@@ -3339,7 +3416,7 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
                     }
                     session.handOffUpFrame(OwnStateSampler.upFrame()); // read FIRST, before the values below
                     long droppedBefore = session.sendsDropped(); //
-                    session.sendIntent(aimDeg, ownFacingDeg, heldControls | abilityLocalBits, fireHeld,
+                    session.sendIntent(aimDeg, ownFacingDeg, heldControls | abilityLocalBits | ownHoldFireBit, fireHeld,
                             aimWorldX, aimWorldY, liveSelectedGroup, liveAutofireMask, liveTargetWireId, fireEdgeSeq,
                             liveActiveTubeOrdinal, keyCodes, mouseButtons, controlKeys);
                     if (session.sendsDropped() == droppedBefore) {
@@ -3547,6 +3624,7 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
                     break; // teardown released the session between wakes
                 }
                 s.handOffUpFrame(OwnStateSampler.upFrame()); // read FIRST, before the values below
+                s.handOffAutofireFollow(autofireFollowPublishes, liveAutofireFollow, fresh); // count read first
                 if (INTENT_SOURCE != null && fresh) {
                     // Under duplex: one recorded frame per FRESH deposit (≈ render
                     // cadence); a heartbeat re-sends the held values without advancing the cursor.
@@ -3554,7 +3632,7 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
                 }
                 ServerSnapshotFrame snap = latestSnapshot;
                 long droppedBefore = s.sendsDropped(); // Count only wire sends
-                s.sendIntent(aimDeg, ownFacingDeg, heldControls | abilityLocalBits, fireHeld, aimWorldX, aimWorldY,
+                s.sendIntent(aimDeg, ownFacingDeg, heldControls | abilityLocalBits | ownHoldFireBit, fireHeld, aimWorldX, aimWorldY,
                         liveSelectedGroup, liveAutofireMask, liveTargetWireId, fireEdgeSeq,
                         liveActiveTubeOrdinal, keyCodes, mouseButtons, controlKeys,
                         snap != null ? snap.simTick() : -1L);
@@ -3859,6 +3937,7 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
         // not delay the posture record the owner debriefs against).
         drainPostureBlock();
         if (engine == null || engine.isPaused()) {
+            publishAutofireFollow(false); // paused: NONE (no gun is called), so no stale block rides up
             return;
         }
         terrainLane.advance(engine); // Epoch compare = one volatile read; presentation only when terrain != none
@@ -3954,7 +4033,7 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
         // The tick recorder's frame sample, after every mailbox value
         // of this frame and BEFORE its reconcile; it hands the frame index off LAST (off = this one test).
         if (TickRecordPort.ring != null) {
-            tickSampler.frame(amount, heldControls | abilityLocalBits);
+            tickSampler.frame(amount, heldControls | abilityLocalBits | ownHoldFireBit);
         }
         if (DUPLEX) {
             // pt 10 deposit: this frame's input set is now coherent (aim/fire from the input phase
@@ -4190,6 +4269,7 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
             seatHud.sweepGone(engine);
             fighterHud.fighterFx.sweepGone(engine);
             fireLanes.sweepGone(engine);
+            ownStream.sweepGone(engine);
         }
         if (ownShip != null) {
             for (DamagingProjectileAPI p : engine.getProjectiles()) {
@@ -4704,11 +4784,37 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
         // established mapping (roster ABSENCE is the wire death contract), or an authoritative hull<=0
         // (never carried today; kept symmetric with the foe block below).
         ownEngineLane.endOwnLifeCarries(ownPose); // again AT the gate: a rebind since the sampler cannot skip the drop
+        if (ownShip == null || ownPose == null || !(ownPose.hitpoints() > 0f)) {
+            teleportLane.endOwnLife(); // the same live-row test, negated: no jump window or fence outlives the own life
+        }
         if (ownShip != null && ownPose != null && ownPose.hitpoints() > 0f) {
-            // Transit patience — while the own teleport-class system runs its jump
-            // window the hatch + step-rebase would fight the engine's own displacement; suspend
-            // both (pose only — hull mirror and every other lane keep running).
-            boolean ownJumpPatience = teleportLane.maintainOwnPatience(ownShip, snapshot.simTick());
+            // The own jump window (TeleportJumpLane#maintainOwnWindow): from the kit's own landing
+            // until the first own pose at or after the paired server marker, the hatch, the glide and
+            // the step-rebase would fight a displacement both engines run a few frames apart — suspend
+            // them (pose only — hull mirror and every other lane keep running), then true the pose
+            // with ONE snap on the closing frame. The fence clock is the own pose's OWN core tick off
+            // the frame's one age stamp, never the frame tick (a held own pose rides under an advanced
+            // frame tick); a torn or null stamp or an absent own id reads "not yet".
+            //
+            long ownCoreTick = TeleportJumpLane.ownCoreTick(frameAges, snapshot.simTick(), ownPose.entityId());
+            TeleportJumpLane.OwnJumpVerdict ownJump = teleportLane.maintainOwnWindow(ownShip,
+                    snapshot.simTick(), ownCoreTick);
+            // The wire-bound landing (OwnJumpBindLane): feeds its own-row ring, then on this frame's own
+            // edges binds the kit's landing to the server's derived one, trues it up once and draws the
+            // ghost there. After the window pass, so the kit's own landing is recorded first.
+            //
+            teleportLane.ownBind.frame(ownShip, ownPose, snapshot, ownCoreTick);
+            boolean ownJumpPatience = ownJump == TeleportJumpLane.OwnJumpVerdict.PATIENCE;
+            boolean ownJumpClose = ownJump == TeleportJumpLane.OwnJumpVerdict.CLOSE;
+            boolean ownFenceSnapped = false;      // the closing frame's one snap landed
+            float ownFenceSnapSu = Float.NaN;     // its size: the residual before it (NaN = unread, or no snap)
+            if (ownJumpClose) {
+                // The step-rebase baseline is from before the window (the detector sat suspended
+                // through it): re-seed it onto this post-jump pose BEFORE the own-velocity reconcile
+                // and the step-rebase below read it, or the jump's own velocity change books one
+                // false rebase per jump.
+                teleportLane.reseedStepBaseline(ownPose, snapshot.simTick());
+            }
             // While the own seat pilots a station module, the engine
             // re-derives its pose from the parent every frame (updateStationModuleLocations) —
             // position glide/hard-snap, step-rebase and velocity glide would fight that
@@ -4722,8 +4828,7 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
             if (freshSnapshot) {
                 ownEngineLane.updateOwnBurstLatch(ownShip, snapshot.simTick());
             }
-            boolean burstLive = BURST_EXEMPT_ENABLED
-                    && BurstWindowLaw.live(snapshot.simTick(), burstUntilTick);
+            boolean burstLive = teleportLane.burstWindowLive(ownShip, snapshot.simTick());
             // In TRANSIT the source hull is a wire-slaved
             // observer (server AI owns it; the xfer pin pump hard-pins its pose) — the soft
             // glide/rebase would fight the pin exactly like the jump/mount cases.
@@ -4771,7 +4876,7 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
                 // stratified by along-facing velocity. Fail-soft, measure-only (the
                 // glide cap below reads the sample EVERY frame; -1 = none this frame).
                 float ownGlideResid = -1f;
-                boolean ownReconEdge = false;
+                boolean ownReconEdge = ownJumpClose; // the fence snap is a known edge whatever its size
                 try {
                     Vector2f orLoc = ownShip.getLocation();
                     Vector2f orVel = ownShip.getVelocity();
@@ -4786,7 +4891,8 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
                         // latched cursor-teleport send) leaves the sums and maxes for the edge tokens;
                         // frames, back frames and snaps stay totals. An ordinary frame pays the gate's
                         // two compares only; the dive lookup, the volatile read and the clock run past it.
-                        if (OwnReconEdgeLaw.gate(orResid, ownPose.locY(), PredictKnobConfig.SNAP_DISTANCE)) {
+                        if (!ownJumpClose
+                                && OwnReconEdgeLaw.gate(orResid, ownPose.locY(), PredictKnobConfig.SNAP_DISTANCE)) {
                             long tpSend = TeleportCursorLane.lastSendNanos();
                             boolean tpLatched = OwnReconEdgeLaw.teleportLatched(tpSend,
                                     ownReconTeleportConsumedNanos, System.nanoTime());
@@ -4858,13 +4964,19 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
                 }
                 // The 5-arg overload returns the snap verdict — disclose it
                 // (the void 4-arg call swallowed own-ship 300-su snaps; see ownReconSnaps).
+                // The closing frame of the own jump window is snap-only: the residual snaps onto the
+                // authoritative pose whatever its size, never glides (and books as an edge snap below).
                 boolean ownSnapped = foeState.reconcilePosition(ownShip, ownPose.locX(),
-                        ownPose.locY(), tetherAlpha, false);
+                        ownPose.locY(), tetherAlpha, ownJumpClose);
                 if (ownSnapped) {
                     ownReconSnaps++;
                     if (ownReconEdge) {
                         ownReconEdgeSnaps++;
                     }
+                }
+                if (ownJumpClose) {
+                    ownFenceSnapped = ownSnapped;
+                    ownFenceSnapSu = ownGlideResid >= 0f ? ownGlideResid : Float.NaN;
                 }
                 // The haul-rate meter: su of own-pose
                 // correction applied per 0.5 s of settled gliding (max window kept) = the
@@ -4886,6 +4998,12 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
                     ownHaulWindowSu = 0f;
                     ownHaulWindowSec = 0f;
                 }
+            }
+            if (ownJumpClose) {
+                // Outside the mount / transit gate: the window closed either way, so its row and
+                // counts close too (no snap landed = the row prints no snap size).
+                teleportLane.noteOwnFenceClose(ownFenceSnapped, ownFenceSnapSu,
+                        TeleportJumpLane.facingDiffDeg(ownShip.getFacing(), ownPose.facing()));
             }
             float ownWireHp = ownPose.hitpoints();
             float ownHullTarget = ownDetLane.ownMirrorTarget(ownShip, ownWireHp, freshSnapshot);
@@ -4977,17 +5095,6 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
                 PilotWatchLog.info("predict killOwn: death edge DISARMED (module-mount gap) —"
                         + " absence not adjudicated (re-arms at the first alive own row)");
             }
-        }
-        // The own carrier's zero-flux band lift, on EVERY fed pass:
-        // no return lies between the reset hold above and the end of this method, and no fresh-frame
-        // flag gates it (the engine dissipates on every advance; one unlifted frame can cost the boost a
-        // second). It sits AFTER the own-flux and fire-lock pins (each writes the server's
-        // post-dissipation value, which can sit under the next advance's add line) and outside the
-        // own-row branches, so a frame without an own row still lifts. Silent on a pure vanilla window.
-        // The bound rides the step scale applied NOW (the servo's apply ran above, in
-        // measureFrameClock): the rails' price on every frame made a local vent about 62 ms longer.
-        if (!vanillaWindow) {
-            ownCarrierBandLift.advance(ownShip, clockServo.nextStepScale());
         }
 
         // Foe: dead-reckon + reconcile. NOTE the foe hull is deliberately NOT mirrored:
@@ -5328,7 +5435,8 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
                     // tick (369 fires measured, 32+ consecutive) and IS the felt yank:
                     // both sims run the same script, so suppress the write and let local converge
                     // naturally. Detector, baseline and meters keep running (the finally below).
-                    if (BURST_EXEMPT_ENABLED && BurstWindowLaw.live(simTick, burstUntilTick)) {
+                    // The window read is TeleportJumpLane#burstWindowLive: a teleport-class own system leaves it.
+                    if (teleportLane.burstWindowLive(own, simTick)) {
                         burstStep16Suppressed++;
                         step16SuppAuthStepHist[step16AuthStepBin(perTick)]++;
                         if (burstStep16Suppressed <= stepRebaseLogMax()) {
@@ -5393,7 +5501,7 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
             float preY = vel.y;
             // Item ④: fresh frames advance the above-cap persistence streak; a matured
             // streak takes the one-shot escape snap and this frame's reconcile write is done.
-            if (freshSnapshot && maintainGlideEscape(vel, preX, preY, ownPose, simTick)) {
+            if (freshSnapshot && maintainGlideEscape(own, vel, preX, preY, ownPose, simTick)) {
                 glideWasWriting = false;
                 return;
             }
@@ -5442,14 +5550,15 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
      * snapshot; the QUIET gate holds the streak while auth still maneuvers). Returns true when this
      * frame's write was the escape snap. Offline rows: verify-velocity-glide V9/V10.
      */
-    private boolean maintainGlideEscape(Vector2f vel, float preX, float preY,
+    private boolean maintainGlideEscape(ShipAPI own, Vector2f vel, float preX, float preY,
             ServerEntityPose ownPose, long simTick) {
         long dTicks = escapePrevSimTick == Long.MIN_VALUE ? 1L : simTick - escapePrevSimTick;
         escapePrevSimTick = simTick;
         // FREEZE the streak inside a live burst window — hold, don't advance, don't
         // fire. The parked-auth ESCAPE class (all 4 specimens OUTSIDE windows) keeps
         // its guard untouched; the counter discloses any in-window hold (never-conceal-desync).
-        if (BURST_EXEMPT_ENABLED && BurstWindowLaw.live(simTick, burstUntilTick)) {
+        // The window read is TeleportJumpLane#burstWindowLive: a teleport-class own system leaves it.
+        if (teleportLane.burstWindowLive(own, simTick)) {
             if (aboveCapTicks > 0L) {
                 burstEscapeFreezes++;
             }
@@ -5573,6 +5682,19 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
      */
     @Override
     public void processInputPreCoreControls(float amount, List<InputEventAPI> events) {
+        // The frame's clock law, first: it writes this frame's engine time multiplier.
+        clockServo.preStep(amount);
+        // A hit bracket left open by an earlier apply closes here, every frame and
+        // OUTSIDE the switch test below: a round tagged while the switch was on keeps its bracket after a flip
+        // to off, when the peek no longer runs. Nothing open = one field test; a fault is counted there.
+        ownStream.hitBracket.frameStep();
+        // The own-autofire stream's peek, next: it arms this frame's server cues before
+        // the player-ship controls and the engine advance, and ahead of every early return below (those frames
+        // still advance the engine's guns). Switch off and nothing owed = one volatile read and the three plain
+        // field tests of live(); a fault inside is counted there, never thrown.
+        if (ClientWireKnobs.ownStreamOn() || ownStream.live()) {
+            ownStream.peek(amount);
+        }
         // Wave-skip F11 collides with vanilla's hide-HUD
         // toggle (CombatState.hideHud, misc-input loop — it skips consumed events, and this
         // pre-core hook runs before it: the same seam ChatInputLaw's swallow already proves
@@ -6174,11 +6296,14 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
             cc.starsector.client.replica.OwnInputSample.logOwnKeyEdges(advFrames, controlKeys, emptyLevels);
         }
         if (INTENT_SOURCE != null) {
+            publishAutofireFollow(false);
             return; // Synthetic seat: the recording owns facing/heldControls (capture counters stay 0)
         }
         if (own == null) {
+            publishAutofireFollow(false);
             return;
         }
+        ownHoldFireBit = !xfer.ownTransit() && !ownKilled && own.isHoldFire() ? PilotIntentFrame.HOLD_FIRE : 0;
         // Transit input gate (a): the source hull is a
         // wire-slaved observer during TRANSIT, so the movement mask and the system hold-stretch
         // state go neutral instead of sampling the parked hull (idempotent every frame; the
@@ -6192,6 +6317,7 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
             // re-baseline the press relays so a state the WIRE wrote never reads as a local press.
             systemPressHold.forget();
             defensePressHold.forget();
+            publishAutofireFollow(false);
             return;
         }
         // Kit half: while ownKilled is latched the kit has no body its seat is flying —
@@ -6212,6 +6338,7 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
             ownEngineLane.resetOwnCharge(); // the charge resume's arm, hold and clock go neutral with the bit's other state
             systemPressHold.forget();
             defensePressHold.forget();
+            publishAutofireFollow(false);
             return;
         }
         // Capture the own ship's REAL A/D-driven heading so the server pins its copy
@@ -6275,6 +6402,9 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
         } catch (Throwable ignore) {
             // group/autofire read is presentation-side input; keep the prior values on any hiccup
         }
+        // The autofire-follow publish of a pass with a flown own body: the own
+        // autofire guns' calls recorded since the last pass become ONE immutable block (knob on), or NONE (knob off).
+        publishAutofireFollow(ClientWireKnobs.autofireFollow());
         // PINT v5: sample the engine's OWN ship-target designation each frame, exactly
         // like the group/autofire STATE reads above — the R-key pick the client engine already
         // accepted, never the raw key. Fail-soft: keep the prior designation on any hiccup.
@@ -6491,6 +6621,19 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
         } catch (Throwable t) {
             // capture is presentation-side input; never break the watch — keep the prior mask
         }
+    }
+
+    /**
+     * The one write of {@link #liveAutofireFollow}, once a
+     * {@link #captureOwnCommands} pass, through the coordinator's publish ({@link AutofireTargetCoordinator#publishFollow},
+     * which never throws). {@code live} = the follow knob is on AND the pass sampled a flown own body; false publishes
+     * NONE, so a synthetic, absent, parked or killed seat's calls never ride up (the epoch still advances).
+     * The pause gate calls it too (false: a paused frame publishes NONE), and
+     * each call moves {@link #autofireFollowPublishes} after the block, so the writer sends one publish at most once.
+     */
+    private void publishAutofireFollow(boolean live) {
+        liveAutofireFollow = afTargets.publishFollow(live);
+        autofireFollowPublishes++; // after the block: a count the writer reads covers the block it reads next
     }
 
     /**
@@ -7271,6 +7414,7 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
         // Discharge-reconcile state dies with the round —
         // sets/queues/ring/cache alongside the pairing deques above; cumulative counters persist.
         fireLanes.presentedOwnProj.clear();
+        ownStream.resetRound();
         fireLanes.adoptTreatmentQueue.clear();
         fireLanes.retireTreatmentQueue.clear();
         fireLanes.retiredRecentRing.clear();
@@ -8097,6 +8241,7 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
         logFoeManeuverMeter(where); // Foe maneuver-command line, when the lane is on
         logFoeFluxMeter(where); // Foe flux line, when the lane is on
         logFoeAutofireMeter(where); // Foe autofire line, when the lane is on
+        afTargets.logFollowMeter(where); // The seat's autofire-follow counts line, always on (zeros with the knob OFF)
         logFoeSelectionMeter(where); // Foe selected-group line, when the lane is on
         logSameSideHoldMeter(where); // same-side fire-only hold line (always on)
         logFoeShieldMeter(where); // Foe shield + own-agreement line, when the lane is on
@@ -8352,8 +8497,7 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
                 + " predict_own_flux_gap_max_frac=" + String.format(java.util.Locale.ROOT, "%.4f", ownFluxGapMaxFrac)
                 + " predict_own_flux_gap_mean_frac=" + String.format(java.util.Locale.ROOT, "%.4f",
                         ownFluxGapSamples == 0L ? 0.0 : ownFluxGapSumFrac / ownFluxGapSamples)
-                + " predict_own_overload_restart_suppressed=" + ownOverloadRestartSuppressed
-                + " predict_own_carrier_band_lifts=" + ownCarrierBandLift.lifts());
+                + " predict_own_overload_restart_suppressed=" + ownOverloadRestartSuppressed);
     }
 
     /**
@@ -8406,7 +8550,8 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
                 + " engine_state_mask_fork_ent_ticks=" + engineStateMaskForkEntTicks
                 + compDmgShield.meterTokens()
                 + godMirror.meterTokens() // Cumulative, silent when foeEngineState=off
-                + FighterFlameoutClassLaw.meterTokens(this)); // the fighter flameout-class tokens
+                + FighterFlameoutClassLaw.meterTokens(this) // the fighter flameout-class tokens
+                + FighterLiftoffClassLaw.meterTokens(this)); // the fighter lift-off bind meter
     }
 
     /**
@@ -8880,7 +9025,7 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
         // Rider: symmetric with the init latch — a
         // process-wide static must not outlive the served window (a later vanilla mission in the
         // same JVM would field no fighters); FIRST statement so no flush below can skip it.
-        com.fs.starfarer.combat.entities.ship.A.B.REFIT_MODE_ADVANCE = false;
+        com.fs.starfarer.combat.entities.ship.oOOO.C.REFIT_MODE_ADVANCE = false;
         bayKillSwitchLatched = false; // the live mirror follows the engine static, same statement order
         cc.starsector.client.luna.LunaSyncState.markRestorePending(); // MARK only: the watchdog exits run off the game thread
         // Same law for the vanilla mote table — the served window's generator pin
@@ -8925,6 +9070,7 @@ public class PredictReconcileCombatPlugin extends BaseEveryFrameCombatPlugin {
         // The two emits teardown MISSED — with them, EVERY end path (combat
         // over, ops-GUI End match, window close, staleness) flushes the full meter set.
         prior.logFireMeter("teardown");
+        prior.ownStream.logDoorAtTeardown(); // the stream door's counters: a match with no flip or wrap never printed them
         // Flush the tail aim-rebase phase (rows are F9-fenced; with
         // zero markers this one row spans the whole run — a live positive control per watch).
         prior.fireLanes.aimRebase.closeAimRebasePhase("teardown", prior.lastSnapshotSimTick);

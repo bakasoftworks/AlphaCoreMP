@@ -71,6 +71,16 @@ final class PilotCommandApplier {
     private Method ventWitnessMethod;
     private int ventWitnessLookups; // getMethod resolutions run (one per tracker class change)
     private int ventWitnessReadErrors; // absent getter, a throw or a non-Number read (log once, then count)
+    /**
+     * The hold-fire handles ({@link #applyHoldFireBit}): the hull's own {@code setHoldFire(boolean)} and
+     * {@code isHoldFire()}, resolved together for {@code holdFireSetterClass}; null methods with a non-null class =
+     * resolved and absent (the lane is unexpressed for that class). Sim thread only.
+     * The reader = the read-compare form
+     */
+    private Class<?> holdFireSetterClass;
+    private Method holdFireSetterMethod;
+    private Method holdFireReaderMethod;
+    private int holdFireSetterErrors; // an absent handle or a resolve throw (log once, then count)
     private final Method shipGetSystem; // nullable: ship-system view unavailable
     private final Method systemGetState; // nullable: ship-system view unavailable
     private final Method systemIsActive; // nullable: ship-system view unavailable
@@ -274,6 +284,8 @@ final class PilotCommandApplier {
         if (state.refieldGateHolds(frame.frameSeq(), simTick, frame.shipId())) {
             return PilotApplyResult.rejected();
         }
+        // The frame is applied: its echo age feeds the seat's hop-track window (applied frames only).
+        state.recordIntentEcho(simTick, frame.frameSeq());
         int held = frame.heldControls();
         // W3 drone-orbit Shape 1: while the station's own ring
         // drives this armed drone seat, the movement lane yields wholesale (mask zeroed
@@ -369,6 +381,12 @@ final class PilotCommandApplier {
         // and R-key ship target designation (read-compare-issue), BEFORE the fire lanes
         // (a designated target this frame is visible to the engine's own autofire preference).
         boolean retreatIssued = applyRetreatBit(ship, held, state);
+        // The hold-fire level (bit 21), read-compare-write, withheld with the
+        // shape trio while the mask-staleness gate holds (the refield gate already returned above). A statement, like
+        // the shield/pull-back lanes below.
+        if (!maskGateHolds) {
+            applyHoldFireBit(ship, held, state);
+        }
         boolean targetApplied = applyShipTarget(ship, frame);
         // Shield bit-10 / bit-11 cloak dispatch (the phase-guard slot
         // routes cloak hulls to the mismatch-edge cloak lane, shield hulls to the shield press law).
@@ -1326,6 +1344,70 @@ final class PilotCommandApplier {
     }
 
     /**
+     * The HOLD-FIRE level (wire bit 21, {@code PilotIntentFrame.HOLD_FIRE}): the pilot's hold-fire state written to
+     * the seat's OWN hull through the engine's own {@code ShipAPI.setHoldFire(boolean)}, READ-COMPARE-WRITE: each
+     * applied frame reads the hull's own {@code isHoldFire()} and writes only where it differs from the level.
+     * WHY the hull's flag is the lane's only memory, with no stored last level: the
+     * engine has a second writer this applier never issues, the HOLD_FIRE command's toggle,
+     * and the engine's own AI issues it whenever it finds the flag set.
+     * A grace / transit AI pinned on a seat hull
+     * therefore clears a held level behind the lane, and a change-only
+     * lane would never write it back. Read-compare converges on the pilot's level at the next applied frame after
+     * ANY writer, and a fresh hull, a re-point and a hull loss need no reset. The setter is a plain field write;
+     *a station's modules read the base's flag, so the
+     * write on the base covers them (a seat hull is a base: a module's own read ORs its parent's flag and would
+     * never converge). Withheld under the refield gate (the whole apply returns before this lane) and the
+     * mask-staleness gate (the caller's guard). Both handles are resolved off the hull's runtime class on first
+     * need and cached with that class (the vent witness idiom); a class missing either leaves the lane unexpressed
+     * (counted, one bounded line). A throw out of either call writes nothing; the next applied frame retries.
+     * Sim cost: one reflective boolean read per applied frame per seat. Meter: {@code state.holdFireWrites}, no
+     * line per edge.
+     *
+     */
+    private void applyHoldFireBit(Object ship, int held, PilotApplyState state) {
+        Method setter = holdFireSetterFor(ship);
+        Method reader = holdFireReaderMethod;
+        if (setter == null || reader == null) {
+            return; // fail-closed: the lane is unexpressed for this hull class (counted at the resolve)
+        }
+        boolean level = (held & cc.starsector.server.runtime.PilotIntentFrame.HOLD_FIRE) != 0;
+        Object hullHolds = invoke(reader, ship, "ShipAPI.isHoldFire");
+        if (hullHolds instanceof Boolean && ((Boolean) hullHolds).booleanValue() == level) {
+            return;
+        }
+        invoke(setter, ship, "ShipAPI.setHoldFire", Boolean.valueOf(level));
+        state.holdFireWrites++;
+    }
+
+    /**
+     * The hull class's {@code setHoldFire(boolean)}, resolved once per runtime class (another class re-resolves)
+     * together with its {@code isHoldFire()} ({@code holdFireReaderMethod}); null = either one absent or
+     * unresolvable for that class, counted with the first failure printed as one bounded line.
+     *
+     */
+    private Method holdFireSetterFor(Object ship) {
+        Class<?> cls = ship.getClass();
+        if (cls != holdFireSetterClass) {
+            holdFireSetterClass = cls;
+            holdFireSetterMethod = null;
+            holdFireReaderMethod = null;
+            try {
+                Method r = cls.getMethod("isHoldFire");
+                Method m = cls.getMethod("setHoldFire", boolean.class);
+                r.setAccessible(true);
+                m.setAccessible(true);
+                holdFireReaderMethod = r;
+                holdFireSetterMethod = m;
+            } catch (Exception e) {
+                if (holdFireSetterErrors++ == 0) {
+                    System.out.println("pilot-hold-fire handles unresolved n=1 err=" + e.getClass().getSimpleName());
+                }
+            }
+        }
+        return holdFireSetterMethod;
+    }
+
+    /**
      * R-key target designation apply — resolve the wire-carried target id and drive the
      * owned hull's {@code shipTarget} through the SETTER (never a field write: {@code setShipTarget}
      * re-derives {@code lastFriendlyTarget}, and every authoritative consumer — missile launch-lock,
@@ -2002,6 +2084,17 @@ final class PilotCommandApplier {
         return ship == null ? -1 : groupOrdinalForMountOnShip(ship, mountIndex);
     }
 
+    /**
+     * {@link #weaponGroupOrdinalForMount} plus the owning group's live autofire state, in ONE read for the
+     * post-step discharge dispatch: -1 when unresolvable (unknown ship included), else the same ordinal with
+     * bit 30 set when that group answers {@code isAutofiring()}. Body + packing law in
+     * {@link MountProbeLane#groupOrdinalAndAutofireForMountOnShip}.
+     */
+    public int weaponGroupOrdinalAndAutofireForMount(long shipId, int mountIndex) {
+        Object ship = shipForWireIdOrNull(shipId);
+        return ship == null ? -1 : mountProbes.groupOrdinalAndAutofireForMountOnShip(ship, mountIndex);
+    }
+
     // ---- mount-probe family delegates: the bodies live in MountProbeLane; these keep
     // EngineCombatBinding and PCA's own callers source-compatible. ----
 
@@ -2069,6 +2162,16 @@ final class PilotCommandApplier {
     /** Delegate — body + law in {@link MountProbeLane#mountFireDriverForShip}. */
     public PilotApplyState.MountFireDriver mountFireDriverForShip(final long shipId) {
         return mountProbes.mountFireDriverForShip(shipId);
+    }
+
+    /** Delegate — body + law in {@link MountProbeLane#chargeLedgerTick}. */
+    void chargeLedgerTick(long simTick, float stepAmount) {
+        mountProbes.chargeLedgerTick(simTick, stepAmount);
+    }
+
+    /** Delegate — body + law in {@link MountProbeLane#chargeLedgerTokens}. */
+    String chargeLedgerTokens() {
+        return mountProbes.chargeLedgerTokens();
     }
 
     /** Delegate — body + law in {@link MountProbeLane#fireClassSnapshotForShip}. */

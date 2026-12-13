@@ -840,7 +840,10 @@ final class ConstructionPresentLane {
     private static final class ConstructionBurst extends ThreatShipConstructionScript {
 
         ConstructionBurst(String hullVariantId, ShipAPI carrier, float fadeInTime) {
-            super(hullVariantId, carrier, 0f, fadeInTime);
+            // The superclass reads the hull CR only in spawnShip, which this
+            // class empties, so it is inert here; -1 = "keep the base CR", the value vanilla's own five-argument
+            // spawn passes and the swarm's construction data defaults to (the CR is the server's, off the wire).
+            super(hullVariantId, -1f, carrier, 0f, fadeInTime);
         }
 
         /** Never spawns: the hull replica is minted from its wire growth row. */

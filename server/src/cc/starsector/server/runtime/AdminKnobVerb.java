@@ -10,6 +10,9 @@ package cc.starsector.server.runtime;
  * block to every live session ({@link PilotIntentDatagramServer#respoolPostureBlockToAll}) so
  * the flip lands mid-match on each seat's next combat poll. The first knob is the foe-cloak lead/wait A/B.
  *
+ * A FLIP of {@link WireKnob#OWN_AUTOFIRE_STREAM} (an accepted set
+ * that changed its value) also fans ONE fixed room-wide server line,
+ * {@code own autofire: server stream <word>}, to every seat; any other set answers the typer alone.
  */
 final class AdminKnobVerb {
 
@@ -57,6 +60,13 @@ final class AdminKnobVerb {
         }
         int was = WireKnobState.set(knob, value);
         int seats = door == null ? 0 : door.respoolPostureBlockToAll();
+        // The own-autofire stream changes how every seat's own shots
+        // land, so its flip is said to the whole room (seat 0 = the room-wide server line), not only in the
+        // typer's receipt. The text is three fixed words (never typed text); `was` is the value before this
+        // set, so a same-value set fans nothing and a repeated set is no room-wide chat lever.
+        if (knob == WireKnob.OWN_AUTOFIRE_STREAM && was != value && door != null) {
+            door.fanServerChat(0, "own autofire: server stream " + knob.choiceName(value));
+        }
         // A terrain knob flipped one at a time still re-stats the live
         // ships on the serve (the /terrain verb's own path does the same once for the pair)
         int ships = knob == WireKnob.TERRAIN || knob == WireKnob.TERRAIN_LEVEL

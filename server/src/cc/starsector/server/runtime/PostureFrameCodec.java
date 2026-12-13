@@ -72,13 +72,13 @@ public final class PostureFrameCodec {
     /** Fixed zero-padded UTF-8 buffer for the experiment tag (cap = the plan D4 ≤64). */
     public static final int TAG_BUFFER_BYTES = 64;
     /** Schema 2: {@link WireKnob#KNOB_SLOTS} slots of (u8 id, u8 value), zero past knobCount. */
-    public static final int KNOB_BUFFER_BYTES = WireKnob.KNOB_SLOTS * 2; // 16
+    public static final int KNOB_BUFFER_BYTES = WireKnob.KNOB_SLOTS * 2; // 18
     /** flags(1B) + knobCount(u16, ≤ KNOB_SLOTS) + tagLen(1B) + tag buffer + knob buffer. */
     public static final int BLOCK_PAYLOAD_BYTES =
-            1 + Short.BYTES + 1 + TAG_BUFFER_BYTES + KNOB_BUFFER_BYTES; // 84
+            1 + Short.BYTES + 1 + TAG_BUFFER_BYTES + KNOB_BUFFER_BYTES; // 86
     /** Fixed block frame width: header + payload + CRC32 trailer. */
     public static final int BLOCK_FRAME_BYTES =
-            HEADER_BYTES + BLOCK_PAYLOAD_BYTES + Integer.BYTES; // 98
+            HEADER_BYTES + BLOCK_PAYLOAD_BYTES + Integer.BYTES; // 100
 
     /** Raw digest width (SHA-256), both echo hashes. */
     public static final int HASH_BYTES = 32;
@@ -286,8 +286,10 @@ public final class PostureFrameCodec {
     }
 
     /**
-     * Read exactly one {@code PSTB} from {@code in} (game-free tests / round-trip verifier; the
-     * live client reads it via the mirrored {@code ClientPostureBlockReader} off its demux).
+     * Read exactly one live-width {@code PSTB} from {@code in} (game-free tests; the synthetic seat's down-family
+     * walk, for a PSTB behind another family frame; a recorded reel reads through
+     * {@link #readBlockRecorded}; the live client reads it via the mirrored {@code ClientPostureBlockReader}
+     * off its demux).
      * Returns {@code null} at a clean end of stream; fail-closed otherwise.
      */
     public static PostureBlock readBlock(InputStream in) throws IOException {
@@ -303,15 +305,99 @@ public final class PostureFrameCodec {
         return decodeBlock(frame);
     }
 
-    /** Decode + validate one full {@code PSTB} frame (fail-closed; verifier + read path). */
+    /** Decode + validate one full live-width {@code PSTB} frame (fail-closed; exactly {@link #BLOCK_FRAME_BYTES}). */
     public static PostureBlock decodeBlock(byte[] frame) throws IOException {
         Objects.requireNonNull(frame, "frame");
         if (frame.length != BLOCK_FRAME_BYTES) {
             throw new IOException("posture block frame must be " + BLOCK_FRAME_BYTES
                     + " bytes, got " + frame.length);
         }
+        return decodeBlockAtSlots(frame, WireKnob.KNOB_SLOTS);
+    }
+
+    /** Schema-2 block width less its knob buffer: header + flags + knobCount + tagLen + tag buffer + CRC32. */
+    private static final int BLOCK_FIXED_BYTES =
+            HEADER_BYTES + 1 + Short.BYTES + 1 + TAG_BUFFER_BYTES + Integer.BYTES; // 82
+    /** The narrowest recorded knob buffer {@link #decodeBlockRecorded} lifts: the block's birth width. */
+    private static final int RECORDED_MIN_KNOB_SLOTS = 8;
+
+    /**
+     * Decode a {@code PSTB} frame RECORDED in a reel, whose knob buffer
+     * may be narrower than live: schema 2 grew its buffer from 8 to {@link WireKnob#KNOB_SLOTS} slots without a
+     * schema bump, so a recording made before the last knob holds a narrower block. The width says the slot
+     * count {@code s = (frame.length - 82) / 2}; {@code s} must be whole and inside
+     * {@code 8..}{@link WireKnob#KNOB_SLOTS}, else refused. {@code s == KNOB_SLOTS} decodes exactly as
+     * {@link #decodeBlock} (a knob-less block stays knob-less). A narrower frame decodes under every live law at
+     * its own width (magic, type, schema, flags, tag, {@code knobCount <= s}, zero padding, CRC over its own
+     * width, {@link #knobPairsError}), then gains {@code (id, defaultChoice)} for each registered knob id ABOVE
+     * its highest carried id, in ascending id order: those are the ids its narrower table could not hold. A gap
+     * below the highest carried id is never filled; a narrow frame carrying no knob reads highest 0 and gains every
+     * registered id (ONE rule with the kit's reel lift, which writes the same pairs). Value domain: ids 1..the highest
+     * registered id, each value = that knob's choice index. Offline readers only; the live decode stays
+     * {@link #decodeBlock}.
+     */
+    public static PostureBlock decodeBlockRecorded(byte[] frame) throws IOException {
+        Objects.requireNonNull(frame, "frame");
+        int knobBytes = frame.length - BLOCK_FIXED_BYTES;
+        int slots = knobBytes / 2;
+        if (knobBytes < 0 || knobBytes % 2 != 0 || slots < RECORDED_MIN_KNOB_SLOTS
+                || slots > WireKnob.KNOB_SLOTS) {
+            throw new IOException("recorded posture block frame width " + frame.length
+                    + " is not a schema-2 block of " + RECORDED_MIN_KNOB_SLOTS + ".." + WireKnob.KNOB_SLOTS
+                    + " knob slots");
+        }
+        if (slots == WireKnob.KNOB_SLOTS) {
+            return decodeBlock(frame);
+        }
+        PostureBlock narrow = decodeBlockAtSlots(frame, slots);
+        int[] carried = narrow.knobPairs();
+        // ONE rule with the kit's reel lift, CcwrDownFeed.liftLegacyPostureFrame: a narrow
+        // frame carrying no knob reads highest carried id 0, so it gains every registered id.
+        int highest = carried.length == 0 ? 0 : carried[carried.length - 2];
+        int maxId = 0;
+        for (WireKnob k : WireKnob.values()) {
+            maxId = Math.max(maxId, k.id());
+        }
+        int[] merged = Arrays.copyOf(carried, 2 * WireKnob.values().length);
+        int at = carried.length;
+        for (int id = highest + 1; id <= maxId; id++) {
+            WireKnob k = WireKnob.byId(id);
+            if (k != null) {
+                merged[at++] = id;
+                merged[at++] = k.defaultChoice();
+            }
+        }
+        return new PostureBlock(narrow.experimentTag(), Arrays.copyOf(merged, at));
+    }
+
+    /**
+     * Read one RECORDED {@code PSTB} for an offline reel reader: the frame
+     * is the REST of {@code in}, decoded by {@link #decodeBlockRecorded}. A schema-2 frame does not carry its own
+     * width, and a recorded PSTB always rides alone in its DOWN record, so the record's end is the frame's end;
+     * a PSTB followed by other bytes in one payload is therefore refused as off-width. Returns {@code null} when
+     * {@code in} is already empty (the clean-end contract of {@link #readBlock}); fail-closed otherwise. The read
+     * takes at most {@code BLOCK_FRAME_BYTES + 1} bytes of that rest: a wider remainder reads as an odd knob buffer,
+     * refused off-width without being allocated whole; a remainder at or under the live width reads whole.
+     */
+    public static PostureBlock readBlockRecorded(InputStream in) throws IOException {
+        Objects.requireNonNull(in, "in");
+        byte[] frame = in.readNBytes(BLOCK_FRAME_BYTES + 1);
+        if (frame.length == 0) {
+            return null;
+        }
+        return decodeBlockRecorded(frame);
+    }
+
+    /**
+     * The one schema-2 block law at a knob buffer of {@code slots} pairs
+     * (live = {@link WireKnob#KNOB_SLOTS}); the caller has already proved
+     * {@code frame.length == 82 + 2 * slots}, so the CRC32 trailer sits at {@code frame.length - 4}.
+     */
+    private static PostureBlock decodeBlockAtSlots(byte[] frame, int slots) throws IOException {
+        int knobBufferBytes = slots * 2;
+        int payloadBytes = 1 + Short.BYTES + 1 + TAG_BUFFER_BYTES + knobBufferBytes;
         CRC32 crc = new CRC32();
-        crc.update(frame, 0, HEADER_BYTES + BLOCK_PAYLOAD_BYTES);
+        crc.update(frame, 0, HEADER_BYTES + payloadBytes);
         int expectedCrc = (int) crc.getValue();
         int off = 0;
         int magic = getInt(frame, off); off += 4;
@@ -333,7 +419,7 @@ public final class PostureFrameCodec {
                     + Integer.toHexString(flags));
         }
         int knobCount = getUnsignedShort(frame, off); off += 2;
-        if (knobCount > WireKnob.KNOB_SLOTS) {
+        if (knobCount > slots) {
             throw new IOException("posture block knobCount out of range: " + knobCount);
         }
         String tag = readTagBuffer(frame, off);
@@ -347,13 +433,13 @@ public final class PostureFrameCodec {
         for (int i = 0; i < pairs.length; i++) {
             pairs[i] = frame[off + i] & 0xFF;
         }
-        for (int i = pairs.length; i < KNOB_BUFFER_BYTES; i++) {
+        for (int i = pairs.length; i < knobBufferBytes; i++) {
             if (frame[off + i] != 0) {
                 throw new IOException("posture block nonzero padding past knobCount=" + knobCount
                         + " at knob byte " + i);
             }
         }
-        off += KNOB_BUFFER_BYTES;
+        off += knobBufferBytes;
         String badKnobs = knobPairsError(pairs);
         if (badKnobs != null) {
             throw new IOException("posture block knobs invalid: " + badKnobs);

@@ -74,6 +74,7 @@ public final class WeaponChargeupPreAdvance {
     private static final java.util.Map<Class<?>, String> UNBOUND = new java.util.IdentityHashMap<>();
     private static long writes;
     private static long roundWrites;
+    private static long liveReadFaults;
 
     private WeaponChargeupPreAdvance() {
     }
@@ -253,6 +254,70 @@ public final class WeaponChargeupPreAdvance {
     /** Cumulative writes since boot (test/diagnostic read; never reset). */
     public static long writes() {
         return writes;
+    }
+
+    /**
+     * The machine's LIVE chargeTime in machine-seconds, read through the existing binding: the
+     * weapon's chargeup between bursts, 0 inside a burst>1 weapon's burst (the tracker zeroes it for
+     * the burst). NaN when the weapon is null, its class is UNBOUND, its tracker or machine is
+     * absent, or any read throws. A failure here never unbinds and never logs: the serve-tick
+     * {@link #preAdvance} owns the bind verdict; this read only answers NaN, which the
+     * {@link ChargeCadenceLedger} treats as "nothing to gate". Each throw counts into
+     * {@link #liveReadFaults()}. A class that never bound re-resolves on each call; the ledger reads
+     * only weapons holding an entry, which a pre-pay opens.
+     *
+     */
+    public static float liveChargeTime(Object weapon) {
+        if (weapon == null) {
+            return Float.NaN;
+        }
+        Class<?> cls = weapon.getClass();
+        if (UNBOUND.containsKey(cls)) {
+            return Float.NaN;
+        }
+        try {
+            Binding b = bindingFor(cls);
+            Object tracker = b.tracker.get(weapon);
+            Object machine = tracker == null ? null : b.machine.get(tracker);
+            return machine == null ? Float.NaN : b.chargeTime.getFloat(machine);
+        } catch (Throwable t) {
+            liveReadFaults++;
+            return Float.NaN;
+        }
+    }
+
+    /**
+     * {@link #liveChargeTime} for the charge-cadence ledger's own read. NaN only where there is
+     * nothing to gate: a null weapon, or an UNBOUND class (the server runs that weapon's own
+     * chargeup). A read that fails on any other class (a throw, an absent tracker or machine)
+     * THROWS, so the ledger drops that weapon's entry and counts {@code chg_faults}: the NaN answer
+     * opened the gate with no count.
+     */
+    public static float liveChargeTimeOrThrow(Object weapon) {
+        if (weapon == null) {
+            return Float.NaN;
+        }
+        Class<?> cls = weapon.getClass();
+        if (UNBOUND.containsKey(cls)) {
+            return Float.NaN;
+        }
+        Object machine;
+        try {
+            Binding b = bindingFor(cls);
+            Object tracker = b.tracker.get(weapon);
+            machine = tracker == null ? null : b.machine.get(tracker);
+            if (machine != null) {
+                return b.chargeTime.getFloat(machine);
+            }
+        } catch (Throwable t) {
+            throw new IllegalStateException("chargeTime-unreadable", t);
+        }
+        throw new IllegalStateException("chargeTime-machine-absent");
+    }
+
+    /** Throws {@link #liveChargeTime} answered NaN for, since boot (never reset). */
+    public static long liveReadFaults() {
+        return liveReadFaults;
     }
 
     /** Null while no weapon class has fail-closed; else the first class's loud reason. */

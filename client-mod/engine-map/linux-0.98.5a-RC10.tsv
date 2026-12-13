@@ -1,0 +1,52 @@
+# cc-engine-map v1
+# id=linux-0.98.5a-RC10
+# game=0.98.5a-RC10
+# source=bc886c6a1fc7af9ac47c66d4f8b967c6eb32fd8d42d14e2ec65bfd46b2ae80ed
+# target=49feaeff0748187cfa51f0e4dd639b61d5c310cdd94b734b33ec15929d40ba97
+# columns: class<TAB>win-internal<TAB>linux-internal | <kind><TAB>win-owner<TAB>name<TAB>win-desc<TAB>linux-name | touched<TAB>mod-class-internal
+# kind = static-method | method | static-field | field (the static bit decides the probe's lookup: findStatic / findVirtual / findStaticGetter / findGetter)
+# A Linux descriptor = the Windows descriptor mapped through the class rows. Keys are exact, case-sensitive internal names.
+class	com/fs/starfarer/String/oO0O	com/fs/starfarer/O0OO/M
+class	com/fs/starfarer/combat/B	com/fs/starfarer/combat/OoOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOO
+class	com/fs/starfarer/combat/B$o	com/fs/starfarer/combat/OoOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOO$o
+class	com/fs/starfarer/combat/ai/M	com/fs/starfarer/combat/ai/do
+class	com/fs/starfarer/combat/entities/ship/oOOO/C	com/fs/starfarer/combat/entities/ship/super/Object
+class	com/fs/starfarer/combat/entities/ship/oOOO/int	com/fs/starfarer/combat/entities/ship/super/oooOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOO
+class	com/fs/starfarer/combat/entities/ship/oOOO/o0OO	com/fs/starfarer/combat/entities/ship/super/class
+class	com/fs/starfarer/combat/float	com/fs/starfarer/combat/K
+class	com/fs/starfarer/combat/new/B	com/fs/starfarer/combat/B/new
+class	com/fs/starfarer/combat/new/floatsuper	com/fs/starfarer/combat/B/b
+class	com/fs/starfarer/combat/oOOO	com/fs/starfarer/combat/A
+class	com/fs/starfarer/combat/systems/Q	com/fs/starfarer/combat/systems/interface
+class	com/fs/starfarer/loading/B	com/fs/starfarer/loading/OoOO
+class	com/fs/starfarer/loading/specs/O00o	com/fs/starfarer/loading/specs/g
+class	com/fs/starfarer/loading/specs/d	com/fs/starfarer/loading/specs/dosuper
+class	com/fs/starfarer/loading/specs/ifsuper	com/fs/starfarer/loading/specs/a
+class	com/fs/starfarer/o0OO/OoOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOO/return	com/fs/starfarer/class/new/return
+class	com/fs/starfarer/ui/c	com/fs/starfarer/ui/OO0o
+class	com/fs/starfarer/ui/interfacenew	com/fs/starfarer/ui/z
+class	sound/new	sound/B
+static-field	com/fs/starfarer/combat/B$o	String	Lcom/fs/starfarer/combat/B$o;	Ô00000
+static-field	com/fs/starfarer/combat/B$o	Ò00000	Lcom/fs/starfarer/combat/B$o;	new
+static-method	com/fs/starfarer/combat/entities/ship/oOOO/o0OO	o00000	(Lcom/fs/starfarer/loading/specs/d;Lorg/lwjgl/util/vector/Vector2f;FLorg/lwjgl/util/vector/Vector2f;)V	super
+static-method	com/fs/starfarer/loading/B	o00000	()Ljava/util/List;	super
+static-method	com/fs/starfarer/loading/B	o00000	(Lcom/fs/starfarer/loading/specs/HullVariantSpec;Z)V	super
+static-method	com/fs/starfarer/loading/B	o00000	(Ljava/lang/String;)Lcom/fs/starfarer/loading/specs/HullVariantSpec;	super
+static-method	com/fs/starfarer/loading/B	Ô00000	(Ljava/lang/String;)Z	String
+static-method	com/fs/starfarer/loading/specs/d	o00000	(Lorg/json/JSONObject;)Lcom/fs/starfarer/loading/specs/d;	super
+static-method	com/fs/starfarer/settings/StarfarerSettings	ö00000	(Ljava/lang/String;)F	if
+static-method	sound/new	ö00000	()Lsound/new;	if
+method	com/fs/starfarer/combat/B	OO0000	(Z)V	for
+method	com/fs/starfarer/combat/B	ÓÔO000	()Lcom/fs/starfarer/combat/B$o;	Object.for
+method	sound/new	new	(IIII)V	Ò00000
+method	sound/new	oO0000	()Z	do
+touched	cc/starsector/client/BootVariantRegistry
+touched	cc/starsector/client/BootVariantRegistry$Registry
+touched	cc/starsector/client/DepartedBodyReleaseLane$EngineReach
+touched	cc/starsector/client/FighterWingHudLane$EngineReach
+touched	cc/starsector/client/MatchOverLane
+touched	cc/starsector/client/MissileSplitLane
+touched	cc/starsector/client/PredictReconcileCombatPlugin
+touched	cc/starsector/client/SoundReinitAdapter
+touched	cc/starsector/client/TeleportCursorLane
+touched	cc/starsector/client/TransferManagerAdapter

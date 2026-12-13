@@ -2,6 +2,7 @@ package cc.starsector.client;
 
 import java.util.ArrayList;
 
+import com.fs.starfarer.api.combat.CombatEntityAPI;
 import com.fs.starfarer.api.combat.MutableStat;
 
 /**
@@ -35,6 +36,17 @@ import com.fs.starfarer.api.combat.MutableStat;
  * isolation idiom). Every log/HUD string literal is byte-identical to the pre-extraction PRCP —
  * servo-guard.ps1 and verify-servo-replay.ps1 parse the servo-trace and clock-meter lines
  * column-exact. Zero policy change.
+ *
+ * <p>THE PER-FRAME LAW'S SEAM. The average above answers a frame-rate change seconds
+ * late: in an uncapped window the engine credits a 1-2 ms frame 1.852 or 2.000 ms whatever it took, so a change
+ * of frame rate ran this whole engine up to 10 % fast or slow for about 4 s. {@link #preStep}, called first in
+ * the pre-core input hook, hands such a window to {@link ClockFrameLaw}: inside its regime every frame is
+ * stepped by its own wall time (the gap between two {@link ClockFrameStamp} stamps), written to the same stat
+ * BEFORE the engine reads it. The average keeps measuring every frame there and is not applied; it takes the
+ * stat back at the hook where the regime ends. Outside the regime the code above runs as it always did: a
+ * window that never credits under the law's gate gets no stamp plugin and pays a few field tests and the
+ * law's floor-credit test (two float compares) a frame. Switch: {@code -Dcc.predict.clockFrameLaw=floor|all|off} (default {@code floor};
+ * {@code all} governs every window and is for tests until a real window has measured it).
  */
 final class ClockServoLane {
 
@@ -116,14 +128,104 @@ final class ClockServoLane {
     /** One-shot first-sight log latch for the scrub (the counter keeps running). */
     private boolean timeMultScrubLogged;
 
+    // ---------------------------------------------------------------- the per-frame clock law's seam state
+
+    /** The per-frame law's switch: {@code floor} (default), {@code all} or {@code off}; read once a combat. */
+    private static final String FRAME_LAW_PROP = "cc.predict.clockFrameLaw";
+    private static final double NANOS_TO_SEC = 1.0e-9d;
+    /** One line a JVM for a switch word that is none of the three. */
+    private static boolean frameLawUnknownWordLogged;
+
+    /** The seam's wall clock: {@code System.nanoTime()} in the game; the rows' rig injects its own. */
+    interface NanoClock {
+        long nanos();
+    }
+
+    private static final NanoClock SYSTEM_CLOCK = new NanoClock() {
+        @Override
+        public long nanos() {
+            return System.nanoTime();
+        }
+    };
+
+    /** The clock of the hook's and the advance side's phase stamps (never the law's: its clock is the stamp). */
+    NanoClock frameClock = SYSTEM_CLOCK;
+
+    /** The per-frame law (pure; its state is one combat's). */
+    private final ClockFrameLaw frameLaw;
+    private final String frameModeWord;   // the rows' mode= token: floor, all or off
+    private final boolean frameFloorMode; // the stamp plugin waits for a floor credit (else: the first hook)
+    /** False = {@link #preStep} returns at once: the switch or the servo is off, three faults, or torn down. */
+    private boolean frameArmed;
+    /** The early stamp, null until the law first needs it (a window that never credits under the gate: never). */
+    private ClockFrameStamp stamp;
+    private CombatEntityAPI stampEntity;
+    /** The law's regime as of the last hook: true = the hook owns the stat and the average is not applied. */
+    private boolean frameRegime;
+    /** The multiplier the hook wrote for the frame in flight; NaN = it wrote none. */
+    private float hookMult = Float.NaN;
+    /** The frame in flight was stepped by its own wall time (read off the law right after its decide). */
+    private boolean hookGoverned;
+    /** combatSpeedMult x the engine's whole steps a frame, read once a combat; NaN = not yet read. */
+    private float frameStepScale = Float.NaN;
+    private long hookSeenFrames;      // the stamp count at the previous hook
+    private boolean lastHookFresh;    // the previous hook saw a stamp taken in its own frame
+    private long lastHookNanos;       // the previous hook's phase stamp
+    /** sum(amount) - S x sum(realDt) over the measured non-outlier frames since the regime last turned on. */
+    private double driftSec;
+    private long frameGovernedTotal;  // measured frames stepped by their own wall time, this combat
+    private long frameFramesTotal;    // measured frames of the trace intervals already closed, this combat
+    private boolean frameRollupLogged;
+    private boolean frameDisarmLogged;
+    private boolean frameHandBackFaultLogged;
+    private boolean frameStepsReadFaultLogged;
+    // The trace interval's frame-law sums (reset with the interval).
+    private long ivGoverned;
+    private float ivMultMin = Float.POSITIVE_INFINITY;
+    private float ivMultMax = Float.NEGATIVE_INFINITY;
+    // The phase row's running sums, seconds (reset with the interval): hook side, then advance side.
+    private boolean phaseHookSampled; // the hook sampled the frame in flight; the advance side takes its half
+    private long phaseHookNanos;
+    private long phHookN;
+    private double phTopHookSum;
+    private double phTopHookMax = Double.NEGATIVE_INFINITY;
+    private double phDTopSum;
+    private double phDTopSq;
+    private double phDHookSum;
+    private double phDHookSq;
+    private double phCreditSum;
+    private double phCreditSq;
+    private long phAdvN;
+    private double phHookAdvSum;
+    private double phDAdvSum;
+    private double phDAdvSq;
+    /** The last printed interval rows (null until one printed): the rows' read of what the log carried. */
+    private String lastFrameLawRow;
+    private String lastFramePhaseRow;
+
     ClockServoLane(PredictReconcileCombatPlugin plugin) {
         this.plugin = plugin;
+        String word = System.getProperty(FRAME_LAW_PROP);
+        this.frameLaw = new ClockFrameLaw(ClockFrameLaw.parse(word));
+        this.frameModeWord = frameLaw.mode().name().toLowerCase(java.util.Locale.ROOT);
+        this.frameFloorMode = frameLaw.mode() == ClockFrameLaw.Mode.FLOOR;
+        this.frameArmed = SERVO_ENABLED && frameLaw.armed();
+        if (word != null && !ClockFrameLaw.knownWord(word) && !frameLawUnknownWordLogged) {
+            frameLawUnknownWordLogged = true;
+            PilotWatchLog.info("predict clock frame-law: unknown switch word (length " + word.length()
+                    + ") -> floor");
+        }
     }
 
     /** One measured frame — the {@code measureFrameClock} handoff (pause gaps never reach here):
-     *  servo step first, then the trace fold rates raw-vs-corrected off the step's credit. */
+     *  servo step first, then the per-frame law's advance-side books (only once its stamp plugin exists),
+     *  then the trace fold rates raw-vs-corrected off the step's credit. */
     void frame(float amount, double realDt) {
-        traceServoFrame(amount, realDt, advanceClockServo(amount, realDt));
+        double rawPacerDt = advanceClockServo(amount, realDt);
+        if (stamp != null) {
+            foldFrameLawAdvance(amount, realDt, rawPacerDt);
+        }
+        traceServoFrame(amount, realDt, rawPacerDt);
     }
 
     /** The announced-sim-speed net-thread write at the AWSD fold; consumed on the render thread by
@@ -156,6 +258,8 @@ final class ClockServoLane {
      *  re-arms on the next locked frame — i.e. immediately — giving C_lock a clean post-reset base
      *  instead of a stale clientSim offset. */
     void resetTrace() {
+        frameFramesTotal += traceFrames; // the combat's measured-frame total keeps the dropped interval's frames
+        resetFrameLawInterval();
         traceFrames = 0L;
         traceWallSec = 0d;
         traceAmountSec = 0d;
@@ -175,7 +279,9 @@ final class ClockServoLane {
      * re-apply), divides it out to recover the engine's raw open-loop pacer credit, folds pacer + wall dt
      * into the decayed window, and re-applies the clamped inverse on {@code engine.getTimeMult()}. Pause
      * gaps never reach here ({@code PredictReconcileCombatPlugin#measureFrameClock} excludes them), so a
-     * stale post-pause dt cannot spike the window.
+     * stale post-pause dt cannot spike the window. Inside the per-frame law's regime ({@link #preStep}) the
+     * window folds the same and the re-apply is skipped: the hook owns the stat there, and the average stays
+     * warm for the frame the regime ends.
      *
      * @return the raw pacer credit this frame folded into the servo window; {@code amount} unchanged when
      *         the servo is disabled/unavailable (so the v3 trace still rates the engine); {@code NaN} when
@@ -215,7 +321,7 @@ final class ClockServoLane {
                 return ClockServoLaw.passthroughRawCredit(amount);
             }
             double rawPacerDt = law.fold(amount, realDt, timeMult.getModifiedValue());
-            if (!Double.isNaN(rawPacerDt) && law.applyReady()) {
+            if (!Double.isNaN(rawPacerDt) && law.applyReady() && !frameRegime) {
                 timeMult.modifyMult(SERVO_MOD_ID, law.mult());
             }
             return rawPacerDt;
@@ -301,11 +407,16 @@ final class ClockServoLane {
      * {@code corrected} is the servo's whole job in one line; {@code corrected} far above 1.0 for a second
      * is the verify-2 fps-spike overshoot, now measurable without recording software. Fail-soft by
      * construction (pure arithmetic + the proven {@link PilotWatchLog} seam).
+     *
+     * <p>Inside the per-frame law's regime the line's {@code servo=} and {@code target=} are the PASSIVE
+     * average's (what the average would apply; the stat holds the hook's multiplier instead), and the
+     * servo-rollup's applied-mult stats take the hook's multiplier on every frame the hook wrote one. The
+     * per-frame law's own interval rows print right after the line ({@link #logFrameLawInterval}).
      */
     private void traceServoFrame(float amount, double realDt, double rawPacerDt) {
         // Fold the mult ACTUALLY in effect this frame (1.0 during warmup/off —
         // nothing applied then) into the run-cumulative stats removeClockServo emits.
-        float applied = SERVO_ENABLED && !plugin.vanillaWindow
+        float applied = !Float.isNaN(hookMult) ? hookMult : SERVO_ENABLED && !plugin.vanillaWindow
                 && law.wallAccumSec() >= ClockServoLaw.SERVO_MIN_WINDOW_SEC ? law.mult() : 1f;
         multStatWallSec += realDt;
         multStatWeighted += applied * realDt;
@@ -387,6 +498,10 @@ final class ClockServoLane {
                 + (law.simSpeed() != 1f ? " speed=" + fmt2(law.simSpeed()) : "")
                 + (!Float.isNaN(combatSpeedMultSetting) && combatSpeedMultSetting != 1f
                         ? " S=" + fmt2(combatSpeedMultSetting) : ""));
+        frameFramesTotal += traceFrames;
+        if (stamp != null) {
+            logFrameLawInterval(wallSec, traceFrames);
+        }
         traceFrames = 0L;
         traceWallSec = 0d;
         traceAmountSec = 0d;
@@ -397,7 +512,9 @@ final class ClockServoLane {
         traceNowMax = Double.NEGATIVE_INFINITY;
     }
 
-    /** Drop the servo modifier and re-neutralize (idempotent; teardown hygiene). */
+    /** Drop the servo modifier and re-neutralize (idempotent; teardown hygiene). The per-frame
+     *  law ends here too: its rollup row prints (once, whatever the mode), its hook is disarmed and its stamp
+     *  plugin is retired and removed. */
     void removeClockServo() {
         // One servo-rollup line per combat (latched — remove is idempotent).
         if (!multStatLogged && multStatWallSec > 0.5d) {
@@ -408,13 +525,27 @@ final class ClockServoLane {
                     + "% share<0.95=" + fmt2(100d * multStatSlowSec / multStatWallSec)
                     + "% wall=" + fmt2(multStatWallSec) + "s");
         }
+        if (!frameRollupLogged) {
+            frameRollupLogged = true;
+            PilotWatchLog.info(frameLawRollupRow());
+        }
+        frameArmed = false;
+        frameRegime = false;
+        hookMult = Float.NaN;
+        if (stamp != null) {
+            stamp.retire(); // the engine's own sweep drops an expired plugin, whatever the remove below does
+        }
         try {
             if (plugin.engine != null && plugin.engine.getTimeMult() != null) {
                 plugin.engine.getTimeMult().unmodify(SERVO_MOD_ID);
             }
+            if (plugin.engine != null && stampEntity != null) {
+                plugin.engine.removeEntity(stampEntity);
+            }
         } catch (Throwable ignore) {
             // teardown is best-effort
         }
+        stampEntity = null;
         law.neutralize();
     }
 
@@ -453,7 +584,9 @@ final class ClockServoLane {
         return count == 0 ? "-" : (fpsWinSum / count) + "/" + fpsWinMin;
     }
 
-    /** Short servo state for the HUD/log lines: {@code x1.19}, {@code warmup}, or {@code off}. */
+    /** Short servo state for the HUD/log lines: {@code x1.19}, {@code warmup}, or {@code off}.
+     *  Inside the per-frame law's regime the figure is the passive average's (what it would apply), not the
+     *  multiplier the hook wrote for the frame. */
     String servoState() {
         if (!SERVO_ENABLED || plugin.vanillaWindow) {
             return "off"; // vanilla: window — servo silenced; init logged the why
@@ -472,9 +605,14 @@ final class ClockServoLane {
      *
      * the engine time mult as it stands NOW times the settings scalar. Called after
      * {@link #advanceClockServo}'s apply in the same plugin pass, it is the mult the next engine step
-     * reads (the servo is the stat's one client writer: the D-M2-5 scrub). NaN when unreadable: the
-     * reader falls back to its rails. Reader = the own carrier's band lift
-     * ({@code EngagedCarrierBandLaw.postStepMaxDt}). One stat read a frame.
+     * reads (the servo is the stat's one client writer: the D-M2-5 scrub). NaN when unreadable.
+     * No product code reads it;
+     * {@code ClockFrameLawRows} pins it. One stat read a frame.
+     *
+     * <p>Inside the per-frame law's regime the next step's multiplier is not written yet (the next hook
+     * decides it), so the return is the announced sim speed times the settings scalar: the law never lets one
+     * engine sub-step exceed that scale times the engine's own 1/30 s cap, so the return bounds the next
+     * engine step's length.
      */
     float nextStepScale() {
         try {
@@ -488,9 +626,371 @@ final class ClockServoLane {
             if (Float.isNaN(stepScaleCombatSpeedMult)) {
                 stepScaleCombatSpeedMult = readCombatSpeedMult();
             }
+            if (frameRegime) {
+                return law.simSpeed() * stepScaleCombatSpeedMult;
+            }
             return timeMult.getModifiedValue() * stepScaleCombatSpeedMult;
         } catch (Throwable unreadable) {
             return Float.NaN;
+        }
+    }
+
+    // ---------------------------------------------------------------- the per-frame clock law's seam
+
+    /**
+     * The per-frame clock law's hook: decides THIS frame's engine time multiplier and writes it before the
+     * engine reads it. Called first in the pre-core input hook with the engine's raw credit of the frame
+     * (seconds, before any time multiplier; (0, 1/30] in practice, any garbage tolerated).
+     *
+     *
+     * <p>In order. Not armed (the switch or the servo is off, a vanilla compare window, no engine, three
+     * faults, torn down): return. No stamp plugin yet: it is added on the first raw credit under the law's gate
+     * ({@link ClockFrameLaw#isFloorCredit}; mode {@code all}: on the first call) and the call returns, so a
+     * window that never credits under the gate pays that test (two float compares) here and never gets the plugin. Then
+     * {@link #governAtHook}: this frame's stamp gap, the regime latch, and
+     * <ul>
+     * <li>regime on, engine paused (the engine's own pause flag: a paused frame still carries a full amount):
+     * not governed, the carry dropped, the stat left alone;</li>
+     * <li>regime on: a foreign modifier scrubbed, then {@link ClockFrameLaw#decide}'s multiplier written;</li>
+     * <li>the regime ended at this call: the stat handed back to the average ({@link #handBack});</li>
+     * <li>else nothing is written: the average's post-step apply stands.</li>
+     * </ul>
+     *
+     * <p>Never throws: the engine turns a throw from this hook into a combat crash. A throw inside counts a
+     * fault ({@link #hookFault}): the frame runs on the average, and the third fault disarms the law for the
+     * combat with one log line.
+     *
+     *
+     * <p>Frame-loop cost once the stamp plugin exists: one clock read (the phase row's hook stamp), the law's
+     * few float operations, the phase row's running sums and, inside the regime, one stat write (it replaces
+     * the average's post-step one). No allocation, no logging.
+     *
+     *
+     */
+    void preStep(float rawCredit) {
+        try {
+            if (!frameArmed || plugin.vanillaWindow || plugin.engine == null) {
+                return;
+            }
+            if (stamp == null) {
+                if (frameFloorMode && !ClockFrameLaw.isFloorCredit(rawCredit)) {
+                    return;
+                }
+                ClockFrameStamp fresh = new ClockFrameStamp();
+                stampEntity = plugin.engine.addLayeredRenderingPlugin(fresh);
+                stamp = fresh; // its first stamp lands a frame or two on, when the engine has taken the add
+                return;
+            }
+            governAtHook(rawCredit);
+        } catch (Throwable t) {
+            hookFault();
+        }
+    }
+
+    /** {@link #preStep}'s body once the stamp plugin exists. May throw: the caller's catch counts it. */
+    private void governAtHook(float rawCredit) {
+        ClockFrameStamp s = stamp;
+        long hookNanos = frameClock.nanos();
+        long seen = s.frames();
+        long advanced = seen - hookSeenFrames;
+        boolean fresh = advanced != 0L;
+        // Two stamps = this frame's AND the frame before's, seen by two hooks in a row: a gap that spans a
+        // frame without a stamp is no frame's wall time.
+        boolean ready = fresh && lastHookFresh;
+        double dt = ready ? (s.lastNanos() - s.prevNanos()) * NANOS_TO_SEC : 0d;
+        double hookGap = (hookNanos - lastHookNanos) * NANOS_TO_SEC;
+        boolean phaseFrame = ready && advanced == 1L;
+        hookSeenFrames = seen;
+        lastHookFresh = fresh;
+        lastHookNanos = hookNanos;
+        hookMult = Float.NaN;
+        hookGoverned = false;
+        phaseHookSampled = false;
+
+        boolean was = frameRegime;
+        frameLaw.stampsReady(ready);
+        boolean on = frameLaw.noteCredit(rawCredit, dt);
+        frameRegime = on;
+        boolean paused = plugin.engine.isPaused();
+        if (on) {
+            if (!was) {
+                driftSec = 0d; // the drift books restart with the regime
+            }
+            if (paused) {
+                frameLaw.paused();
+            } else {
+                MutableStat timeMult = plugin.engine.getTimeMult();
+                if (timeMult == null) {
+                    hookFault(); // nothing to write to
+                    return;
+                }
+                if (!servoOnly(timeMult)) {
+                    scrubEngineTimeMult();
+                }
+                if (Float.isNaN(frameStepScale)) {
+                    float scale = readCombatSpeedMult() * readCombatStepsPerFrame();
+                    frameStepScale = scale == scale ? scale : 0f; // a NaN setting: every frame a stall
+                }
+                float m = frameLaw.decide(dt, rawCredit, law.simSpeed(), frameStepScale);
+                hookGoverned = frameLaw.lastGoverned();
+                timeMult.modifyMult(SERVO_MOD_ID, m);
+                hookMult = m;
+            }
+        } else if (was) {
+            handBack(plugin.engine.getTimeMult());
+        }
+        if (phaseFrame && !paused) {
+            double topHook = (hookNanos - s.lastNanos()) * NANOS_TO_SEC;
+            phHookN++;
+            phTopHookSum += topHook;
+            if (topHook > phTopHookMax) {
+                phTopHookMax = topHook;
+            }
+            phDTopSum += dt;
+            phDTopSq += dt * dt;
+            phDHookSum += hookGap;
+            phDHookSq += hookGap * hookGap;
+            phCreditSum += rawCredit;
+            phCreditSq += (double) rawCredit * rawCredit;
+            phaseHookSampled = true;
+            phaseHookNanos = hookNanos;
+        }
+    }
+
+    /**
+     * A throw inside {@link #preStep} (or a stat that is not there): the frame is not governed. The law counts
+     * the fault and drops its carry, then the stat is handed back to the average inside its own guard, so the
+     * frame runs on the average's multiplier and never on the previous frame's governed one. The third fault
+     * disarms the law for the combat: one log line, and {@link #preStep} returns at once from then on. Never
+     * throws.
+     */
+    private void hookFault() {
+        frameLaw.fault();
+        hookMult = Float.NaN;
+        hookGoverned = false;
+        phaseHookSampled = false;
+        frameRegime = frameLaw.regime();
+        try {
+            if (plugin.engine != null) {
+                handBack(plugin.engine.getTimeMult());
+            }
+        } catch (Throwable t) {
+            if (!frameHandBackFaultLogged) {
+                frameHandBackFaultLogged = true;
+                PilotWatchLog.info("predict clock frame-law: the hand-back write failed after a hook fault ("
+                        + t.getClass().getSimpleName() + "); the stat keeps its last value this frame");
+            }
+        }
+        if (!frameLaw.armed()) {
+            frameArmed = false;
+            if (!frameDisarmLogged) {
+                frameDisarmLogged = true;
+                PilotWatchLog.info("predict clock frame-law: disarmed for this combat after "
+                        + frameLaw.faults() + " hook faults; the average runs the clock");
+            }
+        }
+    }
+
+    /** The stat handed back to the average, before the engine's read: its multiplier when its window is
+     *  ready, else no modifier of ours at all (what the stat holds when this law never ran). */
+    private void handBack(MutableStat timeMult) {
+        if (timeMult == null) {
+            return;
+        }
+        if (law.applyReady()) {
+            timeMult.modifyMult(SERVO_MOD_ID, law.mult());
+        } else {
+            timeMult.unmodify(SERVO_MOD_ID);
+        }
+    }
+
+    /** The cheap test before the hook's write: the stat carries nothing, or our one multiplier and nothing
+     *  else (the id is looked up; a lone foreign multiplier is not ours). False = {@link #scrubEngineTimeMult}
+     *  runs. No allocation. */
+    private static boolean servoOnly(MutableStat timeMult) {
+        java.util.Map<String, MutableStat.StatMod> flat = timeMult.getFlatMods();
+        java.util.Map<String, MutableStat.StatMod> percent = timeMult.getPercentMods();
+        java.util.Map<String, MutableStat.StatMod> mult = timeMult.getMultMods();
+        return (flat == null || flat.isEmpty()) && (percent == null || percent.isEmpty())
+                && (mult == null || mult.isEmpty() || (mult.size() == 1 && mult.containsKey(SERVO_MOD_ID)));
+    }
+
+    /** The advance side of one measured frame, once the stamp plugin exists: the phase row's advance half
+     *  (one more clock read, only on a frame the hook sampled), the governed-frame counts off the hook's
+     *  flag, and the drift books. */
+    private void foldFrameLawAdvance(float amount, double realDt, double rawPacerDt) {
+        if (phaseHookSampled) {
+            phaseHookSampled = false;
+            phAdvN++;
+            phHookAdvSum += (frameClock.nanos() - phaseHookNanos) * NANOS_TO_SEC;
+            phDAdvSum += realDt;
+            phDAdvSq += realDt * realDt;
+        }
+        if (hookGoverned) {
+            hookGoverned = false; // one count a hook
+            frameGovernedTotal++;
+            ivGoverned++;
+            if (hookMult < ivMultMin) {
+                ivMultMin = hookMult;
+            }
+            if (hookMult > ivMultMax) {
+                ivMultMax = hookMult;
+            }
+        }
+        if (frameRegime && !Double.isNaN(rawPacerDt)) {
+            driftSec += amount - (double) law.simSpeed() * realDt;
+        }
+    }
+
+    /** The per-frame law's rows of one filled trace interval, printed right after its servo-trace line with
+     *  the same {@code [t=..s]}; then the interval's sums restart. */
+    private void logFrameLawInterval(double wallSec, long frames) {
+        String lawRow = frameLawIntervalRow(wallSec, frames);
+        if (lawRow != null) {
+            lastFrameLawRow = lawRow;
+            PilotWatchLog.info(lawRow);
+        }
+        String phaseRow = framePhaseRow(wallSec);
+        if (phaseRow != null) {
+            lastFramePhaseRow = phaseRow;
+            PilotWatchLog.info(phaseRow);
+        }
+        resetFrameLawInterval();
+    }
+
+    /**
+     * The per-frame law's interval row, or null when the interval held no governed frame:
+     * {@code predict clock frame-law [t=..s]: mode= ff=<governed>/<frames> ffMult=<min>..<max> carry=<ms>
+     * clips=<n> dropped=<ms> drift=<ms> faults=<n>}. {@code ff} = the interval's measured frames the law
+     * stepped by their own wall time, over its measured frames (the servo-trace line's own count);
+     * {@code ffMult} = the span of the multipliers written for them; {@code carry} = the sim time owed right
+     * now. {@code clips}, {@code dropped} and {@code faults} are the combat's running totals. {@code dropped}
+     * is SIGNED: the sim time the law gave up for good, the excess of every clip plus every carry a pause, a
+     * fault or the regime's end discarded (positive = wall time the sim never ran). {@code faults} = hook
+     * faults plus stamp faults. {@code drift} = sum(amount) - S x sum(realDt) over the measured non-outlier
+     * frames since the regime last turned on: it is read off the ADVANCE clock, which the law never uses, so
+     * it shows a bias the law cannot see in itself.
+     */
+    private String frameLawIntervalRow(double wallSec, long frames) {
+        if (ivGoverned <= 0L) {
+            return null;
+        }
+        return "predict clock frame-law [t=" + fmt2(wallSec) + "s]: mode=" + frameModeWord
+                + " ff=" + ivGoverned + "/" + frames
+                + " ffMult=" + fmt3(ivMultMin) + ".." + fmt3(ivMultMax)
+                + " carry=" + fmt2(frameLaw.carrySec() * 1000d)
+                + " clips=" + frameLaw.clips()
+                + " dropped=" + fmt2(frameLaw.droppedSec() * 1000d)
+                + " drift=" + fmt2(driftSec * 1000d)
+                + " faults=" + frameFaults();
+    }
+
+    /**
+     * The phase row, or null when the interval sampled no frame: {@code predict clock frame-phase [t=..s]:
+     * fps= top_to_hook_ms=<mean>/<max> hook_to_adv_ms=<mean> sd_dTop_ms= sd_dHook_ms= sd_dAdv_ms=
+     * sd_credit_ms=}. It measures what the law's model assumed: how steady the early stamp is against the
+     * hook's and the advance's own clocks. {@code top_to_hook} = the stamp to the hook of one frame;
+     * {@code hook_to_adv} = the hook to this lane's advance-side call; each {@code sd_} = the standard
+     * deviation of that clock's frame-to-frame gap (the advance's = the measured {@code realDt}), and of the
+     * engine's raw credit. A frame is sampled when it is not paused and its stamp, the stamp of the frame
+     * before and the hook of the frame before all exist. Running sums only: no buffer.
+     */
+    private String framePhaseRow(double wallSec) {
+        if (phHookN <= 0L) {
+            return null;
+        }
+        return "predict clock frame-phase [t=" + fmt2(wallSec) + "s]: fps=" + lastTraceFps
+                + " top_to_hook_ms=" + fmt3(1000d * phTopHookSum / phHookN) + "/" + fmt3(1000d * phTopHookMax)
+                + " hook_to_adv_ms=" + (phAdvN > 0L ? fmt3(1000d * phHookAdvSum / phAdvN) : "n/a")
+                + " sd_dTop_ms=" + fmt3(sdMs(phDTopSum, phDTopSq, phHookN))
+                + " sd_dHook_ms=" + fmt3(sdMs(phDHookSum, phDHookSq, phHookN))
+                + " sd_dAdv_ms=" + (phAdvN > 0L ? fmt3(sdMs(phDAdvSum, phDAdvSq, phAdvN)) : "n/a")
+                + " sd_credit_ms=" + fmt3(sdMs(phCreditSum, phCreditSq, phHookN));
+    }
+
+    /**
+     * The per-frame law's teardown row, printed once a combat whatever the mode: {@code predict clock
+     * frame-law-rollup: mode= stamp=<present|absent> governed=<n>/<frames> regimeOn=<s>s entries=<n> clips=
+     * dropped=<ms> drift=<ms> faults=}. {@code stamp=present} = the stamp plugin was added AND stamped at
+     * least one frame (added but never rendered reads absent). {@code governed} = the measured frames stepped
+     * by their own wall time, over all measured frames. {@code entries} = the times the regime turned on, a
+     * re-entry after one frame without a stamp included. {@code dropped} (signed) and {@code faults} as on the
+     * interval row; {@code drift} = the last regime's.
+     */
+    String frameLawRollupRow() {
+        return "predict clock frame-law-rollup: mode=" + frameModeWord
+                + " stamp=" + (stamp != null && stamp.frames() > 0L ? "present" : "absent")
+                + " governed=" + frameGovernedTotal + "/" + (frameFramesTotal + traceFrames)
+                + " regimeOn=" + fmt2(frameLaw.regimeOnSec()) + "s"
+                + " entries=" + frameLaw.entries()
+                + " clips=" + frameLaw.clips()
+                + " dropped=" + fmt2(frameLaw.droppedSec() * 1000d)
+                + " drift=" + fmt2(driftSec * 1000d)
+                + " faults=" + frameFaults();
+    }
+
+    /** True while the per-frame law owns the engine's time multiplier (its regime as of the last hook). */
+    boolean frameRegime() {
+        return frameRegime;
+    }
+
+    /** The last printed {@code frame-law} interval row, null before the first. */
+    String lastFrameLawRow() {
+        return lastFrameLawRow;
+    }
+
+    /** The last printed {@code frame-phase} interval row, null before the first. */
+    String lastFramePhaseRow() {
+        return lastFramePhaseRow;
+    }
+
+    /** Every throw the per-frame law's seam swallowed: the hook's faults plus the stamp's (&gt;= 0). */
+    private int frameFaults() {
+        return frameLaw.faults() + (stamp != null ? stamp.faults() : 0);
+    }
+
+    private void resetFrameLawInterval() {
+        ivGoverned = 0L;
+        ivMultMin = Float.POSITIVE_INFINITY;
+        ivMultMax = Float.NEGATIVE_INFINITY;
+        phHookN = 0L;
+        phTopHookSum = 0d;
+        phTopHookMax = Double.NEGATIVE_INFINITY;
+        phDTopSum = 0d;
+        phDTopSq = 0d;
+        phDHookSum = 0d;
+        phDHookSq = 0d;
+        phCreditSum = 0d;
+        phCreditSq = 0d;
+        phAdvN = 0L;
+        phHookAdvSum = 0d;
+        phDAdvSum = 0d;
+        phDAdvSq = 0d;
+    }
+
+    /** A standard deviation in ms off running sums held in seconds; 0 for fewer than two samples. */
+    private static double sdMs(double sum, double sumSq, long n) {
+        if (n < 2L) {
+            return 0d;
+        }
+        double mean = sum / n;
+        double var = sumSq / n - mean * mean;
+        return var > 0d ? Math.sqrt(var) * 1000d : 0d;
+    }
+
+    /** The engine's whole steps a frame, as the engine reads it (the {@code combatStepsPerFrame} setting,
+     *  rounded); 1 on any read failure, said once. The dev-mode five-step key combo is not seen here.
+     * */
+    private float readCombatStepsPerFrame() {
+        try {
+            return Math.round(com.fs.starfarer.api.Global.getSettings().getFloat("combatStepsPerFrame"));
+        } catch (Throwable t) {
+            if (!frameStepsReadFaultLogged) {
+                frameStepsReadFaultLogged = true;
+                PilotWatchLog.info("predict clock frame-law: combatStepsPerFrame unreadable ("
+                        + t.getClass().getSimpleName() + ") -> 1");
+            }
+            return 1f;
         }
     }
 
@@ -507,5 +1007,10 @@ final class ClockServoLane {
     /** Two-decimal format, ROOT locale (grep-stable) — own copy per the FoeFacingLane lane idiom. */
     private static String fmt2(double v) {
         return String.format(java.util.Locale.ROOT, "%.2f", v);
+    }
+
+    /** Three decimals, ROOT locale: the per-frame law's multipliers and the phase row's milliseconds. */
+    private static String fmt3(double v) {
+        return String.format(java.util.Locale.ROOT, "%.3f", v);
     }
 }

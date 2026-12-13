@@ -2578,6 +2578,14 @@ public final class PersistentPilotIntentCombatServer {
          * its declared wait, in a COPY (the input is never mutated); the SAME {@code tickEdges}
          * instance when nothing was stamped (a tick that stamps nothing allocates nothing).
          * Bookkeeping only — the consume itself is unchanged.
+         *
+         * <p>GPEE v18: a discharge with NO declared wait whose owning group answered
+         * {@code isAutofiring()} on the server hull at the post-step read ({@link #lastDischargeGroupAutofiring})
+         * is replaced by {@link GameplayEdgeEvent#withAuto()} in the same copy. Only a hull with an apply state
+         * reads it, so a bot or foe shot is never AUTO; both serve arms stamp it (no knob read). The hull's
+         * autofire state never includes its selected group (the autofire mirror suppresses the selected
+         * ordinal), so a hand shot is not AUTO. A wait and AUTO never share one edge (the slot law).
+         *
          */
         List<GameplayEdgeEvent> dispatchDischargeEdges(List<GameplayEdgeEvent> tickEdges) {
             List<GameplayEdgeEvent> stamped = null;
@@ -2592,6 +2600,11 @@ public final class PersistentPilotIntentCombatServer {
                             stamped = new ArrayList<>(tickEdges);
                         }
                         stamped.set(index, edge.withDeclaredWait(wait));
+                    } else if (lastDischargeGroupAutofiring) {
+                        if (stamped == null) {
+                            stamped = new ArrayList<>(tickEdges);
+                        }
+                        stamped.set(index, edge.withAuto());
                     }
                 }
                 index++;
@@ -2600,21 +2613,42 @@ public final class PersistentPilotIntentCombatServer {
         }
 
         /**
+         * The AUTO bit of {@link EngineCombatBinding#weaponGroupOrdinalAndAutofireForMount}'s packed answer
+         * (bit 30; its encoder in the bridge package uses the same value): set = the discharging mount's
+         * owning group answered {@code isAutofiring()}; the bits below it carry the group ordinal; -1 =
+         * unresolvable.
+         */
+        private static final int DISCHARGE_GROUP_AUTOFIRING_BIT = 1 << 30;
+
+        /**
+         * The AUTO half of the LAST {@link #onOwnShipDischarge} call, read by {@link #dispatchDischargeEdges}
+         * right after it: false for a ship with no apply state, a negative mount, an unresolvable group, or a
+         * group not autofiring. Serve thread only, like the rest of this step.
+         */
+        private boolean lastDischargeGroupAutofiring;
+
+        /**
          * One own-ship discharge edge at {@code dischargeTick} (the edge's {@code simTick()}): release
          * the latch, feed the pad, consume the matching declaration. Returns the v16 declared wait
          * ({@link PilotApplyState#consumeDeclarationOnDischargeWait}), -1 when the ship
          * has no apply state or nothing stamped was consumed.
+         * <p>v18: the ONE binding group read also answers whether the owning group is autofiring; that half
+         * lands in {@link #lastDischargeGroupAutofiring} (cleared first, so a throw or the no-apply-state exit
+         * leaves it false); the ordinal half is the same live owning-group ordinal as before.
          */
         int onOwnShipDischarge(long shipId, int dischargeMountIndex, long dischargeTick) {
+            lastDischargeGroupAutofiring = false;
             PilotApplyState state = applyStateByShipId.get(shipId);
             if (state == null) {
                 return -1;
             }
             // Release the fireEdgeSeq latch (held lane) with the same fix-(5) group
             // pairing — an unresolvable ordinal (-1: legacy, unbound seams, fakes) releases on any.
-            int dischargeGroup = dischargeMountIndex >= 0
-                    ? binding.weaponGroupOrdinalForMount(shipId, dischargeMountIndex)
+            int groupRead = dischargeMountIndex >= 0
+                    ? binding.weaponGroupOrdinalAndAutofireForMount(shipId, dischargeMountIndex)
                     : -1;
+            int dischargeGroup = groupRead < 0 ? -1 : groupRead & ~DISCHARGE_GROUP_AUTOFIRING_BIT;
+            lastDischargeGroupAutofiring = groupRead >= 0 && (groupRead & DISCHARGE_GROUP_AUTOFIRING_BIT) != 0;
             state.releaseLatchOnDischarge(dischargeGroup);
             // The pad's cadence history + bridge pairing (server-space group, step tick).
             state.declPad().onOwnDischarge(lastStepTick, dischargeGroup);
@@ -2661,6 +2695,8 @@ public final class PersistentPilotIntentCombatServer {
                 // A still-armed gate dies with the hull — each refield decides
                 // fresh at its own repoint (edge-driven arm, never a carried level).
                 state.clearMaskStalenessGate();
+                // The seat's autofire choices die with the hull: the fresh hull's guns are FREE until a frame passes.
+                state.clearAutofireLive();
             }
             binding.clearPilotMark(shipId, state); // the seat left this hull: its human-pilot mark goes
             return dropped;
@@ -2692,8 +2728,14 @@ public final class PersistentPilotIntentCombatServer {
          * possible reclaim. Returns whether a frame was actually dropped (grace_enter log field).
          */
         boolean clearStagedIntentOnGraceVacate(long shipId) {
+            PilotApplyState state = applyStateByShipId.get(shipId);
             // The hull lives on under the grace AI: a stale human-pilot mark would idle a mod's AI branch.
-            binding.clearPilotMark(shipId, applyStateByShipId.get(shipId));
+            binding.clearPilotMark(shipId, state);
+            // The departed pilot's autofire choices leave with it, so the
+            // grace AI's guns are FREE until a reclaiming pilot's next block passes the apply gates.
+            if (state != null) {
+                state.clearAutofireLive();
+            }
             return stagedByShipId.remove(shipId) != null;
         }
 
@@ -2717,6 +2759,10 @@ public final class PersistentPilotIntentCombatServer {
             binding.clearPilotMark(shipId, state);
             if (state == null && !stagedDropped) {
                 return;
+            }
+            // The old session's autofire choices never steer the new one's guns.
+            if (state != null) {
+                state.clearAutofireLive();
             }
             System.out.println("npeer-serve fire_edge_session_reset wire_id=" + shipId
                     + " session=" + sessionId + " "
@@ -2852,6 +2898,15 @@ public final class PersistentPilotIntentCombatServer {
             });
         }
 
+        /**
+         * The seat's apply state, or null when it has none this round: a get, never a mint, so a reader (the
+         * autofire follow's LIVE rows) cannot enroll a state the apply loop never made. Sim thread only (the map
+         * is unsynchronised).
+         */
+        PilotApplyState applyStateOrNull(long shipId) {
+            return applyStateByShipId.get(shipId);
+        }
+
         @Override
         public CombatWorldState worldState() {
             return baseStep.worldState();
@@ -2872,10 +2927,16 @@ public final class PersistentPilotIntentCombatServer {
             // fast-time passes (exactly what its pass 1 issued). No shims (every game-free lane,
             // the legacy serve) = no-op.
             binding.beginReinjectTick();
+            // The charge-cadence ledger resolves last step's chargeup pre-pays and credits the step just
+            // run to every idle machine BEFORE this step's charge gate reads, pre-pays and ray posts (the
+            // apply loop below).
+            binding.chargeLedgerTick(simTick, baseStep.effectiveStepAmount(fixedDt));
             // Bracket the apply loop until one tick accepts.
             final boolean timeFirst = !firstApplyTimed;
             final long firstApplyT0 = timeFirst ? System.nanoTime() : 0L;
             int firstApplyAccepted = 0;
+            // The autofire follow mode, read once a tick (lock-free) for every seat's LIVE block move below.
+            final boolean autofireFollowOn = WireKnobState.get(WireKnob.AUTOFIRE_FOLLOW) == 1;
             // Ascending-shipId apply order (see stagedByShipId): every staged seat's latest frame applies
             // before the world advance. Tallies sum across seats (per-round, per-step accounting unchanged
             // for the single-client lane — one staged entry).
@@ -2887,6 +2948,8 @@ public final class PersistentPilotIntentCombatServer {
                 }
                 PilotApplyState state = applyStateFor(frame.shipId());
                 EngineCombatBinding.PilotApplyResult result = binding.applyPilotIntent(frame, simTick, state);
+                // The frame's autofire block goes LIVE only past both gates (accepted, mask gate not holding).
+                state.moveAutofireBlockOnApply(frame, simTick, result.accepted(), autofireFollowOn);
                 if (result.accepted()) {
                     framesApplied++;
                     firstApplyAccepted += timeFirst ? 1 : 0;

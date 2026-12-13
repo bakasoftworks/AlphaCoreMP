@@ -4,6 +4,7 @@ import cc.starsector.client.net.ClientMatchReset;
 import cc.starsector.client.net.ClientRosterAppend;
 import cc.starsector.client.net.PredictReconcileDatagramSession;
 import cc.starsector.client.net.PredictSession;
+import cc.starsector.client.net.ServerSnapshotFrame;
 import cc.starsector.server.match.OfficerRosterCodec;
 
 import com.fs.starfarer.api.combat.ShipAPI;
@@ -330,6 +331,14 @@ final class RosterAppendLane {
     /** Set by the net loop at a clean end of stream: the valve is muted (a goodbye right after a
      *  routed MRST must not fire it at teardown); the head keeps deferring silently. */
     volatile boolean streamEnded;
+    /** The lift-off meter's arrival stamps (net-thread writes, one read a
+     *  bind; {@link #stampLiftoffArrivals}). */
+    final FighterLiftoffClassLaw.IntakeStamps liftoffStamps = new FighterLiftoffClassLaw.IntakeStamps();
+    /** The lift-off meter's admission take (render thread; {@link #liftoffCatchupBind}): which held snapshot
+     *  stands for the world at this owner's admission, its latest re-admit edge or its latest round reset.
+     *  It holds none while the meter is off. */
+    private final FighterLiftoffClassLaw.AdmissionTake liftoffAdmission = new FighterLiftoffClassLaw.AdmissionTake(
+            FighterLiftoffClassLaw.MODE != FighterLiftoffClassLaw.MODE_OFF);
 
     RosterAppendLane(PredictReconcileCombatPlugin plugin) {
         this.plugin = plugin;
@@ -414,6 +423,7 @@ final class RosterAppendLane {
             }
             return;
         }
+        stampLiftoffArrivals(append);
         if (recvRow == 1) {
             PilotWatchLog.info("predict roster-append: RECV frame rows=" + append.rows().size()
                     + " epoch=" + append.roundEpoch() + " (received=" + framesReceived + ")");
@@ -485,6 +495,10 @@ final class RosterAppendLane {
         // (main's fold line; render thread,
         // between frames, so no frame's rows straddle the restart)
         fleetStamps.restartForReplay();
+        // A re-admit restarts the lift-off meter's catch-up
+        // span. The snapshot held now was published before the edge, so the take skips it; every bind is a
+        // replay until the take closes.
+        armLiftoffAdmission(FighterLiftoffClassLaw.AdmissionTake.EDGE_READMIT);
     }
 
     /** {@link #admitGeneration}'s default, net thread: the
@@ -496,6 +510,77 @@ final class RosterAppendLane {
             return ((PredictReconcileDatagramSession) s).ctrlTakeReAdmits();
         }
         return s == null ? 0L : s.reAdmits();
+    }
+
+    /**
+     * The lift-off meter's arrival stamps
+     * ({@link FighterLiftoffClassLaw.IntakeStamps}). Net thread, once per ACCEPTED frame: per bay-born row
+     * (carrier + bay) ONE id lookup in the newest snapshot held right now, so the bind can tell a row that
+     * arrived before any snapshot carried its id from one that arrived after a snapshot already did. Off
+     * costs one test; a frame without a bay-born row costs one pass over its rows (16 at most). A held
+     * snapshot past {@link FighterLiftoffClassLaw#STAMP_SCAN_MAX_ENTITIES} is not scanned (the frame's rows
+     * bind unstamped). Fail-soft: a throw logs once and leaves those rows unstamped (each counted at its
+     * bind); the intake goes on.
+     */
+    private void stampLiftoffArrivals(ClientRosterAppend append) {
+        if (FighterLiftoffClassLaw.MODE == FighterLiftoffClassLaw.MODE_OFF) {
+            return;
+        }
+        try {
+            ServerSnapshotFrame held = null;
+            boolean read = false;
+            for (ClientRosterAppend.Row row : append.rows()) {
+                if (!row.hasCarrier() || row.bayIndex() == ClientRosterAppend.BAY_NONE) {
+                    continue;
+                }
+                if (!read) {
+                    held = plugin.latestSnapshot; // one read a frame: its rows are stamped against one snapshot
+                    read = true;
+                    if (held != null && held.entityCount() > FighterLiftoffClassLaw.STAMP_SCAN_MAX_ENTITIES) {
+                        return; // a host-filled world: no scan, this frame's rows bind unstamped
+                    }
+                }
+                liftoffStamps.note(row.wireId(), held != null ? held.simTick() : FighterLiftoffClassLaw.NO_TICK,
+                        held != null && held.entityById(row.wireId()) != null);
+            }
+        } catch (Throwable t) {
+            if (liftoffStamps.firstFailure()) {
+                PilotWatchLog.error("predict liftoff-meter: arrival stamp FAILED (logged once; those rows bind"
+                        + " unstamped, the intake goes on)", t);
+            }
+        }
+    }
+
+    /**
+     * The lift-off meter's catch-up predicate. A bay-born
+     * bind is catch-up when it falls inside an open admission or re-admit take (the replay binds then), or when
+     * its id is in the take's snapshot, in the same round: that fighter existed before the client could see it
+     * launch, so its row is a replay. A live row the server withheld behind the replay names a fighter born
+     * after the take, so it reads late, not catch-up (its lateness is real). Render thread, once per bind: one
+     * id lookup in one snapshot. Which snapshot, and why never the one held at the edge =
+     * {@link FighterLiftoffClassLaw.AdmissionTake}. A take opens at construction, at a re-admit edge's render
+     * half and at a round reset (a round the client is present for opens with its fighters still in their
+     * bays, so its take marks few or none).
+     */
+    boolean liftoffCatchupBind(long entityId) {
+        if (liftoffAdmission.replaySpan()) {
+            return true;
+        }
+        ServerSnapshotFrame admitted = (ServerSnapshotFrame) liftoffAdmission.frame();
+        return admitted != null && admitted.entityById(entityId) != null;
+    }
+
+    /** One look of the open admission take at the newest held snapshot; a closed take prints its row (render thread). */
+    private void lookLiftoffAdmission() {
+        ServerSnapshotFrame held = plugin != null ? plugin.latestSnapshot : null;
+        if (held != null && liftoffAdmission.look(held, held.simTick(), held.entityCount())) {
+            PilotWatchLog.info(liftoffAdmission.row());
+        }
+    }
+
+    /** Opens a new admission take at {@code edge}; the snapshot held now predates it and is skipped (render thread). */
+    private void armLiftoffAdmission(int edge) {
+        liftoffAdmission.arm(edge, plugin != null ? plugin.latestSnapshot : null);
     }
 
     /** The re-admit meters (the smoke's reads): frames / rows dropped at an edge, edges whose render
@@ -1218,6 +1303,7 @@ final class RosterAppendLane {
      * Render thread.
      */
     void onRoundReset() {
+        armLiftoffAdmission(FighterLiftoffClassLaw.AdmissionTake.EDGE_ROUND); // the new round re-opens the lift-off meter's catch-up span
         int intakeFrames;
         int intakeRows;
         int intakeByteBound;
@@ -1288,6 +1374,10 @@ final class RosterAppendLane {
     void drain() {
         long ownWireId = plugin.session.shipId();
         capRetireWalked = false; // at most ONE retire walk a drain pass (one pass a render frame)
+        // The lift-off meter's admission take, one test a pass once closed.
+        if (liftoffAdmission.armed()) {
+            lookLiftoffAdmission();
+        }
         // The fleet fold's unclosed timer on the valve clock (a
         // diagnostic; the clock is read only while a round-open set is still within its window).
         if (fleetStamps.tick(clock, RAPP_EPOCH_FAILOPEN_MS)) {

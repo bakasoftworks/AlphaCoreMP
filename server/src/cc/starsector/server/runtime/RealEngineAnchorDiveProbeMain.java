@@ -382,10 +382,8 @@ public final class RealEngineAnchorDiveProbeMain {
         // hard flux to --charge-flux-level — the floor a vent cannot drain while the cloak blocks
         // hard dissipation — then, vent leg only, the player's
         // VENT_FLUX command until the flux tracker vents. The
-        // control leg never vents and dies phased. The carrier band pre-snap is a product layer
-        // vanilla lacks: off for this leg (a no-op here — neither hull has launch bays). ----
+        // control leg never vents and dies phased. ----
         if (cloakFlipWatch) {
-            step.withEngagedCarrierBandSnap(false);
             int chargeFrames = 0;
             while (chargeFrames < chargeCapFrames && rig.phased(anchor)
                     && rig.fluxLevel(anchor) < chargeFluxLevel) {

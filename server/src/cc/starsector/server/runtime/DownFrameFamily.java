@@ -94,7 +94,8 @@ public final class DownFrameFamily {
         family.put(MatchOverFrameCodec.MATCH_OVER_MAGIC,
                 (magic, in) -> MatchOverFrameCodec.read(in));
         family.put(CombatOutcomeEventCodec.MAGIC, (magic, in) -> CombatOutcomeEventCodec.readEvent(in));
-        family.put(PostureFrameCodec.BLOCK_MAGIC, (magic, in) -> PostureFrameCodec.readBlock(in));
+        // Offline readers meet older, narrower recorded blocks; the live synthetic seat decodes PSTB exactly first.
+        family.put(PostureFrameCodec.BLOCK_MAGIC, (magic, in) -> PostureFrameCodec.readBlockRecorded(in));
         // A mount dump once died "unknown inner magic 0x56434647" on a voice-era .ccwr:
         // every DOWN-direction magic the serve can put on the wire is a family member — an
         // unknown magic is the one throw site, so a lane added to the serve without a row here

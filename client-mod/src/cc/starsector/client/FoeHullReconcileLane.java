@@ -149,6 +149,10 @@ final class FoeHullReconcileLane {
     private int hullWireAckedPrepaidExpired;
     /** The stash hp identity twins: prepaid_hp = netted + unmatched + expired_hp + cleared + live. */
     private float hullWireAckedNettedHp, hullWireAckedUnmatchedHp, hullWireAckedPrepaidExpiredHp, hullWireAckedStashClearedHp;
+    /** The credit ring's STREAM stash twins of the count and the four hp totals above. The
+     *  prepaid count + hp stay unsplit, so prepaid_hp = BOTH stashes' netted + unmatched + expired_hp + cleared + live. */
+    private int hullWireAckedPrepaidExpiredStream;
+    private float hullWireAckedNettedHpStream, hullWireAckedUnmatchedHpStream, hullWireAckedPrepaidExpiredHpStream, hullWireAckedStashClearedHpStream;
     /** Applies whose SOURCE was a server-killed ship body (the engine's own
      *  death explosion / a hulk's ram): server-dealt, already on the wire, recorded acked with NO replay
      *  entry. Classified by {@code PredictReconcileCombatPlugin.hullSourceClass} at the cap seam (renamed
@@ -166,6 +170,11 @@ final class FoeHullReconcileLane {
      *  count on the {@code _replay} twins, never the presenter's meters. */
     private boolean wireAckedReplay;
     private int hullWireAckedReplayTotal, hullWireAckedRestoredReplayTotal;
+    /** The open window is an own-stream hit bracket's: its applies / restores count on the
+     *  {@code _stream} twins and its apply-first prepay rides the credit ring's stream stash. Set only by
+     *  {@link #beginWireAckedApplyStream}; every other begin and the end clear it, so it never rides a replay window. */
+    private boolean wireAckedStream;
+    private int hullWireAckedStreamTotal, hullWireAckedRestoredStreamTotal;
     /** max-hull mirror counters: writes landed (or would-land in meter mode) / log lines /
      *  own-ship skew snapshots (MEASURE ONLY — the own body is never written here). */
     private int maxHullMirrors;
@@ -193,36 +202,83 @@ final class FoeHullReconcileLane {
     private float stepUpMaxHp, stepUpMaxFrac, stepDownMaxHp, stepDownMaxFrac;
     private long stepUpMaxHpTick = -1L, stepUpMaxFracTick = -1L, stepDownMaxHpTick = -1L, stepDownMaxFracTick = -1L;
 
-    /** The wire-acked apply window (see {@link #wireAckedApply}); always paired with
-     *  {@link #endWireAckedApply()} in a {@code finally}. No-arg = an unknown hit tick. */
-    void beginWireAckedApply() {
-        beginWireAckedApply(-1L);
+    /** The wire-acked window's OWNER. Every begin mints a fresh serial
+     *  ({@code wireAckedSerialSeq} counts up from 1; a signed long, never 0: 0 is skipped should it ever wrap) and
+     *  returns it; the owner forms {@link #endWireAckedApply(long)} and {@link #undoWireAckedApply(long)} act only
+     *  on the window that serial opened while it is still open. So a caller whose window a later begin took, or
+     *  another caller's end already closed, can neither end nor undo a window it does not own: an outlived bracket
+     *  can no longer end a presenter's window. {@code wireAckedOpenSerial} = the open window's serial, read only
+     *  while {@link #wireAckedApply} is set. The three counters are cumulative over this object's life (one per plugin; never reset)
+     *  and printed by {@link #wireAckedWindowTokens}: {@code wireAckedLost} = owner end / undo CALLS that found
+     *  their window gone (an end and an undo of one lost window count 2); {@code wireAckedNestedBegin} = begins
+     *  that took a window still open; {@code inertCapWindowSkips} = remote-cap reports inside a window whose
+     *  booking was skipped because that cap is not its body's current one ({@code HullCapLane.RemoteDamageCap}). */
+    private long wireAckedSerialSeq;
+    private long wireAckedOpenSerial;
+    int wireAckedLost;
+    int wireAckedNestedBegin;
+    int inertCapWindowSkips;
+
+    /** The wire-acked apply window (see {@link #wireAckedApply}); always paired with an end in a
+     *  {@code finally}: the owner form {@link #endWireAckedApply(long)} with the returned serial, or the legacy
+     *  {@link #endWireAckedApply()}. No-arg = an unknown hit tick. Returns the window's owner serial (never 0). */
+    long beginWireAckedApply() {
+        return beginWireAckedApply(-1L);
     }
 
     /** The window with the hit's SERVER tick (the end event's): the credit consume inside it is
      *  ORDER-BOUND by it ({@code HullLedger.consumeWireAcked}); {@code -1} = unknown (any live
-     *  credit, counted {@code wire_acked_untick}). */
-    void beginWireAckedApply(long hitTick) {
+     *  credit, counted {@code wire_acked_untick}).
+     *  Returns the new window's owner serial (never 0); a begin while a
+     *  window is still open takes that window (its owner's end and undo then find it gone), counted
+     *  {@code wireAckedNestedBegin}. */
+    long beginWireAckedApply(long hitTick) {
+        if (wireAckedApply) {
+            wireAckedNestedBegin++;
+        }
         wireAckedApply = true;
+        wireAckedStream = false; // a begin that takes a stream window makes it its own class
         wireAckedHitTick = hitTick;
         wireAckedLedger = null;
         wireAckedRecApplied = 0f;
         wireAckedRecUnc = 0f;
+        long serial = ++wireAckedSerialSeq;
+        if (serial == 0L) {
+            serial = ++wireAckedSerialSeq;
+        }
+        wireAckedOpenSerial = serial;
+        return serial;
     }
 
-    /** The replay-window overload + the replica caps' read seams. */
-    void beginWireAckedApply(long hitTick, boolean replay) {
-        beginWireAckedApply(hitTick);
+    /** The replay-window overload + the replica caps' read seams.
+     *  Returns the window's owner serial, as the one-argument form. */
+    long beginWireAckedApply(long hitTick, boolean replay) {
+        long serial = beginWireAckedApply(hitTick);
         wireAckedReplay = replay;
+        return serial;
+    }
+
+    /** The own-stream hit bracket's window: the one-argument form, classed STREAM for its
+     *  life ({@link #wireAckedStream}); a stream window is never a replay one. {@code hitTick} = the round's
+     *  predicted SERVER hit tick, the consume's order bound as there ({@code -1} = unknown). Returns the window's
+     *  owner serial (never 0), ended / undone by the owner forms like any other. */
+    long beginWireAckedApplyStream(long hitTick) {
+        long serial = beginWireAckedApply(hitTick);
+        wireAckedReplay = false;
+        wireAckedStream = true;
+        return serial;
     }
 
     boolean wireAckedOpen() { return wireAckedApply; }
 
     ArmorCellLane armorCells() { return armorCellLane; } // the FOE instance (the replica caps' replay seam)
 
+    /** The owner-less end: acts on whatever window is open, whoever opened it. Since main's join
+     * src reaches it only through {@link #endWireAckedApply(long)}; the game-free verifiers call it directly. */
     void endWireAckedApply() {
         wireAckedApply = false;
         wireAckedReplay = false;
+        wireAckedStream = false;
         wireAckedHitTick = -1L;
         wireAckedLedger = null;
     }
@@ -234,7 +290,9 @@ final class FoeHullReconcileLane {
      *  a bare restore would fold the whole hit as an unexplained UP into {@code absorbedUp}, the
      *  CLOSE row's heal witness. {@code wireAcked} keeps its count (the apply happened). Call
      *  inside the window, after the restore; returns the hull amount reversed (0 = nothing was
-     *  recorded — no ledger yet, a closed ledger, or a shield hit). */
+     *  recorded — no ledger yet, a closed ledger, or a shield hit). The owner-less undo: acts on whatever
+     *  window is open, whoever opened it. Since main's join src reaches it only through
+     *  {@link #undoWireAckedApply(long)}; the game-free verifiers call it directly. */
     float undoWireAckedApply() {
         HullLedger l = wireAckedLedger;
         if (l == null || l.closed) {
@@ -245,11 +303,51 @@ final class FoeHullReconcileLane {
         l.rawHullUnc += wireAckedRecUnc;
         l.attributedThisFrame -= wireAckedRecApplied;
         l.wireAckedRestored++;
-        if (wireAckedReplay) hullWireAckedRestoredReplayTotal++; else hullWireAckedRestoredTotal++;
+        if (wireAckedReplay) hullWireAckedRestoredReplayTotal++;
+        else if (wireAckedStream) hullWireAckedRestoredStreamTotal++; else hullWireAckedRestoredTotal++;
         wireAckedLedger = null;
         wireAckedRecApplied = 0f;
         wireAckedRecUnc = 0f;
         return undone;
+    }
+
+    /** true while {@code serial} names the OPEN window. A minted serial
+     *  is never 0, so 0 (a caller that opened nothing) never matches. */
+    private boolean ownsWireAckedWindow(long serial) {
+        return wireAckedApply && serial != 0L && serial == wireAckedOpenSerial;
+    }
+
+    /** The OWNER's end: ends the window (as the legacy form) only when
+     *  {@code serial} opened it and it is still open, and answers true. Otherwise ends nothing, counts
+     *  {@code wireAckedLost} and answers false: the window was taken by a later begin (whose own end closes it)
+     *  or already closed by another caller. */
+    boolean endWireAckedApply(long serial) {
+        if (!ownsWireAckedWindow(serial)) {
+            wireAckedLost++;
+            return false;
+        }
+        endWireAckedApply();
+        wireAckedOpenSerial = 0L;
+        return true;
+    }
+
+    /** The OWNER's undo: the legacy undo's exact reversal, only when
+     *  {@code serial} opened the still-open window (0 then still means nothing was recorded). Otherwise undoes
+     *  nothing, counts {@code wireAckedLost} and answers 0: whatever the window holds now is another owner's. */
+    float undoWireAckedApply(long serial) {
+        if (!ownsWireAckedWindow(serial)) {
+            wireAckedLost++;
+            return 0f;
+        }
+        return undoWireAckedApply();
+    }
+
+    /** The window-ownership meters, cumulative over this object's life:
+     *  {@code wlost} = owner end / undo calls whose window was gone, {@code wnest} = begins over a still-open
+     *  window, {@code inertskip} = in-window bookings an inert remote cap skipped. Each is a count, never negative.
+     *  Printed at the tail of the own-stream door row ({@code OwnAutofireStreamLane.doorRow}). */
+    String wireAckedWindowTokens() {
+        return " wlost=" + wireAckedLost + " wnest=" + wireAckedNestedBegin + " inertskip=" + inertCapWindowSkips;
     }
 
     FoeHullReconcileLane(PredictReconcileCombatPlugin plugin, boolean meter, boolean apply,
@@ -742,7 +840,28 @@ final class FoeHullReconcileLane {
                 + " predict_foe_hull_wire_acked_prepaid_expired_hp=" + fmt1(hullWireAckedPrepaidExpiredHp)
                 + " predict_foe_hull_wire_acked_stash_cleared_hp=" + fmt1(hullWireAckedStashClearedHp)
                 + " predict_foe_hull_wire_acked_replay=" + hullWireAckedReplayTotal // the ACL armor-REPLAY twin
-                + " predict_foe_hull_wire_acked_restored_replay=" + hullWireAckedRestoredReplayTotal;
+                + " predict_foe_hull_wire_acked_restored_replay=" + hullWireAckedRestoredReplayTotal
+                + wireAckedStreamTokens();
+    }
+
+    /** The own-stream windows' ledger run: fixed tokens, numbers only, space-led, cumulative
+     *  over this object's life, none ever negative. One builder for both prints: the end of {@link #creditLaneTokens}
+     *  and the own-stream door row's tail ({@code OwnAutofireStreamLane.doorRow}). In order: the applies and the
+     *  restores booked inside a stream window, then the credit ring's stream stash split (netted hp, unmatched hp,
+     *  prepaid-expired count + hp, stash-cleared hp); each name = the plain token's + {@code _stream}. Unmatched +
+     *  prepaid-expired stream hp is NO BOUND on false-spark HULL hp, either way:
+     * it reads LOW where another shooter's drop on the same body in the same label window nets a stream
+     *  stash that truly missed, and HIGH under multi-tick fire, where the one-label stash books a real hit whose
+     *  drop lands on a later label as unmatched. A per-tick slot stash is owed only if a flight grades false
+     *  sparks from these tokens. Hull hits only: a shield or armor-only spark leaves no ledger entry. */
+    String wireAckedStreamTokens() {
+        return " predict_foe_hull_wire_acked_stream=" + hullWireAckedStreamTotal
+                + " predict_foe_hull_wire_acked_restored_stream=" + hullWireAckedRestoredStreamTotal
+                + " predict_foe_hull_wire_acked_netted_hp_stream=" + fmt1(hullWireAckedNettedHpStream)
+                + " predict_foe_hull_wire_acked_unmatched_hp_stream=" + fmt1(hullWireAckedUnmatchedHpStream)
+                + " predict_foe_hull_wire_acked_prepaid_expired_stream=" + hullWireAckedPrepaidExpiredStream
+                + " predict_foe_hull_wire_acked_prepaid_expired_hp_stream=" + fmt1(hullWireAckedPrepaidExpiredHpStream)
+                + " predict_foe_hull_wire_acked_stash_cleared_hp_stream=" + fmt1(hullWireAckedStashClearedHpStream);
     }
 
     /** The lane totals of the meter line (each token space-led; one builder so the contract's
@@ -1004,7 +1123,8 @@ final class FoeHullReconcileLane {
                 // wire truth); rawHull still records the local apply (the raw instrument's law)
                 // until the caller restores the engine hull and undoes it.
                 wireAcked++;
-                if (wireAckedReplay) hullWireAckedReplayTotal++; else hullWireAckedTotal++;
+                if (wireAckedReplay) hullWireAckedReplayTotal++;
+                else if (wireAckedStream) hullWireAckedStreamTotal++; else hullWireAckedTotal++;
                 if (wireAckedLedger == null || wireAckedLedger == this) {
                     wireAckedLedger = this;
                     wireAckedRecApplied += applied;
@@ -1152,13 +1272,19 @@ final class FoeHullReconcileLane {
             drop = Math.min(drop, Math.max(0f, net)); // h3: a regen-phase leftover mints nothing
             // An apply-first wire-acked hit's own drop
             // is netted out BEFORE the mint (never an orphan credit); a too-late stash is counted.
-            int pxp0 = credits.prepaidExpired;
+            int pxp0 = credits.prepaidExpired, sxp0 = credits.prepaidExpiredStream;
             float net0 = credits.nettedHp, unm0 = credits.unmatchedHp, pxh0 = credits.prepaidExpiredHp;
+            float snet0 = credits.nettedHpStream, sunm0 = credits.unmatchedHpStream, sxh0 = credits.prepaidExpiredHpStream;
             drop = credits.netPrepaid(drop, snapLabel);
             hullWireAckedPrepaidExpired += credits.prepaidExpired - pxp0;
             hullWireAckedNettedHp += credits.nettedHp - net0;
             hullWireAckedUnmatchedHp += credits.unmatchedHp - unm0;
             hullWireAckedPrepaidExpiredHp += credits.prepaidExpiredHp - pxh0;
+            // the stream stash's four: netted after the plain stash, against the drop it left
+            hullWireAckedPrepaidExpiredStream += credits.prepaidExpiredStream - sxp0;
+            hullWireAckedNettedHpStream += credits.nettedHpStream - snet0;
+            hullWireAckedUnmatchedHpStream += credits.unmatchedHpStream - sunm0;
+            hullWireAckedPrepaidExpiredHpStream += credits.prepaidExpiredHpStream - sxh0;
             drop = pairLateTwins(drop, snapLabel);
             boolean holdMint = resumeMintHold; // the first snapshot after RESUME
             resumeMintHold = false;
@@ -1291,7 +1417,8 @@ final class FoeHullReconcileLane {
                 hullWireAckedUntick++;
                 consumeCredit(applied, Long.MIN_VALUE);
             } else if (hit > lastSnapLabel) {
-                credits.prepay(applied, hit);
+                // a stream window's prepay rides the ring's stream stash (netted after the plain one)
+                if (wireAckedStream) credits.prepayStream(applied, hit); else credits.prepay(applied, hit);
                 hullWireAckedPrepaid++;
                 hullWireAckedPrepaidHp += applied;
             } else if (hit < lastSnapLabel - HullCreditRing.CREDIT_TICKS) {
@@ -1375,10 +1502,11 @@ final class FoeHullReconcileLane {
             entries.clear();
             outstanding = 0f;
             float clrHp0 = credits.clearedHp; // The cleared-hp lane total
-            float stash0 = credits.clearedStashHp;
+            float stash0 = credits.clearedStashHp, sstash0 = credits.clearedStashHpStream;
             credits.clear(); // A resume reconciles from wire, credits included
             hullCreditClearedHpTotal += credits.clearedHp - clrHp0;
             hullWireAckedStashClearedHp += credits.clearedStashHp - stash0;
+            hullWireAckedStashClearedHpStream += credits.clearedStashHpStream - sstash0;
             resumeMintHold = true; // the stall's whole drop is never a credit
         }
 

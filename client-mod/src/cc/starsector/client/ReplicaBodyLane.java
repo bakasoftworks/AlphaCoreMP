@@ -104,7 +104,11 @@ final class ReplicaBodyLane {
                 applied = true;
             }
             if (capEntity != null && !capped.booleanValue()) {
-                ship.addListener(plugin.hullCap.new RemoteDamageCap(capEntity));
+                // A body this row comes back to keeps the row's old cap (a forget clears
+                // the ledger above, never the listener): that cap serves again, a second one would book twice
+                if (!plugin.hullCap.hasRemoteCap(ship, capEntity)) {
+                    ship.addListener(plugin.hullCap.new RemoteDamageCap(capEntity));
+                }
                 plugin.remoteBodyTreated.put(ship, Boolean.TRUE);
                 applied = true;
             }
@@ -164,6 +168,8 @@ final class ReplicaBodyLane {
      *  is its cue). */
     float applyWireAckedHit(ShipAPI victim, Vector2f at, float damage, DamageType type,
             float emp, Object source, boolean bypassShields, boolean playSound, long hitTick) {
+        // an own-stream hit bracket left open past its own apply closes first, so this apply owns the window and the armor snapshot
+        plugin.ownStream.hitBracket.frameStep();
         if (victim == null || plugin.engine == null || !remoteBodyFullyTreated(victim)) {
             return -1f;
         }
@@ -176,7 +182,7 @@ final class ReplicaBodyLane {
         // (null) the apply still runs — presentation lane.
         WireAckedFluxWindow flux = bypassShields ? null : WireAckedFluxWindow.arm(victim, damage, type, source);
         float dealt = 0f;
-        plugin.hullLane.beginWireAckedApply(hitTick);
+        long window = plugin.hullLane.beginWireAckedApply(hitTick); // this apply's owner serial: its undo and end name it
         boolean armorArmed = snapshotWireAckedArmor(victim); // The armor twin, restored below
         try {
             plugin.engine.applyDamage(victim, at, damage, type, emp, bypassShields, false, source, playSound);
@@ -195,13 +201,13 @@ final class ReplicaBodyLane {
                 if (dealt > 0f && victim.isAlive() && !victim.isHulk()) {
                     plugin.mirrorHull(victim, pre);
                     if (victim.getHitpoints() > post) {
-                        plugin.hullLane.undoWireAckedApply(); // counts predict_foe_hull_wire_acked_restored
+                        plugin.hullLane.undoWireAckedApply(window); // counts predict_foe_hull_wire_acked_restored
                     }
                 }
             } catch (Throwable ignore) {
                 // presentation lane: an unrestored dip is returned by the next reconcile write
             }
-            plugin.hullLane.endWireAckedApply();
+            plugin.hullLane.endWireAckedApply(window);
             if (flux != null) {
                 boolean restored = flux.restore();
                 if (flux.stoppedOverload) {
@@ -257,6 +263,8 @@ final class ReplicaBodyLane {
      */
     float applyWireAckedOwnHit(ShipAPI own, Vector2f at, float damage, DamageType type, boolean bypassShields,
             Object source, long hitTick) {
+        // an own-stream hit bracket left open past its own apply closes first, so this apply owns the armor snapshot
+        plugin.ownStream.hitBracket.frameStep();
         if (own == null || plugin.engine == null) {
             return Float.NaN;
         }
@@ -382,12 +390,13 @@ final class ReplicaBodyLane {
      * around {@code at}: the presenter's point is the facing-surface point, not the engine's
      * resolved hit cell (the armor step picks the cell itself), so only the whole grid is exact
      * for whatever cells the engine touches; the cost is one copy of ≤ a few hundred floats per
-     * wire-acked hit (an own-missile / mine end — never per frame). Returns true when a
+     * wire-acked hit (an own-missile / mine end, or a bracketed own-stream round's hit — never per
+     * frame). Returns true when a
      * snapshot is armed for {@link #restoreWireAckedArmor}; false for no grid, or a nested call
      * while one is armed (counted {@code wireAckedArmorNested}, not a fault — the outer snapshot is
      * kept and its restore covers the inner strip). Total.
      */
-    private boolean snapshotWireAckedArmor(ShipAPI victim) {
+    boolean snapshotWireAckedArmor(ShipAPI victim) {
         if (wireAckedArmorArmed) {
             wireAckedArmorNested++;
             return false;
@@ -431,7 +440,7 @@ final class ReplicaBodyLane {
      * {@code cellLane} = the cell lane whose section stamps this restore consumes: the FOE instance for a
      * replica, the OWN instance for the own ship.
      */
-    private void restoreWireAckedArmor(ShipAPI victim, ArmorCellLane cellLane) {
+    void restoreWireAckedArmor(ShipAPI victim, ArmorCellLane cellLane) {
         wireAckedArmorArmed = false;
         try {
             ArmorGridAPI grid = victim.getArmorGrid();

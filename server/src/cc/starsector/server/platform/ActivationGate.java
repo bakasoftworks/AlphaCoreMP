@@ -59,12 +59,12 @@ public final class ActivationGate {
     /** The ONE stdout line a VALID decision prints (once per JVM) — no version, no hash, no value. */
     public static final String OK_LINE = "key-gate ok";
 
-    // ---- PINNED 0.98.5a-RC8 (the drift guard; a new game version = a new server build). ----
+    // ---- PINNED 0.98.5a-RC10 (the drift guard; a new game version = a new server build). ----
 
     /** The game's compiled {@code com.fs.starfarer.Version.versionOnly} constant this build supports. */
-    public static final String SUPPORTED_GAME_VERSION = "0.98.5a-RC8";
+    public static final String SUPPORTED_GAME_VERSION = "0.98.5a-RC10";
     /**
-     * SHA-256 (lowercase hex) of the launcher-settings class file (the engine-name table's launcher-class row; 9289
+     * SHA-256 (lowercase hex) of the launcher-settings class file (the engine-name table's launcher-class row; 9310
      * bytes) as the pinned install ships it inside the game's core engine jar.
      *
      * Computed by reading that jar entry and hashing its bytes (PowerShell:
@@ -72,13 +72,14 @@ public final class ActivationGate {
      * {@code SHA256.ComputeHash}; any {@code unzip -p <jar> <entry> | sha256sum} gives the same).
      * {@code ActivationGateEngineSmoke} row E2b recomputes it through {@link EngineProbe} on the install.
      *
+     *
      */
     public static final String LAUNCHER_CHECK_CLASS_SHA256 =
-            "ac1c502df12bcdf4e8c1d79853436ce64a622dde762298dbbb81e6e7f562ad84";
+            "16e28245b88652c6a149678480eff6cc6ff736cc6dae9976a85182ce531c01e6";
     /**
      * SHA-256 (lowercase hex) of the SAME launcher-settings class as the game's LINUX download of
      * {@link #SUPPORTED_GAME_VERSION} ships it inside its own core engine jar, under
-     * {@link #LAUNCHER_CHECK_CLASS_ENTRY_LINUX} (that download keeps the jar at its root, beside the launchers; 10353
+     * {@link #LAUNCHER_CHECK_CLASS_ENTRY_LINUX} (that download keeps the jar at its root, beside the launchers; 9346
      * bytes - another engine build of the same version, so its bytes differ from
      * {@link #LAUNCHER_CHECK_CLASS_SHA256}'s). NOT a pin of this gate: {@link #decide} compares only the Windows pin, on
      * every host, because the serve runs the Windows game files on a Linux host too. Its one reader is the host-side
@@ -87,34 +88,29 @@ public final class ActivationGate {
      *
      */
     public static final String LAUNCHER_CHECK_CLASS_SHA256_LINUX =
-            "54f539c97e1a3ddda907bf52ca28649a4fe08e915034afc0b3a52ef774a905ba";
+            "92b748489aca8a9521e4f0068be0408680ecff31a21adebd08704e130d57e086";
     /**
      * The jar entry name under which the game's LINUX download of {@link #SUPPORTED_GAME_VERSION} ships the
      * launcher-settings class whose bytes {@link #LAUNCHER_CHECK_CLASS_SHA256_LINUX} pins. WHY its own constant: that
      * download is another engine build of the same version, naming its classes on its own, so it may name the class
-     * otherwise than the Windows files do (at this build it does: the Windows files name it {@code Object}, the table's
-     * launcher-class row; the Linux download names it {@code oo} followed by 254 capital {@code O}s, a 256-char simple
-     * name), and the engine-name table holds the Windows files' names only. It moves
+     * otherwise than the Windows files do (at this build it does: the Windows files name it {@code C}, the table's
+     * launcher-class row; the Linux download names it {@code oo} followed by two capital {@code O}s), and the
+     * engine-name table holds the Windows files' names only. It moves
      * WITH {@link #LAUNCHER_CHECK_CLASS_SHA256_LINUX}: a new game build re-pins the two together. Read from the Linux
      * download's own core jar, paired with the Windows class by its members, strings and instruction sequence: this
      * entry's bytes hash to that sha. Same one reader as that sha.
      *
-     * <p>WRITTEN AS COUNTED PIECES, never one literal: the entry is 288 chars (the 28-char package-and-{@code oo} head,
-     * 254 {@code O}s, the 6-char {@code .class} tail), too long to type or read whole without a miscount. Each quoted
-     * {@code O} piece below is 10 chars, five pieces to a line, five lines (250), then one 4-char piece (254). A
-     * {@code +} of string literals is a compile-time constant: javac folds it into ONE string here and inlines that
-     * string into its reader, exactly as a single literal would. {@code ActivationGateContractRows} row G12 pins the
-     * length and the shape; the folded value, read back from the compiled class, equals the Linux jar's own entry name
-     * byte for byte (measured at the pin).
+     * <p>WRITTEN AS COUNTED PIECES, never one literal: an engine-internal name can be a long run of one letter, too
+     * long to type or read whole without a miscount, so the entry is always spelt in pieces of stated length. At this
+     * build it is 36 chars: the 28-char package-and-{@code oo} head, a 2-char {@code O} run, the 6-char {@code .class}
+     * tail. A {@code +} of string literals is a compile-time constant: javac folds it into ONE string here and inlines
+     * that string into its reader, exactly as a single literal would. {@code ActivationGateContractRows} row G12 pins
+     * the length and the shape; the folded value, read back from the compiled class, equals the Linux jar's own entry
+     * name byte for byte (measured at the pin).
      *
      */
     public static final String LAUNCHER_CHECK_CLASS_ENTRY_LINUX = "com/fs/starfarer/launcher/oo"
-            + "OOOOOOOOOO" + "OOOOOOOOOO" + "OOOOOOOOOO" + "OOOOOOOOOO" + "OOOOOOOOOO"
-            + "OOOOOOOOOO" + "OOOOOOOOOO" + "OOOOOOOOOO" + "OOOOOOOOOO" + "OOOOOOOOOO"
-            + "OOOOOOOOOO" + "OOOOOOOOOO" + "OOOOOOOOOO" + "OOOOOOOOOO" + "OOOOOOOOOO"
-            + "OOOOOOOOOO" + "OOOOOOOOOO" + "OOOOOOOOOO" + "OOOOOOOOOO" + "OOOOOOOOOO"
-            + "OOOOOOOOOO" + "OOOOOOOOOO" + "OOOOOOOOOO" + "OOOOOOOOOO" + "OOOOOOOOOO"
-            + "OOOO" + ".class";
+            + "OO" + ".class";
     /** The prefs node the engine's check reads; on Windows {@code HKCU\Software\JavaSoft\Prefs\com\fs\starfarer}. */
     public static final String KEY_NODE_PATH = "/com/fs/starfarer";
     /** The JDK's own platform prefs stores (Windows registry, Linux/BSD file store, macOS plist). */

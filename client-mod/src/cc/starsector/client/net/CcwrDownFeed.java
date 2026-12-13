@@ -1,6 +1,7 @@
 package cc.starsector.client.net;
 
 import cc.starsector.client.ServerTickRate;
+import cc.starsector.server.runtime.WireKnob;
 import cc.starsector.server.runtime.WireRecordSink;
 
 import java.io.BufferedInputStream;
@@ -14,6 +15,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.zip.CRC32;
 
 /**
  * wq P18 — the DOWN twin of {@link CcwrIntentSourceReader}: a STREAMING walk over one
@@ -25,15 +27,19 @@ import java.util.Map;
  * records), so the walk holds ONE record at a time on the door's pacer thread; UP records are
  * skipped without decoding. Same classloader-B allowlist as the intent reader (class doc there):
  * {@code URL.openStream} for the bytes, {@link WireBytes} primitives, {@link WireRecordSink} for
- * compile-time constants ONLY (inlined — no runtime reference, bytecode-guarded by the verifier).
+ * compile-time constants ONLY (inlined — no runtime reference, bytecode-guarded by the verifier);
+ * the PSTB widen adds only {@link WireKnob} (bundled in the mod jar) and {@code CRC32}, the live
+ * posture reader's own names, never the server's posture codec (not bundled).
  *
  * <p><b>Split law.</b> A stamped tick record body is {@code [GPEE*][EDSP*][AWSS chunk*]} and an
  * un-stamped fan record is ONE ctrl frame ({@code DownTickComposition} / the door's fan sites);
  * frames are 4-char-magic-led and self-delimited only by their own codec read, so the split runs
  * the client's own demux ({@link MultiplexedServerStreamReader#readMessage}) over a
- * position-exposing byte stream and cuts at the consumed extents — byte-exact, and an unknown
- * magic throws exactly where the live client would. {@code SNAPSHOT}/{@code AWSD_SNAPSHOT} ride
- * the SNAP channel live, everything else CTRL ({@code sendTickToSession}).
+ * position-exposing byte stream and cuts at the consumed extents — byte-exact, except a LIFTED
+ * frame (an older GPEE stamp re-stamped, an older-width PSTB widened: the REEL COMPAT methods),
+ * which is cut as lifted; an unknown magic throws exactly where the live client would.
+ * {@code SNAPSHOT}/{@code AWSD_SNAPSHOT} ride the SNAP channel live, everything else CTRL
+ * ({@code sendTickToSession}). The lifted-frame exception.
  */
 public final class CcwrDownFeed implements AutoCloseable {
 
@@ -186,15 +192,20 @@ public final class CcwrDownFeed implements AutoCloseable {
         return records;
     }
 
-    /** The oldest GPEE schema {@link #restampLegacyEdgeFrame} lifts to the live one: 16 → 17 is
-     * add-a-kind (BLAST_HIT), width and every older kind's slots unchanged. 15 stays out — v16
+    /** The oldest GPEE schema {@link #restampLegacyEdgeFrame} lifts to the live one: 16 → 17 was
+     * add-a-kind (BLAST_HIT) and 17 → 18 sets a phase-int bit no older frame carries (the discharge
+     * AUTO flag); width and every older kind's slots unchanged both times. 15 stays out — v16
      * re-meant the long slot of WEAPON_DISCHARGE. */
     static final int EDGE_RESTAMP_FLOOR = 16;
+
+    /** The schema the BLAST_HIT kind was born at (mirror of the server codec's
+     *  min-schema pin for that kind); a BLAST_HIT in an older frame is never lifted. */
+    private static final int EDGE_BLAST_HIT_BORN_AT = 17;
 
     /** The live GPEE schema the floor above was decided against. A schema bump leaves this behind,
      * which turns the restamp OFF (old reels throw loudly, as before) until the bump's author
      * re-decides the floor: same width + add-a-kind keeps it, a re-meant slot raises it. */
-    static final int EDGE_RESTAMP_DECIDED_AT = 17;
+    static final int EDGE_RESTAMP_DECIDED_AT = 18;
 
     /**
      * REEL COMPAT: a reel recorded by an older serve
@@ -205,7 +216,8 @@ public final class CcwrDownFeed implements AutoCloseable {
      * {@code [EDGE_RESTAMP_FLOOR, live)} is re-stamped IN PLACE to the live schema, so both this
      * split's demux and the observer session's own decode read it. A kind born after the frame's
      * stamp (BLAST_HIT in a schema-16 frame) is left alone and refuses at the reader, the server
-     * codec's own law ({@code GameplayEdgeEventCodec}: kind requires schema ≥ its min).
+     * codec's own law ({@code GameplayEdgeEventCodec}: kind requires schema ≥ its min); so is a
+     * frame whose phase int carries any bit above the phase code (the AUTO flag was born at 18).
      *
      * @return whether the two schema bytes were rewritten
      */
@@ -222,8 +234,14 @@ public final class CcwrDownFeed implements AutoCloseable {
             return false;
         }
         int kindCode = intAt(body, at + 26); // + schema(2) + simTick(8) + entityId(8)
-        if (kindCode == ClientGameplayEdgeEvent.Kind.BLAST_HIT.wireCode()) {
+        if (kindCode == ClientGameplayEdgeEvent.Kind.BLAST_HIT.wireCode() && schema < EDGE_BLAST_HIT_BORN_AT) {
             return false; // born at 17: never lawful in an older frame
+        }
+        // The phase int (+ kind(4)) of a pre-18 frame is a bare phase code; a
+        // set bit above it (the AUTO flag, born at 18, or any other) is never lifted into a
+        // lawful-looking edge: the frame keeps its stamp and refuses at the reader.
+        if ((intAt(body, at + 30) & ~ClientGameplayEdgeEvent.PHASE_CODE_MASK) != 0) {
+            return false;
         }
         body[at + 8] = (byte) (live >>> 8);
         body[at + 9] = (byte) live;
@@ -235,23 +253,134 @@ public final class CcwrDownFeed implements AutoCloseable {
     }
 
     /**
+     * The oldest knob-slot count {@link #liftLegacyPostureFrame}
+     * widens to the live {@link WireKnob#KNOB_SLOTS}. Schema 2 of the posture block was born with 8
+     * slots and widened later at an unchanged schema (a ninth knob); no schema-2 serve ever wrote
+     * fewer, so a narrower PSTB is not a recording and refuses at the reader as before. The law is
+     * keyed on the slot count, so a later widening (a tenth knob) lifts every older width with no
+     * new code.
+     */
+    static final int POSTURE_LIFT_FLOOR_SLOTS = 8;
+
+    /**
+     * REEL COMPAT for the posture block. The live reader
+     * ({@link ClientPostureBlockReader}) is exact-width by law, so a reel whose admission records
+     * carry an older-width PSTB (fewer knob slots, the same schema) died at its first admission:
+     * the reader asks for the live width and runs off the record. A PSTB rides ALONE in its record,
+     * so its recorded width is the record's remainder from {@code at} (never a CRC probe). The frame
+     * is widened only when ALL hold: the PSTB magic, type code and schema; an even knob buffer of S
+     * slots, S in [{@link #POSTURE_LIFT_FLOOR_SLOTS}, live); the stored CRC32 matching (a bad CRC
+     * is never re-computed, so a corrupt frame never looks valid); {@code knobCount <= S}; carried ids
+     * strictly ascending, each known to the live census, with no census id missing below the
+     * highest carried one (no serve wrote a gap: it encodes its whole census); zero padding past
+     * knobCount. The widened frame keeps the recorded header, flags, tag and pairs byte for byte,
+     * appends each census id above the highest carried one at its table default in id order,
+     * zero-pads, and re-seals the CRC over the live width; the live reader then judges it exactly
+     * as a live frame. Only {@link #split} reaches this: the live wire stays exact-width.
+     *
+     * @return the live-width frame, or {@code null} when the frame at {@code at} is not lifted (it
+     *         then refuses at the reader as before)
+     */
+    static byte[] liftLegacyPostureFrame(byte[] body, int at) {
+        final int knobAt = ClientPostureBlockReader.HEADER_BYTES + 1 + Short.BYTES + 1
+                + ClientPostureBlockReader.TAG_BUFFER_BYTES; // + flags(1) + knobCount(2) + tagLen(1) + tag
+        final int knobBytes = body.length - at - knobAt - Integer.BYTES; // the CRC32 rides last
+        if (knobBytes < 2 * POSTURE_LIFT_FLOOR_SLOTS || knobBytes >= 2 * WireKnob.KNOB_SLOTS
+                || knobBytes % 2 != 0) {
+            return null;
+        }
+        if (intAt(body, at) != ClientPostureBlockReader.MAGIC
+                || intAt(body, at + 4) != ClientPostureBlockReader.MESSAGE_TYPE_CODE
+                || u16At(body, at + 8) != ClientPostureBlockReader.SCHEMA_VERSION) {
+            return null;
+        }
+        final int sealAt = knobAt + knobBytes;
+        CRC32 crc = new CRC32();
+        crc.update(body, at, sealAt);
+        if (intAt(body, at + sealAt) != (int) crc.getValue()) {
+            return null;
+        }
+        final int knobCount = u16At(body, at + ClientPostureBlockReader.HEADER_BYTES + 1); // after flags
+        if (2 * knobCount > knobBytes) {
+            return null;
+        }
+        int highest = 0;
+        for (int i = 0; i < knobCount; i++) {
+            int id = body[at + knobAt + 2 * i] & 0xff;
+            if (id <= highest || WireKnob.byId(id) == null) {
+                return null; // a duplicate, out of order, or unknown to the live census
+            }
+            for (int skipped = highest + 1; skipped < id; skipped++) {
+                if (WireKnob.byId(skipped) != null) {
+                    return null; // a census id missing below a carried one: never written
+                }
+            }
+            highest = id;
+        }
+        for (int i = knobAt + 2 * knobCount; i < sealAt; i++) {
+            if (body[at + i] != 0) {
+                return null;
+            }
+        }
+        byte[] frame = new byte[ClientPostureBlockReader.FRAME_BYTES];
+        System.arraycopy(body, at, frame, 0, knobAt + 2 * knobCount);
+        int count = knobCount;
+        for (int id = highest + 1; id <= 0xff; id++) { // ids are u8 on the wire
+            WireKnob knob = WireKnob.byId(id);
+            if (knob == null) {
+                continue;
+            }
+            if (count == WireKnob.KNOB_SLOTS) {
+                return null; // a census wider than the live buffer: never written live, never lifted
+            }
+            frame[knobAt + 2 * count] = (byte) id;
+            frame[knobAt + 2 * count + 1] = (byte) knob.defaultChoice();
+            count++;
+        }
+        frame[ClientPostureBlockReader.HEADER_BYTES + 1] = (byte) (count >>> 8);
+        frame[ClientPostureBlockReader.HEADER_BYTES + 2] = (byte) count;
+        final int liveSealAt = ClientPostureBlockReader.HEADER_BYTES + ClientPostureBlockReader.PAYLOAD_BYTES;
+        crc.reset();
+        crc.update(frame, 0, liveSealAt);
+        WireBytes.putInt(frame, liveSealAt, (int) crc.getValue());
+        return frame;
+    }
+
+    private static int u16At(byte[] b, int at) {
+        return ((b[at] & 0xff) << 8) | (b[at + 1] & 0xff);
+    }
+
+    /**
      * Cut one record body into its inner frames (class doc). Throws on an unknown magic or a
      * frame that runs past the body — the same fail-closed posture as the live demux. Legacy GPEE
-     * frames are re-stamped in {@code body} first ({@link #restampLegacyEdgeFrame}).
+     * frames are re-stamped in {@code body} first ({@link #restampLegacyEdgeFrame}). An
+     * older-width PSTB ({@link #liftLegacyPostureFrame}) grows, so the split continues over a
+     * widened COPY (the bytes before it, then the live-width frame) and cuts that frame from the
+     * copy; the caller's array keeps its recorded PSTB bytes.
      */
     public static List<Inner> split(byte[] body) throws IOException {
         List<Inner> out = new ArrayList<>(4);
-        PositionStream in = new PositionStream(body);
-        while (in.position() < body.length) {
+        byte[] buf = body;
+        PositionStream in = new PositionStream(buf);
+        while (in.position() < buf.length) {
             int start = in.position();
-            restampLegacyEdgeFrame(body, start);
+            restampLegacyEdgeFrame(buf, start);
+            byte[] widened = liftLegacyPostureFrame(buf, start);
+            if (widened != null) {
+                byte[] copy = new byte[start + widened.length];
+                System.arraycopy(buf, 0, copy, 0, start);
+                System.arraycopy(widened, 0, copy, start, widened.length);
+                buf = copy;
+                in = new PositionStream(buf);
+                in.skip(start); // re-made at the frame start: the frames before it are already cut
+            }
             ServerStreamMessage m = MultiplexedServerStreamReader.readMessage(in);
             if (m == null) {
                 break; // cannot happen with bytes left, kept for the null contract
             }
             int end = in.position();
             byte[] frame = new byte[end - start];
-            System.arraycopy(body, start, frame, 0, frame.length);
+            System.arraycopy(buf, start, frame, 0, frame.length);
             boolean snap = m.kind() == ServerStreamMessage.Kind.SNAPSHOT
                     || m.kind() == ServerStreamMessage.Kind.AWSD_SNAPSHOT;
             out.add(new Inner(snap, frame, m));

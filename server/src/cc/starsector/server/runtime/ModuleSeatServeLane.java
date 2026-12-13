@@ -145,6 +145,7 @@ final class ModuleSeatServeLane {
             // (applyStateByShipId), never the seat id.
             int flushedDecls = pilotStep.flushDeclarationsOnHullLoss(wireId);
             pilotStep.clearStagedIntentOnHullLoss(wireId);
+            binding.onSeatHullLeft(wireId); // the follow leaves the module recorded at the take (re-keyed above)
             fanModuleMountHandover(seatId, wireId, freshModuleId,
                     censusRowFor(token, stationVariantId).slotId(), false);
             System.out.println("npeer-serve module_dismount seat=" + seatId
@@ -196,8 +197,7 @@ final class ModuleSeatServeLane {
         long moduleOldId = stableIdRegistry.releaseForRebind(mount.stableId());
         stableIdRegistry.internReservedMount(mount.stableId(), wireId);
         int gpeeReset = fireLaneDischargeDetector.resetShipBaselines(wireId);
-        binding.installFastTimeReinjectShim(wireId);
-        int autofireOff = binding.disarmBuildTimeAutofire(wireId);
+        int autofireOff = binding.onSeatHullTaken(wireId).autofireOff();
         authority.recordMountEstablished(seatId);
         moduleSeats.noteMounted(seatId, take.token());
         if (waveSchedule != null) {

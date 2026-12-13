@@ -640,6 +640,15 @@ public interface PredictSession extends AutoCloseable {
     default void handOffUpFrame(long frameIndex) {
     }
 
+    /** The autofire-follow hand-off, called beside {@link #handOffUpFrame} before
+     *  each writer-loop send: {@code publishes} = the game thread's publish count (any int, compared only by
+     *  inequality), read BEFORE {@code block} = the latest published block ({@code NONE} = none, never null);
+     *  {@code fresh} = the NEXT {@code sendIntent} on the calling thread carries a fresh deposit (false = a heartbeat
+     *  re-send). A no-op without the datagram core: every frame then carries no block. */
+    default void handOffAutofireFollow(int publishes, cc.starsector.server.runtime.AutofireFollowBlock block,
+            boolean fresh) {
+    }
+
     /** Attach announces (SNAM/PSTE/VSUB) re-sent after admitted
      *  re-HELLOs — a takeover's fresh server session starts with none of them. 0 on lanes
      *  without a re-admit path. */

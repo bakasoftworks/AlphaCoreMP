@@ -30,7 +30,7 @@ final class HulkBreakSfxAdapter {
      * {@link #play}'s {@code Throwable} catch takes as a facade miss (announce + API fallback), as before.
      */
     private static final class Facade {
-        private static final String OWNER = "com.fs.starfarer.combat.entities.ship.A.int";
+        private static final String OWNER = "com.fs.starfarer.combat.entities.ship.oOOO.int";
         /** The facade's hulk-break sound call. */
         static final java.lang.invoke.MethodHandle BREAK_SFX;
 
@@ -38,11 +38,11 @@ final class HulkBreakSfxAdapter {
             try {
                 BREAK_SFX = java.lang.invoke.MethodHandles.lookup().findStatic(
                         Class.forName(EngineNames.cls(OWNER)),
-                        EngineNames.member(OWNER, "super", "(Lcom/fs/starfarer/loading/specs/A;"
+                        EngineNames.member(OWNER, "super", "(Lcom/fs/starfarer/loading/specs/B;"
                                 + "Lcom/fs/starfarer/api/combat/ShipAPI$HullSize;Lorg/lwjgl/util/vector/Vector2f;"
                                 + "Lorg/lwjgl/util/vector/Vector2f;FF)V"),
                         java.lang.invoke.MethodType.methodType(void.class,
-                                com.fs.starfarer.loading.specs.A.class, ShipAPI.HullSize.class,
+                                com.fs.starfarer.loading.specs.B.class, ShipAPI.HullSize.class,
                                 org.lwjgl.util.vector.Vector2f.class, org.lwjgl.util.vector.Vector2f.class,
                                 float.class, float.class));
             } catch (ReflectiveOperationException e) {
@@ -64,7 +64,7 @@ final class HulkBreakSfxAdapter {
                 ? ShipAPI.HullSize.FIGHTER : ShipAPI.HullSize.FRIGATE;
         try {
             if (piece instanceof com.fs.starfarer.combat.entities.Ship) {
-                com.fs.starfarer.loading.specs.A hullStyle =
+                com.fs.starfarer.loading.specs.B hullStyle =
                         ((com.fs.starfarer.combat.entities.Ship) piece).getHullStyle();
                 if (hullStyle != null) {
                     Facade.BREAK_SFX.invokeExact(hullStyle, size,

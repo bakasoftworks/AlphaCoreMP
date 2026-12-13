@@ -149,6 +149,14 @@ public final class PilotServeSession {
     private long measureOwnedShipId;
     private boolean sampleSystem;
     private FoeAutofireGateSampler afGateSampler;
+    private SeatAutofireDecisionWitness afDecideWitness;
+    /** The round's autofire follow meters: one line at each round close (follow mode off too), which then forgets
+     *  the round's Seats. Session-lived, so a round re-mint never replaces it.
+     * */
+    private final cc.starsector.server.bridge.AutofireFollowRoundLine afFollowLine =
+            new cc.starsector.server.bridge.AutofireFollowRoundLine();
+    /** The round's ONE autofire-follow body resolver (minted in mintRound; its counts print on the af_follow round line). */
+    private cc.starsector.server.bridge.AutofireFollowBodyResolve afFollowResolve;
     private boolean eventLaneOn;
     private Map<Long, Integer> seatIdByWireId;
     /**
@@ -590,6 +598,7 @@ public final class PilotServeSession {
         this.sampleBoost = r.sampleBoost;
         this.sampleSystem = r.sampleSystem;
         this.afGateSampler = r.afGateSampler;
+        this.afDecideWitness = r.afDecideWitness;
         this.peerGrade = r.peerGrade;
         this.parityWalkEvery = r.parityWalkEvery;
         this.overrunLog = r.overrunLog;
@@ -1506,6 +1515,17 @@ public final class PilotServeSession {
         // never through the OnFireTruthMerger (not a discharge truth-source) and never
         // through dispatchDischargeEdges (no decl FIFO).
         afTargetLane = new AutofireTargetLane();
+        // The round's autofire follow home, minted BEFORE the
+        // round-open redeploy takes below (each records its seat's hull in it, wrapped while the mode is ON).
+        // MAIN'S JOIN: the rows = this round's LIVE blocks off pilotStep (minted above); the
+        // resolver = ONE a round, its lambda reading the FIELD stableIdRegistry at each ship-tier rebuild (the registry
+        // is re-minted BELOW each round: never captured); the round line takes each Seat the home mints.
+        cc.starsector.server.bridge.AutofireFollowProxy.SimClock afFollowClock = () -> lastSimTick + 1;
+        afFollowResolve = cc.starsector.server.bridge.AutofireFollowBodyResolve.live(binding, () -> stableIdRegistry,
+                afFollowClock);
+        binding.setAutofireFollowInstall(cc.starsector.server.bridge.AutofireFollowInstall.live(binding,
+                new AutofireFollowLiveRows(pilotStep), afFollowClock, afFollowResolve, afFollowLine,
+                WireKnobState.get(WireKnob.AUTOFIRE_FOLLOW) == 1));
         // per-round Paladin-det event lane — mints
         // PALADIN_DET (v10) off the binding's PROJECTILE-read birth side channel.
         // Same compose law as its sibling event lanes (separate from
@@ -1592,13 +1612,15 @@ public final class PilotServeSession {
             // The gated reset re-deployed this seat's hull at t=0 (a
             // fresh ship object) — install the DD1 shim on it exactly like the mid-round
             // fly-in lane above, so shim coverage stays UNIFORM across both mount paths.
-            binding.installFastTimeReinjectShim(redeploy.wireId());
+            // The take's one home also runs the build-time
+            // disarm the reset path never ran, ahead of the declared-group record
+            // below; that record reads only its arguments and writes no engine weapon group.
+            int autofireOff = binding.onSeatHullTaken(redeploy.wireId()).autofireOff();
             // The reset-deploy tenure edge is
             // recorded HERE, on the step that serves this round — the wrap's step died at the mint
-            // above — with the FIELDED id; + the build-time disarm the reset path never ran.
+            // above — with the FIELDED id.
             pilotStep.recordDeclaredGroups(redeploy.wireId(), redeploy.variantId(),
                     declaredGroupSlotSetsFor(variantCatalogOrNull, redeploy.variantId()));
-            int autofireOff = binding.disarmBuildTimeAutofire(redeploy.wireId());
             System.out.println("npeer-serve round_open_autofire_disarm seat="
                     + seatIdByWireId.get(redeploy.wireId()) + " wire_id=" + redeploy.wireId()
                     + " groups_off=" + autofireOff);
@@ -2797,6 +2819,7 @@ public final class PilotServeSession {
                     + " mount_rereads=" + source.mountViewRereads() // Receipt twin
                     + " flux_rereads=" + source.fluxViewRereads() + " system_rereads=" + source.systemViewRereads() // The capture-view hoist's receipt twin (0 = one flux / system walk per tick)
                     + emitLag.roundTokens(emitWorkerFigures(door))); // behind the frame-top drain
+            AdoptServeRegistry.resetHopRound(); // the receipt carried the hop meters: per round, so reset here (never at the warm pre-build)
             printSnapSendRows(round, live); // The receipt's per-session send-gap rows (empty on lastSessionDied)
         }
     }
@@ -3046,7 +3069,6 @@ public final class PilotServeSession {
             // (fakes) / an unresolvable hull just skip — the serve is never failed by
             // a shim miss (a phased seat then degrades to pass-1-only coverage, the
             // pre-M3 posture, and the install log names it).
-            binding.installFastTimeReinjectShim(flyIn.wireId());
             // The engine ship factory arms variant-default
             // autofire groups at build, and every seat suppression lane is gated on an
             // APPLIED client intent frame — impossible at this tick (the pre-step (j) take
@@ -3054,7 +3076,7 @@ public final class PilotServeSession {
             // would run the server's own autofire AI on the client's body (the
             // phantom respawn hammer). Disarm BEFORE the hull's first advance; the
             // client's real mask re-converges at its first applied frame.
-            int autofireOff = binding.disarmBuildTimeAutofire(flyIn.wireId());
+            int autofireOff = binding.onSeatHullTaken(flyIn.wireId()).autofireOff();
             System.out.println("npeer-serve fly_in_autofire_disarm seat=" + seatId
                     + " wire_id=" + flyIn.wireId() + " groups_off=" + autofireOff);
             authority.recordMountEstablished(seatId);
@@ -3473,6 +3495,8 @@ public final class PilotServeSession {
             }
         }
         asteroidLane.preAdvance(lastSimTick + 1, WireKnobState.get(WireKnob.ASTEROIDS)); // Sweep + retarget BEFORE the advance
+        // The autofire follow mode: read once a tick, reconciled onto each held hull pre-advance (live + re-sim).
+        binding.reconcileAutofireFollow(WireKnobState.get(WireKnob.AUTOFIRE_FOLLOW) == 1);
     }
 
     /** The intent bracket: the UP intent take and the declaration drain, then the stamps that close the pre bracket.
@@ -3606,6 +3630,8 @@ public final class PilotServeSession {
         // Stamp the tick the advance's confessed births belong to
         // (no-op while the shadow is off).
         FireBirthSink.beginTick(applyTick);
+        // The serve stamp of this advance: the hop gate keys its body list and its per-tick meter on it.
+        AdoptServeRegistry.stampServeTick(applyTick);
         // The capture observes armor cells into the emission's book: the sim's window only.
         downEmitter.requireIdle("capture_cells");
         AuthoritativeWorldSnapshot snap = source.publishNextTick();
@@ -4036,6 +4062,19 @@ public final class PilotServeSession {
                 snap.simTick(), seatIdByWireId,
                 tickPositionShipIds,
                 source.lastEntityIdByPositionShipId());
+        // The autofire decision witness (measurement, default off = this one null test): its
+        // OWN try, after and outside the pick poll above, so a throw here can never drop an
+        // AUTOFIRE_TARGET emit nor count toward that poll's disarm; the witness keeps its own
+        // failure counter and disarm latch.
+        if (afDecideWitness != null) {
+            try {
+                afDecideWitness.observe(snap.simTick(), round, seatIdByWireId,
+                        tickPositionShipIds, source.lastEntityIdByPositionShipId(),
+                        binding::missileStableIdOrMinus1);
+            } catch (Throwable t) {
+                afDecideWitness.noteFailure(snap.simTick(), round, t);
+            }
+        }
         // Paladin dets born this tick (binding side
         // channel, the replaced-at-start law). Rare (det-scale, ~408/reel) —
         // one INFO row each for the watch dossier (missile_split idiom).
@@ -4168,6 +4207,8 @@ public final class PilotServeSession {
                 // A HEALTHY removal truth landing AFTER this publish prints
                 // loud at the (d2) drain (despawn_reason_late_healthy_removal).
                 destroyedShipDespawnTickById.put(d.entityId(), snap.simTick());
+                // the kill row of a body the hull pass never read dead (gone from the list in its killing advance)
+                binding.logRosterDespawnKill(d.entityId(), snap.simTick(), arcHitProbe.hullSources(), stableIdRegistry);
             }
         }
         // AWSD anchor evict — UNGATED (the compose arg below
@@ -4344,6 +4385,8 @@ public final class PilotServeSession {
                             + " wire_id=" + despawn.entityId()
                             + " round=" + round + " tick=" + snap.simTick());
                 }
+                // The seat's autofire follow leaves the hull recorded at its take (it has left the roster).
+                binding.onSeatHullLeft(despawn.entityId());
             }
         }
         long detSeatEnd = System.nanoTime(); // Reclassifier fold + evict + drains + edge dispatch + seat-mount loss
@@ -5273,6 +5316,17 @@ public final class PilotServeSession {
      * {@code rounds}), the counters line, the gated boost/system sample prints, the growth-seam
      * uninstall. The wrap-or-break decision that follows stays in {@link #serve()}.
      */
+    /**
+     * The round resolver's cost meters, tail-appended to the af_follow round line (MAIN'S JOIN):
+     * tier builds, list entries walked, failed builds. The resolver is minted once a round, so its lifetime counts ARE
+     * the round's; once a round, off the per-tick path.
+     */
+    private String afFollowResolveTokens() {
+        cc.starsector.server.bridge.AutofireFollowBodyResolve r = afFollowResolve;
+        return r == null ? "" : " resolve_rebuilds=" + r.rebuilds() + " resolve_walked=" + r.bodiesWalked()
+                + " resolve_failed=" + r.failedRebuilds();
+    }
+
     private void closeRound(PilotIntentDatagramServer door, int round) throws IOException {
         // Unrepaid debt at the round boundary — the only wall-time
         // truly lost to a stall (the per-round re-anchor forgives it silently).
@@ -5346,6 +5400,7 @@ public final class PilotServeSession {
         arcHitProbe.flushHistTail(); // The round's last partial arc_hit_hist bucket precedes its round line
         System.out.println("crit-malfunction round" + critProbe.roundTokens()); //
         System.out.println("asteroid round" + asteroidLane.roundTokens()); //
+        System.out.println(afFollowLine.lineAndReset(round) + afFollowResolveTokens());
         // The terrain stat seam's per-birth reflective cost + its
         // skips, cumulative over the serve like appliedCount — the batch flight reads the corona cost here
         int terrainTimed = cc.starsector.server.bridge.TerrainStatSeam.timedCallCount();
@@ -5383,6 +5438,8 @@ public final class PilotServeSession {
                 // Flux / system re-reads the hoisted capture views fell back to (0 = the capture's own lists served the detector).
                 + " flux_rereads=" + source.fluxViewRereads() + " system_rereads=" + source.systemViewRereads()
                 + emitLag.roundTokens(emitWorkerFigures(door))); // behind the round-end drain
+        AdoptServeRegistry.resetHopRound(); // the round line carried the hop meters: per round, so reset here (never at the warm pre-build)
+        AdoptServeRegistry.resetHopTrack(); // the round closed: its seat tracks end here, the one place (the mid-round receipt keeps them)
         printSnapSendRows(round, door.liveSessions()); // One send-gap row per tabled session
         // Gated measurement lines at N: printed by BoostSystemSampleLane.
         boostSystemLane.printRound(round, summary, sampleBoost, sampleSystem);
